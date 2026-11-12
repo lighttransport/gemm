@@ -355,21 +355,24 @@ class RandomWalkSSS:
         steps = 0
         for step in range(self.max_steps):
             steps = step + 1
-            rays = rt.make_rays(pos, wdir, 0.0, 1.0)
-            rays[:, 7] = torch.where(walking, torch.full_like(rays[:, 7], 3.0e38), torch.zeros_like(rays[:, 7]))
-            hits = renderer.rt_scene.trace(rays)
-            sp = interp.surface_points(hits, wdir, sc.verts, sc.faces, sc.normals, sc.uvs, sc.mat_id)
-            dist = torch.where(sp.valid, sp.t, torch.full_like(sp.t, 1e30))
-            # hero-channel free flight: channel ∝ detached throughput
+            # Sample the hero-channel free-flight distance first, then trace only that far. A hit within `tfree`
+            # means the boundary is nearer than the next scatter (exit); no hit means scatter at tfree. This is the
+            # same estimator as tracing an infinite ray and comparing `tfree` to the nearest hit, but the ray is
+            # short: for a dense medium (skin mfp ~2 mm in a ~0.1 m head) the BVH never visits the nodes beyond it.
             pc = beta_d / beta_d.sum(-1, keepdim=True).clamp_min(1e-20)
             r = torch.rand((n, 4), generator=g, device=dev)
             ch = (r[:, 0:1] > pc[:, 0:1]).long() + (r[:, 0:1] > (pc[:, 0:1] + pc[:, 1:2])).long()
             stc = st_d.gather(1, ch).squeeze(1)
             tfree = -torch.log(1 - r[:, 1].clamp_max(1 - 1e-7)) / stc
-            scatter = walking & (tfree < dist)
-            leave = walking & ~scatter & sp.valid
+            rays = rt.make_rays(pos, wdir, 0.0, 1.0)
+            rays[:, 7] = torch.where(walking, tfree, torch.zeros_like(tfree))
+            hits = renderer.rt_scene.trace(rays)
+            sp = interp.surface_points(hits, wdir, sc.verts, sc.faces, sc.normals, sc.uvs, sc.mat_id)
+            hit = sp.valid & walking
+            scatter = walking & ~hit
+            leave = hit
             # sampling densities (detached) and differentiable path densities
-            tt_s = torch.where(scatter, tfree, dist)
+            tt_s = torch.where(scatter, tfree, sp.t)
             e_det = torch.exp(-st_d * tt_s[:, None])                       # (n,3)
             pdf_sc = (pc * st_d * e_det).sum(-1)
             pdf_ex = (pc * e_det).sum(-1)
