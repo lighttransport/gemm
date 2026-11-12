@@ -91,6 +91,8 @@ def main():
                     help='radiance of a square key light above-front-left of the head (0 = SH environment only)')
     ap.add_argument('--sss', choices=('burley', 'rw'), default='burley',
                     help='diffrt subsurface model; Cycles references use BURLEY or RANDOM_WALK_SKIN to match')
+    ap.add_argument('--no-fused', action='store_true',
+                    help='force the torch per-step random-walk SSS (A/B benchmarking of the fused on-device walk)')
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -128,7 +130,8 @@ def main():
                     sc = append_mesh(sc, LVm, LFm, emitter_material(f'macro_light{k + 1}', (1., 1., 1.),
                                                                     args.key_light / args.macro_light_size ** 2), f'macro_light{k + 1}')
             head_centre = centre
-    sss_model = (lambda: sss.BurleySSS()) if args.sss == 'burley' else (lambda: sss.RandomWalkSSS())
+    sss_model = (lambda: sss.BurleySSS()) if args.sss == 'burley' else (
+        lambda: sss.RandomWalkSSS(fused=not args.no_fused))
     sss_method = 'BURLEY' if args.sss == 'burley' else 'RANDOM_WALK_SKIN'
     coeffs = torch.tensor(SH_TRUTH)
     env_img = sh9_to_latlong(coeffs, 64, 128)

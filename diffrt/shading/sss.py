@@ -299,13 +299,15 @@ class RandomWalkSSS:
     mode 'cb' is the Christensen-Burley mapping with diffuse entry (exact for a half-space).
     """
 
-    def __init__(self, max_steps=256, anisotropy=0.0, check_every=16, weight_clamp=1e3, mode='cycles_skin', ior=1.4):
+    def __init__(self, max_steps=256, anisotropy=0.0, check_every=16, weight_clamp=1e3, mode='cycles_skin', ior=1.4,
+                 fused=True):
         self.max_steps = max_steps
         self.g = anisotropy
         self.check_every = check_every
         self.weight_clamp = weight_clamp
         self.mode = mode
         self.ior = ior
+        self.fused = fused
         self.last_geometric_normal = None
         self.last_steps = 0
 
@@ -337,9 +339,10 @@ class RandomWalkSSS:
         bad = (k.squeeze(-1) <= 0) | ((refr * Ng).sum(-1) >= 0)
         return torch.where((use_diffuse | bad)[:, None], diffuse, refr)
 
-    @staticmethod
-    def _fuse_ok(renderer):
-        """Fused forward walk is available (native symbol + device scene)."""
+    def _fuse_ok(self, renderer):
+        """Fused walk is available and enabled (native symbol + device scene)."""
+        if not self.fused:
+            return False
         rs = getattr(renderer, 'rt_scene', None)
         if rs is None or getattr(rs, 'gpu', None) is None:
             return False
