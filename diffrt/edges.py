@@ -222,6 +222,8 @@ class SecondaryEdgeSampler:
         self.dynamic = None                   # optional bool (V,) mask of vertices that move (None: all)
         self.base_weight = base_weight        # importance of edges not crossing an emitter cone (environment occlusion)
         self.max_cells = max_cells            # points x edges x lights per chunk
+        self.in_cone_frac = 0.5               # share of edge-parameter samples drawn uniformly inside an emitter cone
+        self.in_cone_grid = 16                # grid resolution used to locate the in-cone sub-arc along an edge
 
     @torch.no_grad()
     def _pick_edges(self, renderer, x, prim, Ng, g, moving=None):
@@ -579,6 +581,58 @@ class SecondaryEdgeSampler:
             delta = torch.where(okm[:, None], P - P.detach(), torch.zeros_like(P))
         return delta
 
+    @torch.no_grad()
+    def _edge_t(self, renderer, x, v0, v1, g):
+        """Edge parameter t with density q: draw `in_cone_frac` of the samples uniformly over the sub-arc whose
+        direction from x lies inside an emitter's cone (union over emitters), the rest uniformly over the complement.
+        Returns (t, q); divide the estimator weight by q to stay unbiased. Any sub-interval gives an unbiased
+        mixture -- the cone interval only concentrates samples where the shadow boundary (the signal) is."""
+        n, dev = x.shape[0], x.device
+        t = torch.rand(n, generator=g, device=dev)
+        q = torch.ones(n, device=dev)
+        lights = renderer.lights
+        if self.in_cone_frac <= 0.0 or lights is None or lights.tri.shape[0] == 0:
+            return t, q
+        a, b = v0 - x, v1 - v0
+        C, D, E = (a * a).sum(-1), (a * b).sum(-1), (b * b).sum(-1)
+        m = self.in_cone_grid
+        tg = torch.linspace(0.0, 1.0, m, device=dev)
+        inside = torch.zeros(n, m, dtype=torch.bool, device=dev)
+        lc = lights.tri.mean(1)                                            # (K,3) emitter centres
+        lr = (lights.tri - lc[:, None]).norm(dim=-1).max(1).values         # (K,) radii
+        for k in range(lights.tri.shape[0]):
+            dL = lc[k] - x                                                 # (n,3) emitter centre - x
+            L = (dL * dL).sum(-1).clamp_min(1e-20)
+            f = (1.0 - lr[k] * lr[k] / L).clamp(0.0, 1.0)                  # cos^2(cone half-angle) = 1 - (lr/dist)^2
+            A, B = (b * dL).sum(-1), (a * dL).sum(-1)                      # d(t).dL = B + tA, |d(t)|^2 = C + 2tD + t^2E
+            dp = B[:, None] + tg[None] * A[:, None]
+            dp2 = C[:, None] + 2 * tg[None] * D[:, None] + (tg * tg)[None] * E[:, None]
+            inside |= (dp >= 0) & (dp * dp >= f[:, None] * L[:, None] * dp2)
+        has = inside.any(1)
+        if not bool(has.any()):
+            return t, q
+        first = inside.float().argmax(1)                                   # first grid index inside the union
+        last = (m - 1) - inside.flip(1).float().argmax(1)                  # last grid index inside the union
+        t_lo, t_hi = tg[first], tg[last]
+        width = (t_hi - t_lo) * has.float()
+        ok = has & (width > 1.0 / m) & (width < 1.0 - 1.0 / m)             # skip degenerate / near-full intervals
+        if not bool(ok.any()):
+            return t, q
+        p = self.in_cone_frac
+        w = width.clamp_min(1e-6).clamp_max(1.0 - 1e-6)
+        in_arc = torch.rand(n, generator=g, device=dev) < p
+        ti = t_lo + torch.rand(n, generator=g, device=dev) * width        # uniform inside [t_lo, t_hi]
+        out_w = (1.0 - width).clamp_min(1e-6)
+        s = torch.rand(n, generator=g, device=dev) * out_w                 # uniform over [0,t_lo) U (t_hi,1]
+        to = torch.where(s < t_lo, s, s + width)
+        tm = torch.where(in_arc, ti, to)
+        qm = torch.where(in_arc, p / w, (1.0 - p) / out_w)
+        t = torch.where(ok, tm, t)
+        q = torch.where(ok, qm, q)
+        self.last_tmix = dict(active=float(ok.float().mean()),
+                              width=float((width * ok).sum() / ok.sum().clamp_min(1)))
+        return t, q
+
     def _vertex_term(self, renderer, sp, lb, hit, ray_o, ray_d, w3, opt, depth, g, eps, seed, ray_delta=None, moving=None):
         """Shadow-edge surrogate at surface points sp (one picked edge each). w3 (n,3): adjoint x pixel density x
         throughput arriving at the point; ray_o / ray_d: the ray that produced the point (the point follows its own
@@ -600,10 +654,10 @@ class SecondaryEdgeSampler:
             ray_delta = None if ray_delta is None else ray_delta[vi]
             hit, okp = hit[vi], okp[vi]
             n_points = vi.numel()
-            t = torch.rand(n_points, generator=g, device=dev)
             e = self.edges[ei]
             Vd = V.detach()
             v0, v1 = Vd[e[:, 0]], Vd[e[:, 1]]
+            t, q_t = self._edge_t(renderer, x, v0, v1, g)              # in-cone mixture; weight divides by q_t
             p = v0 + t[:, None] * (v1 - v0)
             dv = p - x
             dist = dv.norm(dim=-1).clamp_min(1e-12)
@@ -634,7 +688,7 @@ class SecondaryEdgeSampler:
             gplus = fpl * (sp.Ns * wp).sum(-1).clamp_min(0)[:, None] * Lin[:n_points]
             gminus = fmi * (sp.Ns * wm).sum(-1).clamp_min(0)[:, None] * Lin[n_points:]
             jump = gminus - gplus
-            wgt = (w3 * jump).sum(-1) * jac / pe.clamp_min(1e-30)
+            wgt = (w3 * jump).sum(-1) * jac / pe.clamp_min(1e-30) / q_t
             wgt = torch.where(valid, wgt, torch.zeros_like(wgt))
             if getattr(self, 'debug', False):
                 self.last = dict(wgt=wgt, x=x, p=p, ei=ei, prim=sp.prim, gplus=gplus, gminus=gminus, depth=depth)

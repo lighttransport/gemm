@@ -64,6 +64,37 @@ class TestEdges(unittest.TestCase):
         e.close()
 
 
+class TestEdgeTMixture(unittest.TestCase):
+    """Along-arc in-cone mixture in SecondaryEdgeSampler._edge_t (no GPU needed)."""
+
+    def test_density_normalized(self):
+        import types
+
+        import torch
+
+        from diffrt.edges import SecondaryEdgeSampler
+
+        c, h = torch.tensor([0.0, 0.0, -2.0]), 0.3
+        tri = torch.tensor([
+            [[c[0] - h, c[1] - h, c[2]], [c[0] + h, c[1] - h, c[2]], [c[0] + h, c[1] + h, c[2]]],
+            [[c[0] - h, c[1] - h, c[2]], [c[0] + h, c[1] + h, c[2]], [c[0] - h, c[1] + h, c[2]]],
+        ], dtype=torch.float64)
+        R = types.SimpleNamespace(lights=types.SimpleNamespace(tri=tri))
+        sec = SecondaryEdgeSampler(torch.zeros((0, 3), dtype=torch.long))
+        sec.in_cone_frac, sec.in_cone_grid = 0.5, 16
+        n = 200000
+        x = torch.zeros(n, 3, dtype=torch.float64)
+        V0 = torch.tensor([-1.0, 0.0, -2.0], dtype=torch.float64).expand(n, 3).clone()
+        V1 = torch.tensor([1.0, 0.0, -2.0], dtype=torch.float64).expand(n, 3).clone()
+        t, q = sec._edge_t(R, x, V0, V1, torch.Generator().manual_seed(0))
+        # importance sampling is unbiased iff E[1/q] == integral of 1 over [0,1] == 1
+        self.assertAlmostEqual(float((1.0 / q).mean()), 1.0, places=2)
+        self.assertLess(float(t.min()), 0.01)
+        self.assertGreater(float(t.max()), 0.99)
+        self.assertEqual(sec.last_tmix['active'], 1.0)
+        self.assertGreater(sec.last_tmix['width'], 0.2)
+
+
 class TestConeTier(unittest.TestCase):
     """Three-tier emitter-cone weight used by SecondaryEdgeSampler._pick_edges (no GPU needed)."""
 
