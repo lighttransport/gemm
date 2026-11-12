@@ -61,6 +61,44 @@ class TestRandomWalk(unittest.TestCase):
             self.assertAlmostEqual(float(w.mean()), A, delta=0.012)
             R.rt_scene.close()
 
+    def test_replay_weight_matches_kernel(self):
+        """_replay_weight reproduces the fused kernel's exp(logw) to fp precision (deterministic, no grad)."""
+        import torch
+        from diffrt import scenes, integrator
+        from diffrt.shading import openpbr, sss
+        if getattr(sss.rt.lib(), 'diffrt_sss_walk_device', None) is None:
+            self.skipTest('libdiffrt_rt.so predates diffrt_sss_walk_device; rebuild: make -C diffrt/native')
+        dev, A, n = 'cuda', 0.8, 20000
+        sc = scenes.slab_scene(dev, dict(base_weight=1.0, base_color=(A,) * 3, subsurface_color=(A,) * 3,
+                                         subsurface_weight=1.0, subsurface_radius=0.1, subsurface_radius_scale=(1, 1, 1),
+                                         specular_weight=0.0))
+        R = integrator.Renderer(sc, self.engine, openpbr.MaterialSet(sc.materials, {}), None)
+        P = torch.zeros(n, 3, device=dev)
+        P[:, 0] = torch.rand(n, device=dev) * 2 - 1
+        P[:, 2] = torch.rand(n, device=dev) * 2 - 1
+        N = torch.tensor([0., 1., 0.], device=dev).expand(n, 3).contiguous()
+        mid = torch.zeros(n, dtype=torch.long, device=dev)
+        params = R.mats.gather(mid, torch.zeros(n, 2, device=dev))
+        m = sss.RandomWalkSSS(mode='cb', max_steps=512)
+        sigma_t, alpha = m.coefficients(params)
+        g = torch.Generator(device=dev).manual_seed(1)
+        r4 = torch.rand(n, 4, generator=g, device=dev)
+        with torch.no_grad():
+            wdir = m.entry_direction(N, None, params, r4)
+            pos = (P - 1e-5 * (1 + P.abs().max(-1, keepdim=True).values) * N).contiguous()
+            logw, exited, hits, rays, tts, state = R.rt_scene.sss_walk_forward(
+                pos, wdir, sigma_t.detach().contiguous(), alpha.detach().contiguous(),
+                mid.to(torch.int32).contiguous(), sc.mat_id.to(torch.int32).contiguous(), None, 512, 0.0, 123,
+                store_steps=True)
+            w_det = torch.exp(logw)
+            w_rep = m._replay_weight(tts, state, sigma_t.detach(), alpha.detach())
+            msk = exited.bool()
+            rel = ((w_det - w_rep).abs() / w_det.clamp_min(1e-6))[msk]
+            self.assertLess(float(rel.max()), 1e-3)                       # replay == kernel logw
+            w_zero = torch.where(msk[:, None], w_det, torch.zeros_like(w_det))    # zero non-exited walks
+            self.assertAlmostEqual(float(w_zero.mean()), A, delta=0.02)
+        R.rt_scene.close()
+
     def test_grad_path_fused_and_matches_torch(self):
         """render_grad uses the fused walk (sss_walk_forward) and the seed-averaged radius gradient matches the torch
         per-step path."""
