@@ -339,9 +339,19 @@ prior (`--radius-bounds 1e-3,3e-3`) or fix it at a population value, and treat a
 - SSS geometry fits: bumps recover to ~1.4 mm vs ~1.0 without SSS and the variance reductions did not move that. It is
   not the SSS blur (noise-corrected bump signal is no smaller with SSS on) and not the iteration count (80 -> 140 makes the
   overall error worse); try stronger vertex regularisation / iterate averaging, higher spp.
-- SSS radius: a second patch, a sharper patch (zoom 134, smaller light) and portrait-only frozen albedo did not fix it;
-  three heads are consistently 12-26 % low and four are within 6 %: find what is local to those heads (patch geometry,
-  eyelid / nose-wing shadows, texture seams) before designing more data.
+- SSS radius: a second patch, a sharper patch (zoom 134, smaller light) and portrait-only frozen albedo did not fix it.
+  Head-local diagnostic (2026-11-13, `diffrt/reference/radius_profile.py`): the "three heads 12-26 % low / four within
+  6 %" split is NOT a stable head property. Re-scoring the stored fits over the identical (hw 160, key 25/25, burley,
+  rel_l2, views 0:35:-35:70) signature, the SAME head spans 0.73-2.49x (mh_000010), 0.79-2.86x (mh_000300) and
+  1.01-3.04x (mh_000100) of the authored radius across recipes, so the recipe/optimisation dominates the per-head
+  error (the r2 "low" batch took 1029 s/head vs 606 s for k1, i.e. different settings, and the heads do not overlap
+  between the two batches). The radius-only rel_l2 loss against the saved Cycles targets varies only ~0.5-1 % over
+  0.4-1.8x the truth radius -- 2-5x BELOW the seed-to-seed render noise (1.2e-2 at 32 spp): the portrait views barely
+  identify the radius. No head-local feature separates the low heads: texture mean / dark-texel fraction / seam
+  gradient, forward rmse and dE, and the measured radius sensitivity all overlap (the three "low" heads trend darker,
+  tex_mean 0.05-0.26 vs 0.23-0.37, but mh_000145 is dark and accurate). Conclusion: keep the 1-3 mm prior, treat a
+  fitted radius as unvalidated, and only test it against a macro patch or much higher spp -- do not design more data
+  around the head split.
 - Cheaper random walk: the short-ray free-flight optimisation is in (trace only the sampled free-flight distance
   `tfree` instead of an infinite ray; a hit within `tfree` is an exit, no hit is a scatter -- the same estimator, and
   `test_random_walk` still reproduces the furnace and the radius FD exactly). Measured 8 % faster on the half-space
