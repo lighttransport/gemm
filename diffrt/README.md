@@ -349,7 +349,12 @@ prior (`--radius-bounds 1e-3,3e-3`) or fix it at a population value, and treat a
   0.4-1.8x the truth radius -- 2-5x BELOW the seed-to-seed render noise (1.2e-2 at 32 spp): the portrait views barely
   identify the radius. No head-local feature separates the low heads: texture mean / dark-texel fraction / seam
   gradient, forward rmse and dE, and the measured radius sensitivity all overlap (the three "low" heads trend darker,
-  tex_mean 0.05-0.26 vs 0.23-0.37, but mh_000145 is dark and accurate). Conclusion: keep the 1-3 mm prior, treat a
+  tex_mean 0.05-0.26 vs 0.23-0.37, but mh_000145 is dark and accurate). Controlled (no-model-gap) confirmation:
+  with `--targets diffrt` on mh_000010 the fitted radius tracks its start almost exactly (start 1.01 mm -> 1.02 mm;
+  start 2.20 mm -> 2.50 mm; truth 1.835 mm), and `--radius-grid` (radius x global albedo, decoupling the albedo
+  valley) picked its upper edge (2.57 mm) with stage 2 ending at 2.70 mm. So the portrait objective is flat in radius
+  even without the Cycles model gap -- the radius is set by the prior/start, not the data. New tools:
+  `head_fit --radius-grid` and `--perturb-radius`. Conclusion: keep the 1-3 mm prior, treat a
   fitted radius as unvalidated, and only test it against a macro patch or much higher spp -- do not design more data
   around the head split.
 - Cheaper random walk: the short-ray free-flight optimisation is in (trace only the sampled free-flight distance

@@ -52,6 +52,9 @@ def main():
     ap.add_argument('--loss', choices=('huber_tone', 'rel_l2', 'rel_l2_smooth'), default='rel_l2')
     ap.add_argument('--lr-final', type=float, default=0.1, help='cosine learning-rate decay target (fraction of the start rate)')
     ap.add_argument('--perturb', default='albedo,roughness,radius', help='which truth values to perturb before fitting')
+    ap.add_argument('--perturb-radius', type=float, default=2.0,
+                    help='radius multiplier for the perturbation (default 2; use <1 to start below the truth so the '
+                         'fit has room to recover it rather than being clipped to the prior upper bound)')
     ap.add_argument('--key-light2', type=float, default=0.0,
                     help='second key light (left-low); each fit view is rendered once per key light (light-stage style)')
     ap.add_argument('--stage1', type=int, default=0,
@@ -68,6 +71,9 @@ def main():
                          'radius stage (stage 1 then fits the radius alone)')
     ap.add_argument('--rough-grid', action='store_true',
                     help='after stage 1: grid over roughness x global albedo scale, start stage 2 from the best cell')
+    ap.add_argument('--radius-grid', action='store_true',
+                    help='after stage 1: grid over SSS radius x global albedo scale against the targets and restart '
+                         'stage 2 from the best cell; decouples the radius from the albedo-roughness valley')
     ap.add_argument('--freeze-radius-stage2', action='store_true',
                     help='keep the SSS radius found in stage 1 (with --stage1 > 0): once roughness joins, the portraits pull '
                          'the radius to ~5 mm while the macro patch alone holds it near the truth')
@@ -201,6 +207,7 @@ def main():
 
     # ---- stage 2: perturb and fit
     truth_tex = mats.texture('0:base_color').detach().clone()
+    radius_truth = float(mats.params['subsurface_radius'][0].detach())   # authored value, before the radius perturbation
     with torch.no_grad():
         pert = [p_ for p_ in args.perturb.split(',') if p_]
         if 'albedo' in pert:
@@ -208,7 +215,7 @@ def main():
         if 'roughness' in pert:
             mats.params['specular_roughness'][0] = 0.7
         if 'radius' in pert:
-            mats.params['subsurface_radius'][0] *= 2.0
+            mats.params['subsurface_radius'][0] *= args.perturb_radius
         if 'env.coeffs' in args.free:
             env.coeffs.zero_()
             env.coeffs[0] = 0.4
@@ -293,6 +300,25 @@ def main():
             mats.texture('0:base_color').data.copy_((alb1 * best[2]).clamp_(0, 1))
             report['rough_grid'] = dict(loss=best[0] / len(f1.targets), roughness=best[1], albedo_scale=best[2])
             print(f'rough grid: roughness {best[1]} albedo x{best[2]} loss {best[0] / len(f1.targets):.5f}', flush=True)
+        if args.radius_grid:
+            # Decouple the radius from the albedo/roughness valley: hold roughness at its stage-1 value and scan the
+            # SSS radius x a global albedo scale against the same targets, restarting stage 2 from the best cell.
+            alb1 = mats.texture('0:base_color').detach().clone()
+            grid_r = tuple(radius_truth * x for x in (0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.4))
+            grid_s = (0.85, 0.95, 1.0, 1.05, 1.15)
+            best = (1e30, None, None)
+            for rr in grid_r:
+                mats.params['subsurface_radius'].data[0] = rr
+                for ss in grid_s:
+                    mats.texture('0:base_color').data.copy_((alb1 * ss).clamp_(0, 1))
+                    tot = eval_loss(f1) * len(f1.targets)
+                    if tot < best[0]:
+                        best = (tot, rr, ss)
+            mats.params['subsurface_radius'].data[0] = best[1]
+            mats.texture('0:base_color').data.copy_((alb1 * best[2]).clamp_(0, 1))
+            report['radius_grid'] = dict(loss=best[0] / len(f1.targets), radius=best[1], albedo_scale=best[2])
+            print(f'radius grid: radius {best[1] * 1e3:.3f} mm (truth {radius_truth * 1e3:.3f}) albedo x{best[2]} '
+                  f'loss {best[0] / len(f1.targets):.5f}', flush=True)
         free2 = [n for n in args.free.split(',') if not (args.freeze_radius_stage2 and n.startswith('subsurface_radius'))]
         f = fit.Fitter(R, fit_targets, free=free2,
                        reg=dict(tex_smooth=args.tex_smooth), bounds={'subsurface_radius@0': (lo, hi)}, loss=args.loss)
