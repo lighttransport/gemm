@@ -337,7 +337,45 @@ class RandomWalkSSS:
         bad = (k.squeeze(-1) <= 0) | ((refr * Ng).sum(-1) >= 0)
         return torch.where((use_diffuse | bad)[:, None], diffuse, refr)
 
+    @staticmethod
+    def _fuse_ok(renderer):
+        """Fused forward walk is available (native symbol + device scene)."""
+        rs = getattr(renderer, 'rt_scene', None)
+        if rs is None or getattr(rs, 'gpu', None) is None:
+            return False
+        return getattr(rt.lib(), 'diffrt_sss_walk_device', None) is not None
+
+    def _teleport_fused(self, renderer, P, Ng, mat_id, params, r4, g, active, wo):
+        """Fused forward random walk (no autograd): the whole per-walk loop runs on-device, so there is one host
+        sync per batch instead of one per step. Positions/dirs are detached; the exit point/normals come from the
+        kernel's last-step hit via interp.surface_points."""
+        sc = renderer.scene
+        dev = P.device
+        sigma_t, alpha = self.coefficients(params)
+        wdir = self.entry_direction(Ng.detach(), None if wo is None else wo.detach(), params, r4)
+        pos = (P.detach() - 1e-5 * (1 + P.detach().abs().max(-1, keepdim=True).values) * Ng.detach()).contiguous()
+        wm = mat_id.to(torch.int32).contiguous()
+        tm = sc.mat_id.to(torch.int32).contiguous()
+        act = None if active is None else active.to(torch.uint8).contiguous()
+        seed = int(torch.randint(0, 2 ** 31 - 1, (1,), generator=g, device=dev, dtype=torch.int64).item())
+        logw, exited, hits, rays = renderer.rt_scene.sss_walk_forward(
+            pos, wdir, sigma_t.detach().contiguous(), alpha.detach().contiguous(), wm, tm, act,
+            self.max_steps, float(self.g), seed)
+        valid = exited.bool()
+        # inactive/short walks leave the scratch uninitialised: zero those hits so surface_points' gather of
+        # faces[prim]/normals[prim] stays in bounds (their P/Nx are ignored, weight 0)
+        hits = torch.where(valid[:, None], hits, torch.zeros_like(hits))
+        sp = interp.surface_points(hits, rays[:, 4:7], sc.verts.detach(), sc.faces, sc.normals, sc.uvs, sc.mat_id)
+        Nx, Gx = _outward(sp)
+        weight = torch.exp(logw).clamp_max(self.weight_clamp)
+        weight = torch.where(valid[:, None], weight, torch.zeros_like(weight))
+        self.last_geometric_normal = Gx
+        self.last_steps = self.max_steps
+        return sp.P.detach(), Nx, weight, valid
+
     def teleport(self, renderer, P, Ng, Ns, mat_id, params, r4, g, active=None, wo=None):
+        if not torch.is_grad_enabled() and self._fuse_ok(renderer):
+            return self._teleport_fused(renderer, P, Ng, mat_id, params, r4, g, active, wo)
         dev = P.device
         n = P.shape[0]
         sigma_t, alpha = self.coefficients(params)

@@ -190,6 +190,107 @@ __launch_bounds__(64) __global__ void k_trace_one(
     diffrt_trace_one<W, STACK>(nodes, blocks, rays, hits, root, ray_count, wverts, nwverts);
 }
 
+
+/* ---- fused random-walk SSS: one kernel per walk, looping diffrt_trace_one on-device ---------------- */
+__device__ __forceinline__ uint64_t diffrt_sm64(uint64_t &s) {
+    s += 0x9E3779B97F4A7C15ull;
+    uint64_t z = s;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+__device__ __forceinline__ float diffrt_rand(uint64_t &s) {
+    return (float)(diffrt_sm64(s) >> 40) * 0x1.0p-24f;
+}
+__device__ __forceinline__ void diffrt_hg(float &dx, float &dy, float &dz, float g, uint64_t &s) {
+    float r0 = diffrt_rand(s), r1 = diffrt_rand(s);
+    float cos_t;
+    if (g == 0.0f) {
+        cos_t = 1.0f - 2.0f * r0;
+    } else {
+        float sq = (1.0f - g * g) / (1.0f - g + 2.0f * g * r0);
+        cos_t = (1.0f + g * g - sq * sq) / (2.0f * g);
+    }
+    float sin_t = sqrtf(fmaxf(0.0f, 1.0f - cos_t * cos_t));
+    float phi = 6.283185307179586f * r1;
+    float tx, ty, tz;
+    if (fabsf(dx) > fabsf(dz)) { tx = -dy; ty = dx; tz = 0.0f; }
+    else { tx = 0.0f; ty = -dz; tz = dy; }
+    float tn = sqrtf(tx * tx + ty * ty + tz * tz);
+    tn = tn > 0.0f ? 1.0f / tn : 0.0f; tx *= tn; ty *= tn; tz *= tn;
+    float bx = dy * tz - dz * ty, by = dz * tx - dx * tz, bz = dx * ty - dy * tx;
+    float c = cosf(phi), sn = sinf(phi);
+    float nx = sin_t * (c * tx + sn * bx) + cos_t * dx;
+    float ny = sin_t * (c * ty + sn * by) + cos_t * dy;
+    float nz = sin_t * (c * tz + sn * bz) + cos_t * dz;
+    float nn = sqrtf(nx * nx + ny * ny + nz * nz);
+    nn = nn > 0.0f ? 1.0f / nn : 0.0f;
+    dx = nx * nn; dy = ny * nn; dz = nz * nn;
+}
+
+template <unsigned W, unsigned STACK>
+__launch_bounds__(64) __global__ void k_sss_walk(
+    const uint32_t *__restrict__ nodes, const uint32_t *__restrict__ blocks,
+    uint32_t *__restrict__ rays, uint32_t *__restrict__ hits,
+    const float *__restrict__ pos, const float *__restrict__ wdir,
+    const float *__restrict__ sigt, const float *__restrict__ alpha,
+    const uint32_t *__restrict__ walk_mat, const uint32_t *__restrict__ tri_mat,
+    const uint8_t *__restrict__ act, uint32_t root, uint32_t n, uint32_t ntris,
+    const float *__restrict__ wverts, uint32_t nwverts,
+    float g_aniso, uint32_t max_steps, uint64_t seed,
+    float *__restrict__ out_logw, uint8_t *__restrict__ out_exited) {
+    const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= n) return;
+    if (act && !act[gid]) { out_logw[3u * gid] = 0.f; out_logw[3u * gid + 1u] = 0.f; out_logw[3u * gid + 2u] = 0.f; out_exited[gid] = 0u; return; }
+    float px = pos[3u * gid], py = pos[3u * gid + 1u], pz = pos[3u * gid + 2u];
+    float dx = wdir[3u * gid], dy = wdir[3u * gid + 1u], dz = wdir[3u * gid + 2u];
+    float st0 = sigt[3u * gid], st1 = sigt[3u * gid + 1u], st2 = sigt[3u * gid + 2u];
+    float a0 = alpha[3u * gid], a1 = alpha[3u * gid + 1u], a2 = alpha[3u * gid + 2u];
+    float bd0 = 1.0f, bd1 = 1.0f, bd2 = 1.0f, lw0 = 0.0f, lw1 = 0.0f, lw2 = 0.0f;
+    const uint32_t mymat = walk_mat[gid];
+    uint64_t rng = seed ^ ((uint64_t)gid * 0x9E3779B97F4A7C15ull + 0x1234567ull);
+    uint32_t *r8 = rays + (size_t)gid * 8u;
+    uint32_t *h4 = hits + (size_t)gid * 4u;
+    bool exited = false;
+    for (uint32_t step = 0u; step < max_steps; step++) {
+        float inv = 1.0f / fmaxf(bd0 + bd1 + bd2, 1e-20f);
+        float pc0 = bd0 * inv, pc1 = bd1 * inv, pc2 = bd2 * inv;
+        float u0 = diffrt_rand(rng);
+        int ch = (u0 > pc0) + (u0 > (pc0 + pc1));
+        float stc = (ch == 0) ? st0 : ((ch == 1) ? st1 : st2);
+        float u1 = diffrt_rand(rng);
+        float tfree = -logf(1.0f - fminf(u1, 1.0f - 1e-7f)) / stc;
+        r8[0] = __float_as_uint(px); r8[1] = __float_as_uint(py); r8[2] = __float_as_uint(pz);
+        r8[3] = __float_as_uint(0.0f);
+        r8[4] = __float_as_uint(dx); r8[5] = __float_as_uint(dy); r8[6] = __float_as_uint(dz);
+        r8[7] = __float_as_uint(tfree);
+        diffrt_trace_one<W, STACK>(nodes, blocks, rays, hits, root, n, wverts, nwverts);
+        uint32_t prim = h4[3];
+        bool hit = (prim != LRT_HIP_NO_HIT);
+        float tts = hit ? __uint_as_float(h4[0]) : tfree;
+        float e0 = expf(-st0 * tts), e1 = expf(-st1 * tts), e2 = expf(-st2 * tts);
+        float pdf_sc = pc0 * st0 * e0 + pc1 * st1 * e1 + pc2 * st2 * e2;
+        float pdf_ex = pc0 * e0 + pc1 * e1 + pc2 * e2;
+        if (!hit) {
+            float lp = logf(fmaxf(pdf_sc, 1e-30f));
+            lw0 += logf(fmaxf(a0 * st0, 1e-30f)) - st0 * tts - lp;
+            lw1 += logf(fmaxf(a1 * st1, 1e-30f)) - st1 * tts - lp;
+            lw2 += logf(fmaxf(a2 * st2, 1e-30f)) - st2 * tts - lp;
+            float ps = fmaxf(pdf_sc, 1e-30f);
+            bd0 *= (a0 * st0 * e0) / ps; bd1 *= (a1 * st1 * e1) / ps; bd2 *= (a2 * st2 * e2) / ps;
+            px += tfree * dx; py += tfree * dy; pz += tfree * dz;
+            diffrt_hg(dx, dy, dz, g_aniso, rng);
+        } else {
+            float lpe = logf(fmaxf(pdf_ex, 1e-30f));
+            lw0 += -st0 * tts - lpe; lw1 += -st1 * tts - lpe; lw2 += -st2 * tts - lpe;
+            exited = (prim < ntris) && (tri_mat[prim] == mymat);
+            break;
+        }
+    }
+    out_logw[3u * gid] = lw0; out_logw[3u * gid + 1u] = lw1; out_logw[3u * gid + 2u] = lw2;
+    out_exited[gid] = exited ? 1u : 0u;
+}
+
 extern "C" {
 
 /* Wrap an external device pointer. The returned buffer does not own `dptr`;
@@ -255,6 +356,50 @@ int diffrt_trace_one_device(lrt_hip_engine *e, lrt_hip_scene *s,
         else DIFFRT_LAUNCH_ONE(8, 256);
     }
 #undef DIFFRT_LAUNCH_ONE
+    hipError_t hr = hipGetLastError();
+    if (hr != hipSuccess) { if (err) *err = LRT_RESULT_NOT_BUILT; return -1; }
+    if ((hr = hipStreamSynchronize(e->stream)) != hipSuccess) { if (err) *err = LRT_RESULT_NOT_BUILT; return -1; }
+    if (err) *err = LRT_RESULT_OK;
+    return 0;
+}
+
+
+int diffrt_sss_walk_device(lrt_hip_engine *e, lrt_hip_scene *s,
+                           lrt_hip_dbuffer *rays, lrt_hip_dbuffer *hits,
+                           lrt_hip_dbuffer *pos, lrt_hip_dbuffer *wdir,
+                           lrt_hip_dbuffer *sigt, lrt_hip_dbuffer *alpha,
+                           lrt_hip_dbuffer *walk_mat, lrt_hip_dbuffer *tri_mat,
+                           lrt_hip_dbuffer *act, uint32_t n, uint32_t ntris,
+                           float g_aniso, uint32_t max_steps, uint64_t seed,
+                           lrt_hip_dbuffer *logw, lrt_hip_dbuffer *exited,
+                           lrt_result *err) {
+    if (!e || !s || n == 0 || !rays || !hits || !pos || !wdir || !sigt || !alpha ||
+        !walk_mat || !tri_mat || !logw || !exited) {
+        if (err) *err = LRT_RESULT_INVALID_ARGUMENT; return -1;
+    }
+    const uint32_t W = s->layout, S = s->stack, root = s->root;
+    if (s->prim_kind != HIP_PRIM_TRI) { if (err) *err = LRT_RESULT_UNSUPPORTED; return -1; }
+#define DIFFRT_LAUNCH_WALK(w, st)                                              \
+    hipLaunchKernelGGL((k_sss_walk<w, st>), dim3((n + 63u) / 64u), dim3(64),   \
+        0, e->stream, s->d_nodes, s->d_blocks, (uint32_t *)rays->ptr,           \
+        (uint32_t *)hits->ptr, (const float *)pos->ptr, (const float *)wdir->ptr, \
+        (const float *)sigt->ptr, (const float *)alpha->ptr,                   \
+        (const uint32_t *)walk_mat->ptr, (const uint32_t *)tri_mat->ptr,       \
+        act ? (const uint8_t *)act->ptr : NULL, root, n, ntris,                \
+        s->d_wverts, s->nwverts, g_aniso, max_steps, seed,                     \
+        (float *)logw->ptr, (uint8_t *)exited->ptr)
+    if (W == 4u) {
+        if (S == 32u) DIFFRT_LAUNCH_WALK(4, 32);
+        else if (S == 64u) DIFFRT_LAUNCH_WALK(4, 64);
+        else if (S == 128u) DIFFRT_LAUNCH_WALK(4, 128);
+        else DIFFRT_LAUNCH_WALK(4, 256);
+    } else {
+        if (S == 32u) DIFFRT_LAUNCH_WALK(8, 32);
+        else if (S == 64u) DIFFRT_LAUNCH_WALK(8, 64);
+        else if (S == 128u) DIFFRT_LAUNCH_WALK(8, 128);
+        else DIFFRT_LAUNCH_WALK(8, 256);
+    }
+#undef DIFFRT_LAUNCH_WALK
     hipError_t hr = hipGetLastError();
     if (hr != hipSuccess) { if (err) *err = LRT_RESULT_NOT_BUILT; return -1; }
     if ((hr = hipStreamSynchronize(e->stream)) != hipSuccess) { if (err) *err = LRT_RESULT_NOT_BUILT; return -1; }
