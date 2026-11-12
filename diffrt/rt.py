@@ -66,7 +66,7 @@ def lib():
             'lrt_hip_scene_refit_device': (C.c_int, [P, P, P, C.c_uint32, P]),
             'diffrt_trace_one_device': (C.c_int, [P, P, P, C.c_uint32, P, P]),
             'diffrt_sss_walk_device': (C.c_int, [P, P, P, P, P, P, P, P, P, P, P, C.c_uint32, C.c_uint32,
-                                               C.c_float, C.c_uint32, C.c_uint64, P, P, P]),
+                                               C.c_float, C.c_uint32, C.c_uint64, P, P, P, P, P]),
             'diffrt_rt_version': (C.c_char_p, []),
         }
         for name, (res, args) in sig.items():
@@ -226,10 +226,11 @@ class Scene:
         hits = torch.empty((rays.shape[0], 4), dtype=torch.float32, device=rays.device)
         return self._device(fn, rays, hits, 'diffrt_trace_one_device')
 
-    def sss_walk_forward(self, pos, wdir, sigt, alpha, walk_mat, tri_mat, active, max_steps, g_aniso, seed):
+    def sss_walk_forward(self, pos, wdir, sigt, alpha, walk_mat, tri_mat, active, max_steps, g_aniso, seed,
+                         store_steps=False):
         """Fused forward random-walk SSS: one kernel per walk, looping diffrt_trace_one on-device (no per-step host
-        sync). Returns (logw (n,3), exited (n,) uint8, hits (n,4), rays (n,8)); the exit hit/ray are the last step's
-        scratch, for `interp.surface_points`. Forward only (no autograd)."""
+        sync). Returns (logw (n,3), exited (n,) uint8, hits (n,4), rays (n,8), tts, state); with store_steps,
+        tts/state are (max_steps,n) for a differentiable torch weight replay (else None). Forward only."""
         L, e = lib(), self.engine
         fn = getattr(L, 'diffrt_sss_walk_device', None)
         if fn is None or not self.gpu:
@@ -239,6 +240,8 @@ class Scene:
         hits = torch.empty((n, 4), dtype=torch.float32, device=dev)
         logw = torch.empty((n, 3), dtype=torch.float32, device=dev)
         exited = torch.empty((n,), dtype=torch.uint8, device=dev)
+        tts = torch.zeros((max_steps, n), dtype=torch.float32, device=dev) if store_steps else None
+        state = torch.zeros((max_steps, n), dtype=torch.uint8, device=dev) if store_steps else None
         e._sync_before_launch()
         buffs = []
 
@@ -253,16 +256,18 @@ class Scene:
             d_wm, d_tm = db(walk_mat), db(tri_mat)
             d_act = db(active) if active is not None else None
             d_lw, d_ex = db(logw), db(exited)
+            d_tts = db(tts) if tts is not None else None
+            d_state = db(state) if state is not None else None
             err = C.c_int(0)
             r = fn(e.ptr, self.gpu, d_rays, d_hits, d_pos, d_wdir, d_sigt, d_alpha, d_wm, d_tm, d_act,
                    n, tri_mat.shape[0], float(g_aniso), int(max_steps), C.c_uint64(int(seed)),
-                   d_lw, d_ex, C.byref(err))
+                   d_lw, d_ex, d_tts, d_state, C.byref(err))
             if r != 0:
                 _check(err, 'diffrt_sss_walk_device', e.ptr)
         finally:
             for d in buffs:
                 L.lrt_hip_dbuffer_unwrap(d)
-        return logw, exited, hits, rays
+        return logw, exited, hits, rays, tts, state
 
     def occluded(self, rays: torch.Tensor) -> torch.Tensor:
         rays = rays.contiguous()

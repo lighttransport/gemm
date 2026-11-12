@@ -358,7 +358,7 @@ class RandomWalkSSS:
         tm = sc.mat_id.to(torch.int32).contiguous()
         act = None if active is None else active.to(torch.uint8).contiguous()
         seed = int(torch.randint(0, 2 ** 31 - 1, (1,), generator=g, device=dev, dtype=torch.int64).item())
-        logw, exited, hits, rays = renderer.rt_scene.sss_walk_forward(
+        logw, exited, hits, rays, _, _ = renderer.rt_scene.sss_walk_forward(
             pos, wdir, sigma_t.detach().contiguous(), alpha.detach().contiguous(), wm, tm, act,
             self.max_steps, float(self.g), seed)
         valid = exited.bool()
@@ -373,8 +373,59 @@ class RandomWalkSSS:
         self.last_steps = self.max_steps
         return sp.P.detach(), Nx, weight, valid
 
+    def _replay_weight(self, tts, state, sigma_t, alpha):
+        """Differentiable weight replay from the fused walk's per-step (tts, state): the ray tracing stays on-device,
+        this reproduces the torch loop's log-weight accumulation with sigma_t/alpha live for autograd. state: 0
+        inactive, 1 scatter, 2 leave."""
+        st_d = sigma_t.detach()
+        logw = torch.zeros_like(sigma_t)
+        beta = torch.ones_like(sigma_t)
+        for k in range(tts.shape[0]):
+            st = state[k]
+            sc = st == 1
+            lv = st == 2
+            tt = tts[k]
+            pc = beta / beta.sum(-1, keepdim=True).clamp_min(1e-20)
+            e = torch.exp(-st_d * tt[:, None])
+            pdf_sc = (pc * st_d * e).sum(-1).clamp_min(1e-30)
+            pdf_ex = (pc * e).sum(-1).clamp_min(1e-30)
+            log_sc = torch.log((alpha * sigma_t).clamp_min(1e-30)) - sigma_t * tt[:, None] - torch.log(pdf_sc)[:, None]
+            log_ex = -sigma_t * tt[:, None] - torch.log(pdf_ex)[:, None]
+            logw = logw + torch.where(sc[:, None], log_sc, torch.where(lv[:, None], log_ex, torch.zeros_like(log_sc)))
+            with torch.no_grad():
+                beta = beta * torch.where(sc[:, None], (alpha.detach() * st_d * e) / pdf_sc[:, None],
+                                          torch.where(lv[:, None], e / pdf_ex[:, None], torch.ones_like(e)))
+        return torch.exp(logw).clamp_max(self.weight_clamp)
+
+    def _teleport_fused_grad(self, renderer, P, Ng, mat_id, params, r4, g, active, wo):
+        """Fused trace + differentiable replay: the walk runs on-device, the per-step (tts, state) drive a torch
+        log-weight replay so gradients reach sigma_t/alpha (and radius/albedo) exactly as the torch loop."""
+        sc = renderer.scene
+        dev = P.device
+        sigma_t, alpha = self.coefficients(params)
+        wdir = self.entry_direction(Ng.detach(), None if wo is None else wo.detach(), params, r4)
+        pos = (P.detach() - 1e-5 * (1 + P.detach().abs().max(-1, keepdim=True).values) * Ng.detach()).contiguous()
+        wm = mat_id.to(torch.int32).contiguous()
+        tm = sc.mat_id.to(torch.int32).contiguous()
+        act = None if active is None else active.to(torch.uint8).contiguous()
+        seed = int(torch.randint(0, 2 ** 31 - 1, (1,), generator=g, device=dev, dtype=torch.int64).item())
+        logw_det, exited, hits, rays, tts, state = renderer.rt_scene.sss_walk_forward(
+            pos, wdir, sigma_t.detach().contiguous(), alpha.detach().contiguous(), wm, tm, act,
+            self.max_steps, float(self.g), seed, store_steps=True)
+        weight = self._replay_weight(tts, state, sigma_t, alpha)
+        valid = exited.bool()
+        hits = torch.where(valid[:, None], hits, torch.zeros_like(hits))
+        sp = interp.surface_points(hits, rays[:, 4:7], sc.verts.detach(), sc.faces, sc.normals, sc.uvs, sc.mat_id)
+        Nx, Gx = _outward(sp)
+        weight = torch.where(valid[:, None], weight, torch.zeros_like(weight))
+        self.last_geometric_normal = Gx
+        self.last_steps = self.max_steps
+        return sp.P.detach(), Nx, weight, valid
+
     def teleport(self, renderer, P, Ng, Ns, mat_id, params, r4, g, active=None, wo=None):
-        if not torch.is_grad_enabled() and self._fuse_ok(renderer):
+        if self._fuse_ok(renderer):
+            if torch.is_grad_enabled():
+                return self._teleport_fused_grad(renderer, P, Ng, mat_id, params, r4, g, active, wo)
             return self._teleport_fused(renderer, P, Ng, mat_id, params, r4, g, active, wo)
         dev = P.device
         n = P.shape[0]
