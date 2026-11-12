@@ -64,5 +64,38 @@ class TestEdges(unittest.TestCase):
         e.close()
 
 
+class TestConeTier(unittest.TestCase):
+    """Three-tier emitter-cone weight used by SecondaryEdgeSampler._pick_edges (no GPU needed)."""
+
+    def test_outside_crossing_full(self):
+        import torch
+        from diffrt.edges import _cone_tier
+        # cone half-angle 30 deg: sin^2(half-angle) = 0.25
+        sin2 = torch.tensor([0.25, 0.25, 0.25])
+        # endpoint angles to the emitter centre: 60 deg (sin^2 = 0.75, outside), 0 deg (sin^2 = 0, inside)
+        cos0 = torch.tensor([0.5, 0.5, 1.0])
+        cos1 = torch.tensor([0.5, 1.0, 1.0])
+        near = torch.tensor([False, True, False])        # outside: no reach; crossing: reaches; full: dominates near
+        tier = _cone_tier(cos0, cos1, sin2, near)
+        self.assertAlmostEqual(float(tier[0]), 0.0)       # both endpoints outside the cone
+        self.assertAlmostEqual(float(tier[1]), 0.5)       # one endpoint in, arc reaches the cone -> crossing
+        self.assertAlmostEqual(float(tier[2]), 1.0)       # both endpoints inside -> full, even if near is False
+
+    def test_boundary_is_inside(self):
+        import torch
+        from diffrt.edges import _cone_tier
+        # endpoint exactly at the half-angle: sin^2(theta) == sin^2(half-angle) -> counted as inside (<=)
+        cosb = torch.tensor([0.8660254037844386, 0.8660254037844386])
+        tier = _cone_tier(cosb, cosb, torch.tensor([0.25, 0.25]), torch.tensor([True, True]))
+        self.assertAlmostEqual(float(tier[0]), 1.0)
+
+    def test_dip_is_partial(self):
+        import torch
+        from diffrt.edges import _cone_tier
+        # the arc reaches the cone (near) but neither endpoint is inside -> partial, not outside
+        tier = _cone_tier(torch.tensor([0.5]), torch.tensor([0.5]), torch.tensor([0.25]), torch.tensor([True]))
+        self.assertAlmostEqual(float(tier[0]), 0.5)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -187,6 +187,18 @@ def _morton3(P: torch.Tensor, bits=10) -> torch.Tensor:
     return key
 
 
+def _cone_tier(cos0: torch.Tensor, cos1: torch.Tensor, sin2_cone: torch.Tensor, near: torch.Tensor) -> torch.Tensor:
+    """Three-tier emitter-cone weight for a candidate arc (see SecondaryEdgeSampler._pick_edges).
+
+    cos0 / cos1 are the cosines of the angles between the emitter centre and the two arc endpoints (both in
+    [-1, 1]); sin2_cone = (light radius / distance)^2 = sin^2(cone half-angle); near marks arcs that reach the
+    cone at all. Returns 1.0 when both endpoints lie inside the cone (sin^2(theta) = 1 - cos^2(theta) <= sin^2
+    of the half-angle), 0.5 when the arc crosses the boundary (near but not fully inside), 0.0 outside."""
+    full = ((1.0 - cos0 * cos0) <= sin2_cone) & ((1.0 - cos1 * cos1) <= sin2_cone)
+    one = torch.ones_like(cos0)
+    return torch.where(full, one, torch.where(near, 0.5 * one, torch.zeros_like(one)))
+
+
 class SecondaryEdgeSampler:
     """Shadow / occlusion-edge gradients at primary shading points (see the module docstring)."""
 
@@ -370,15 +382,10 @@ class SecondaryEdgeSampler:
                     b1 = (cpd0 * dd1 - cpd1 * d01) / (crn * dn1 * qn).clamp_min(1e-30) >= -tolk
                     near = (h.abs() <= lr[k]) & b0 & b1 & (dn0.minimum(dn1) < dist + lr[k])
                     # three-tier boost instead of the binary near: 0 outside the emitter cone, 1/2 where the
-                    # arc crosses the cone boundary, 1 when both endpoints lie inside it. An endpoint is
-                    # inside when sin^2(theta) = 1 - cos^2(theta) <= sin^2(half-angle) = (lr/dist)^2.
+                    # arc crosses the cone boundary, 1 when both endpoints lie inside it.
                     cos0 = (cpd0 / (dist * dn0).clamp_min(1e-30)).clamp(-1.0, 1.0)
                     cos1 = (cpd1 / (dist * dn1).clamp_min(1e-30)).clamp(-1.0, 1.0)
-                    half2 = tolk * tolk
-                    full = ((1.0 - cos0 * cos0) <= half2) & ((1.0 - cos1 * cos1) <= half2)
-                    tier = torch.where(full, torch.ones_like(imp),
-                                       torch.where(near, torch.full_like(imp, 0.5), torch.zeros_like(imp)))
-                    imp = imp + tier
+                    imp = imp + _cone_tier(cos0, cos1, tolk * tolk, near)
             if getattr(self, 'debug', False):
                 self._imp_dbg = getattr(self, '_imp_dbg', {})
                 self._imp_dbg[q0] = imp.expand_as(w).reshape(gsz * C, lmax)
