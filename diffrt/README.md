@@ -357,7 +357,12 @@ prior (`--radius-bounds 1e-3,3e-3`) or fix it at a population value, and treat a
   `test_random_walk` still reproduces the furnace and the radius FD exactly). Measured 8 % faster on the half-space
   slab and 4 % on a dense 2 mm-mfp box (identical weights): these small scenes are per-ray-overhead bound, not ray
   length bound. The larger win is fewer ray traces per walk (a fused HIPRTC walk kernel, or a Dwivedi-style skip of
-  the deep optical path), which is still open.
+  the deep optical path), which is still open. **Active-set compaction was tried and rejected (2026-11-13):** tracing
+  only the still-walking walks is a pessimisation in the dense skin regime -- most walks hit `max_steps`, so the active
+  set stays ~n and the gather/scatter overhead dominates (200k walks x512, dense 2 mm-mfp box: 1217 -> 1383 ms when the
+  per-step variates are still drawn for all n to keep the seeded realisation bit-identical; without that, ~11 % faster
+  but the changed realisation flips the noisy radius-FD test). So the step count itself, not the exited-walk rays, is
+  the cost; reducing it needs an approximate deep-path skip, which would break the exact furnace / half-space tests.
 - Mitsuba3 (LLVM) cross-check of the no-SSS sphere (optional). The forward model is already cross-checked on a
   plane + quad area light (`diffrt/reference/mitsuba_check.py`: ratio 1.0003, 0.48 % per pixel); a Mitsuba venv now
   exists at `tmp/mitsuba-venv` (Mitsuba 3.9.1).
