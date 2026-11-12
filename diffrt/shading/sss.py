@@ -380,7 +380,11 @@ class RandomWalkSSS:
         st_d = sigma_t.detach()
         logw = torch.zeros_like(sigma_t)
         beta = torch.ones_like(sigma_t)
-        for k in range(tts.shape[0]):
+        # skip trailing steps where no walk is active: one small reduction + one host sync, instead of looping the
+        # full max_steps (most walks exit long before max_steps in non-dense media)
+        nzr = torch.nonzero((state != 0).any(dim=1), as_tuple=False)
+        last = int(nzr[-1, 0]) if nzr.numel() else -1
+        for k in range(last + 1):
             st = state[k]
             sc = st == 1
             lv = st == 2

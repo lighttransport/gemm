@@ -61,6 +61,57 @@ class TestRandomWalk(unittest.TestCase):
             self.assertAlmostEqual(float(w.mean()), A, delta=0.012)
             R.rt_scene.close()
 
+    def test_grad_path_fused_and_matches_torch(self):
+        """render_grad uses the fused walk (sss_walk_forward) and the seed-averaged radius gradient matches the torch
+        per-step path."""
+        import torch
+        from diffrt import scenes, integrator, camera
+        from diffrt.shading import openpbr, sss
+        from diffrt.scenes import quad, append_mesh, emitter_material
+        if getattr(sss.rt.lib(), 'diffrt_sss_walk_device', None) is None:
+            self.skipTest('libdiffrt_rt.so predates diffrt_sss_walk_device; rebuild: make -C diffrt/native')
+        MAT = dict(base_weight=1.0, base_color=(0.8, 0.6, 0.4), subsurface_color=(0.8, 0.6, 0.4),
+                   subsurface_weight=1.0, subsurface_radius=0.3, subsurface_radius_scale=(1.0, 0.7, 0.5),
+                   specular_weight=0.0)
+        sl = scenes.slab_scene('cuda', MAT, half=3.0, depth=3.0)
+        V, F = quad((1.0, 0.6, 0.0), (0, -1, 0), 0.5, up=(0, 0, 1))
+        sl = append_mesh(sl, V, F, emitter_material('quad_light', (1, 1, 1), 20.0), 'quad_light')
+        hw = (48, 48)
+        view = camera.View(camera.make_camera((0, 3.0, 0.001), (0, 0, 0), 50, hw), hw)
+        mats = openpbr.MaterialSet(sl.materials, sl.textures)
+        R = integrator.Renderer(sl, self.engine, mats, None)
+        region = torch.zeros(hw, dtype=torch.bool, device='cuda')
+        region[:, :hw[1] // 2 - 4] = True
+        p = mats.params['subsurface_radius']
+        p.requires_grad_(True)
+
+        def grad(fused, seeds):
+            m = sss.RandomWalkSSS()
+            if not fused:
+                m._fuse_ok = lambda r: False
+            calls = []
+            orig = R.rt_scene.sss_walk_forward
+            R.rt_scene.sss_walk_forward = lambda *a, **k: (calls.append(1), orig(*a, **k))[1]
+            p.grad = None
+            try:
+                for sd in seeds:
+                    opt = integrator.RenderOptions(spp=64, max_depth=2, batch_spp=16, chunk_spp=16, sss=m, seed=sd)
+                    R.render_grad(view, opt)[region].mean().backward()
+            finally:
+                R.rt_scene.sss_walk_forward = orig
+            return float(p.grad[0, 0]) / len(seeds), len(calls)
+
+        seeds = range(5, 13)
+        gf, cf = grad(True, seeds)
+        gt, ct = grad(False, seeds)
+        self.assertGreater(cf, 0)               # gradient path uses the fused kernel
+        self.assertEqual(ct, 0)                 # torch path does not
+        self.assertGreater(gt, 0.0)
+        self.assertGreater(gf, 0.0)
+        self.assertLess(abs(gf - gt), 0.7 * abs(gt))   # heavy-tailed; 8 seeds each
+        print('grad fused', round(gf, 6), 'torch', round(gt, 6), 'fused calls', cf)
+        R.rt_scene.close()
+
     def test_fused_forward_matches_torch(self):
         """RandomWalkSSS.teleport uses the fused on-device walk under no_grad, and its forward mean matches the
         torch per-step walk (Has A only if the native lib was rebuilt; otherwise skip)."""
