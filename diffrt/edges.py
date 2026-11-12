@@ -22,7 +22,8 @@ plane (x, v0, v1) (tangent to the direction sphere, normal to the projected arc)
     ∂/∂θ ∫ g dω (boundary) = ∫_arc (g₋ − g₊) · (m̂ · ∂ω/∂θ) dl_ω,     dl_ω = |(I − ωωᵀ)(v1 − v0)| / |p − x| dt.
 
 Shading points come from uniformly placed camera rays, edges are sampled per point in proportion to their arc
-angle (boosted where the arc crosses an emitter's cone, so shadow edges get most samples), and g± are evaluated
+angle (boosted 0 / 1/2 / 1 where the arc is outside / crosses / lies fully inside an emitter's cone, so shadow
+edges get most samples), and g± are evaluated
 with one path traced on each side of the edge (depth max_depth - 1). Only primary shading points are handled
 (shadow edges seen in mirror/indirect paths are not); the shading point follows its surface (camera ray re-intersected,
 as in the interior term) so self-shadowing gets the relative motion; emitters are treated as fixed, and SSS materials
@@ -368,7 +369,16 @@ class SecondaryEdgeSampler:
                     b0 = (dd0 * cpd1 - d01 * cpd0) / (crn * dn0 * qn).clamp_min(1e-30) >= -tolk
                     b1 = (cpd0 * dd1 - cpd1 * d01) / (crn * dn1 * qn).clamp_min(1e-30) >= -tolk
                     near = (h.abs() <= lr[k]) & b0 & b1 & (dn0.minimum(dn1) < dist + lr[k])
-                    imp = imp + near.float()
+                    # three-tier boost instead of the binary near: 0 outside the emitter cone, 1/2 where the
+                    # arc crosses the cone boundary, 1 when both endpoints lie inside it. An endpoint is
+                    # inside when sin^2(theta) = 1 - cos^2(theta) <= sin^2(half-angle) = (lr/dist)^2.
+                    cos0 = (cpd0 / (dist * dn0).clamp_min(1e-30)).clamp(-1.0, 1.0)
+                    cos1 = (cpd1 / (dist * dn1).clamp_min(1e-30)).clamp(-1.0, 1.0)
+                    half2 = tolk * tolk
+                    full = ((1.0 - cos0 * cos0) <= half2) & ((1.0 - cos1 * cos1) <= half2)
+                    tier = torch.where(full, torch.ones_like(imp),
+                                       torch.where(near, torch.full_like(imp, 0.5), torch.zeros_like(imp)))
+                    imp = imp + tier
             if getattr(self, 'debug', False):
                 self._imp_dbg = getattr(self, '_imp_dbg', {})
                 self._imp_dbg[q0] = imp.expand_as(w).reshape(gsz * C, lmax)
