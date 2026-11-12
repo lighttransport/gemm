@@ -61,6 +61,50 @@ class TestRandomWalk(unittest.TestCase):
             self.assertAlmostEqual(float(w.mean()), A, delta=0.012)
             R.rt_scene.close()
 
+    def test_fused_forward_matches_torch(self):
+        """RandomWalkSSS.teleport uses the fused on-device walk under no_grad, and its forward mean matches the
+        torch per-step walk (Has A only if the native lib was rebuilt; otherwise skip)."""
+        import torch
+        from diffrt import scenes, integrator
+        from diffrt.shading import openpbr, sss
+        if getattr(sss.rt.lib(), 'diffrt_sss_walk_device', None) is None:
+            self.skipTest('libdiffrt_rt.so predates diffrt_sss_walk_device; rebuild: make -C diffrt/native')
+        dev, A, n = 'cuda', 0.8, 50000
+        sc = scenes.slab_scene(dev, dict(base_weight=1.0, base_color=(A,) * 3, subsurface_color=(A,) * 3,
+                                         subsurface_weight=1.0, subsurface_radius=0.1,
+                                         subsurface_radius_scale=(1, 1, 1), specular_weight=0.0))
+        R = integrator.Renderer(sc, self.engine, openpbr.MaterialSet(sc.materials, {}), None)
+        P = torch.zeros(n, 3, device=dev)
+        P[:, 0] = torch.rand(n, device=dev) * 2 - 1
+        P[:, 2] = torch.rand(n, device=dev) * 2 - 1
+        N = torch.tensor([0., 1., 0.], device=dev).expand(n, 3).contiguous()
+        mid = torch.zeros(n, dtype=torch.long, device=dev)
+        params = R.mats.gather(mid, torch.zeros(n, 2, device=dev))
+
+        def mean(fused):
+            m = sss.RandomWalkSSS(mode='cb', max_steps=512)
+            if not fused:
+                m._fuse_ok = lambda r: False
+            calls = []
+            orig = R.rt_scene.sss_walk_forward
+            R.rt_scene.sss_walk_forward = lambda *a, **k: (calls.append(1), orig(*a, **k))[1]
+            try:
+                g = torch.Generator(device=dev).manual_seed(1)
+                with torch.no_grad():
+                    _, _, w, _ = m.teleport(R, P, N, N, mid, params, torch.rand(n, 4, generator=g, device=dev), g)
+            finally:
+                R.rt_scene.sss_walk_forward = orig
+            return float(w.mean()), len(calls)
+
+        mt, ct = mean(False)
+        mf, cf = mean(True)
+        self.assertEqual(ct, 0)                          # torch path never calls the fused kernel
+        self.assertGreater(cf, 0)                        # fused path actually ran
+        self.assertAlmostEqual(mt, A, delta=0.02)
+        self.assertAlmostEqual(mf, A, delta=0.02)
+        self.assertAlmostEqual(mf, mt, delta=0.02)       # fused == torch forward mean
+        R.rt_scene.close()
+
     def test_furnace_matches_cycles_skin(self):
         """Cycles 5.2.3 RANDOM_WALK_SKIN furnace on the unit sphere (radius .1): .816 (A=.8), .519 (A=.5)."""
         from diffrt import scenes, integrator, camera
