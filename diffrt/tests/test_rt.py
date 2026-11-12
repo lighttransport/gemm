@@ -47,6 +47,15 @@ class TestRt(unittest.TestCase):
         occ = self.scene.occluded(self.rays)
         self.assertTrue(bool((occ == mask).all()))
 
+    def test_trace_one_matches_trace(self):
+        """The __device__ diffrt_trace_one traversal (fused-walk first step) is bit-identical to LightRT's trace."""
+        if getattr(self.rt.lib(), 'diffrt_trace_one_device', None) is None:
+            self.skipTest('libdiffrt_rt.so predates diffrt_trace_one_device; rebuild: make -C diffrt/native')
+        torch = self.torch
+        h = self.scene.trace(self.rays)
+        h1 = self.scene.trace_one(self.rays)
+        self.assertTrue(bool((h.view(torch.int32) == h1.view(torch.int32)).all()))
+
     def test_torch_stream_repeat(self):
         torch = self.torch
         ref = self.scene.trace(self.rays).view(torch.int32)

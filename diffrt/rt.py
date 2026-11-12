@@ -64,10 +64,13 @@ def lib():
             'lrt_hip_scene_trace_device': (C.c_int, [P, P, P, C.c_uint32, P, P]),
             'lrt_hip_scene_occluded_device': (C.c_int, [P, P, P, C.c_uint32, P, P]),
             'lrt_hip_scene_refit_device': (C.c_int, [P, P, P, C.c_uint32, P]),
+            'diffrt_trace_one_device': (C.c_int, [P, P, P, C.c_uint32, P, P]),
             'diffrt_rt_version': (C.c_char_p, []),
         }
         for name, (res, args) in sig.items():
-            fn = getattr(L, name)
+            fn = getattr(L, name, None)
+            if fn is None and name == 'diffrt_trace_one_device':   # optional: an older prebuilt .so lacks it
+                continue
             fn.restype, fn.argtypes = res, args
         _LIB = L
     return _LIB
@@ -210,6 +213,16 @@ class Scene:
         rays = rays.contiguous()
         hits = torch.empty((rays.shape[0], 4), dtype=torch.float32, device=rays.device)
         return self._device(lib().lrt_hip_scene_trace_device, rays, hits, 'trace_device')
+
+    def trace_one(self, rays: torch.Tensor) -> torch.Tensor:
+        """Same as `trace`, but via the __device__ `diffrt_trace_one` traversal (fused-walk first step).
+        Validated to be bit-identical to `trace` on the same rays."""
+        fn = getattr(lib(), 'diffrt_trace_one_device', None)
+        if fn is None:
+            raise RuntimeError('libdiffrt_rt.so predates diffrt_trace_one_device; rebuild: make -C diffrt/native')
+        rays = rays.contiguous()
+        hits = torch.empty((rays.shape[0], 4), dtype=torch.float32, device=rays.device)
+        return self._device(fn, rays, hits, 'diffrt_trace_one_device')
 
     def occluded(self, rays: torch.Tensor) -> torch.Tensor:
         rays = rays.contiguous()

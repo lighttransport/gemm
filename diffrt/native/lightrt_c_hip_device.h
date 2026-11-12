@@ -30,10 +30,6 @@ extern "C" {
 #define LRT_HIP_CAP_FP8  (1u << 5)
 #endif
 
-typedef enum lrt_hip_trace_mode {
-    LRT_HIP_TRACE_EXACT_FP32 = 0 /* only mode implemented */
-} lrt_hip_trace_mode;
-
 typedef struct lrt_hip_scene lrt_hip_scene;
 typedef struct lrt_hip_dbuffer lrt_hip_dbuffer;
 
