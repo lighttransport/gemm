@@ -1,0 +1,269 @@
+"""ctypes binding of libdiffrt_rt.so: LightRT triangle BVH (CPU build) + HIP trace on torch tensors.
+
+Import torch before this module so both share one HIP runtime instance. All device
+entry points synchronize the engine stream before returning, and `Scene.trace`
+synchronizes torch's current stream before launching, so no explicit sync is needed
+around calls from torch code.
+"""
+import ctypes as C
+import os
+from pathlib import Path
+
+import numpy as np
+import torch
+
+_LIB = None
+LIB_PATH = Path(__file__).parent / 'native' / 'libdiffrt_rt.so'
+
+RAY_DTYPE = np.dtype([('org', np.float32, 3), ('tmin', np.float32), ('dir', np.float32, 3), ('tmax', np.float32)])
+HIT_DTYPE = np.dtype([('t', np.float32), ('u', np.float32), ('v', np.float32), ('prim_id', np.uint32)])
+NO_HIT = 0xFFFFFFFF
+RESULT_NAMES = ['OK', 'INVALID_ARGUMENT', 'OUT_OF_MEMORY', 'CANCELED', 'NOT_BUILT',
+                'TRAVERSAL_OVERFLOW', 'INVALID_BOUNDS', 'BUILD_LIMIT', 'UNSUPPORTED']
+QUALITY = dict(fast=0, default=1, hq=2)
+BATCH = dict(auto=0, coherent=1, incoherent=2)
+
+
+class RtError(RuntimeError):
+    pass
+
+
+class _BuildOptions(C.Structure):
+    _fields_ = [('quality', C.c_int), ('layout', C.c_int), ('max_leaf_size', C.c_uint), ('num_threads', C.c_uint)]
+
+
+class _EngineOptions(C.Structure):
+    _fields_ = [('device_index', C.c_int), ('flags', C.c_uint32)]
+
+
+def lib():
+    global _LIB
+    if _LIB is None:
+        if not LIB_PATH.is_file():
+            raise RtError(f'{LIB_PATH} missing: run make -C diffrt/native')
+        L = C.CDLL(str(LIB_PATH), mode=os.RTLD_GLOBAL)
+        P = C.c_void_p
+        sig = {
+            'lrt_tri_scene_build_indexed': (P, [P, C.c_size_t, P, C.c_size_t, P, P]),
+            'lrt_tri_scene_free': (None, [P]),
+            'lrt_tri_scene_refit': (C.c_int, [P, P, C.c_size_t]),
+            'lrt_tri_intersect1N': (None, [P, P, P, C.c_size_t, C.c_int]),
+            'lrt_tri_occluded1N': (None, [P, P, P, C.c_size_t, C.c_int]),
+            'lrt_hip_engine_create': (P, [P, P]),
+            'lrt_hip_engine_destroy': (None, [P]),
+            'lrt_hip_engine_device_name': (C.c_char_p, [P]),
+            'lrt_hip_engine_last_error': (C.c_char_p, [P]),
+            'lrt_hip_engine_device': (C.c_int, [P]),
+            'lrt_hip_engine_set_stream': (C.c_int, [P, P]),
+            'lrt_hip_engine_stream_': (P, [P]),
+            'lrt_hip_scene_upload': (P, [P, P, P]),
+            'lrt_hip_scene_free': (None, [P, P]),
+            'lrt_hip_dbuffer_wrap': (P, [P, C.c_size_t]),
+            'lrt_hip_dbuffer_rewrap': (None, [P, P, C.c_size_t]),
+            'lrt_hip_dbuffer_unwrap': (None, [P]),
+            'lrt_hip_scene_trace_device': (C.c_int, [P, P, P, C.c_uint32, P, P]),
+            'lrt_hip_scene_occluded_device': (C.c_int, [P, P, P, C.c_uint32, P, P]),
+            'lrt_hip_scene_refit_device': (C.c_int, [P, P, P, C.c_uint32, P]),
+            'diffrt_rt_version': (C.c_char_p, []),
+        }
+        for name, (res, args) in sig.items():
+            fn = getattr(L, name)
+            fn.restype, fn.argtypes = res, args
+        _LIB = L
+    return _LIB
+
+
+def _check(err, what, engine=None):
+    if err.value != 0:
+        name = RESULT_NAMES[err.value] if err.value < len(RESULT_NAMES) else err.value
+        msg = lib().lrt_hip_engine_last_error(engine).decode() if engine else ''
+        raise RtError(f'{what}: {name} {msg}'.strip())
+
+
+def _dptr(t: torch.Tensor):
+    assert t.is_cuda and t.is_contiguous(), 'device-contiguous tensor required'
+    return C.c_void_p(t.data_ptr()), t.numel() * t.element_size()
+
+
+class Engine:
+    """One HIP engine (compiles the trace kernel at creation; reuse it)."""
+
+    def __init__(self, device: int | None = None):
+        L = lib()
+        dev = torch.cuda.current_device() if device is None else device
+        opts = _EngineOptions(dev, 0)
+        err = C.c_int(0)
+        self.ptr = L.lrt_hip_engine_create(C.byref(opts), C.byref(err))
+        if not self.ptr:
+            _check(err, 'lrt_hip_engine_create')
+        self.device = L.lrt_hip_engine_device(self.ptr)
+        if self.device != dev:
+            raise RtError(f'engine device {self.device} != torch device {dev}')
+        self.name = L.lrt_hip_engine_device_name(self.ptr).decode()
+        self._wrap = [L.lrt_hip_dbuffer_wrap(C.c_void_p(16), 1) for _ in range(3)]
+        self.torch_stream = None   # torch.cuda.Stream the engine kernels run on (None = engine's own stream)
+        self._own_stream = L.lrt_hip_engine_stream_(self.ptr)   # restored before destroy (destroy frees it)
+
+    def use_torch_stream(self, stream: torch.cuda.Stream | None = None):
+        """Run LightRT kernels on torch's current (or given) stream."""
+        stream = stream or torch.cuda.current_stream(self.device)
+        if stream.cuda_stream == 0:          # torch's default (NULL) stream: keep the engine stream, sync explicitly
+            self.restore_stream()
+            return
+        lib().lrt_hip_engine_set_stream(self.ptr, C.c_void_p(stream.cuda_stream))
+        self.torch_stream = stream
+
+    def restore_stream(self):
+        lib().lrt_hip_engine_set_stream(self.ptr, C.c_void_p(self._own_stream))
+        self.torch_stream = None
+
+    def _sync_before_launch(self):
+        """LightRT kernels run on their own stream unless use_torch_stream() was called: order them after torch work."""
+        cur = torch.cuda.current_stream(self.device)
+        if self.torch_stream is None or self.torch_stream.cuda_stream != cur.cuda_stream:
+            cur.synchronize()
+
+    def close(self):
+        if getattr(self, 'ptr', None):
+            L = lib()
+            self.restore_stream()
+            for w in self._wrap:
+                L.lrt_hip_dbuffer_unwrap(w)
+            L.lrt_hip_engine_destroy(self.ptr)
+            self.ptr = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class Scene:
+    """Triangle scene: CPU BVH (`lrt_tri_scene_build_indexed`) plus a device copy for HIP tracing."""
+
+    def __init__(self, engine: Engine | None, verts: np.ndarray, faces: np.ndarray, quality='default',
+                 threads=0):
+        L = lib()
+        self.engine = engine
+        self.verts = np.ascontiguousarray(verts, dtype=np.float32).reshape(-1, 3)
+        self.faces = np.ascontiguousarray(faces, dtype=np.uint32).reshape(-1, 3)
+        opts = _BuildOptions(QUALITY[quality], 0, 0, threads)
+        err = C.c_int(0)
+        self.cpu = L.lrt_tri_scene_build_indexed(self.verts.ctypes.data_as(C.c_void_p), len(self.verts),
+                                                 self.faces.ctypes.data_as(C.c_void_p), len(self.faces),
+                                                 C.byref(opts), C.byref(err))
+        if not self.cpu:
+            _check(err, 'lrt_tri_scene_build_indexed')
+        self.gpu = None
+        if engine is not None:
+            self.gpu = L.lrt_hip_scene_upload(engine.ptr, self.cpu, C.byref(err))
+            if not self.gpu:
+                _check(err, 'lrt_hip_scene_upload', engine.ptr)
+
+    @classmethod
+    def from_mesh(cls, engine, verts, faces, **kw):
+        if isinstance(verts, torch.Tensor):
+            verts = verts.detach().cpu().numpy()
+        if isinstance(faces, torch.Tensor):
+            faces = faces.detach().cpu().numpy()
+        return cls(engine, verts, faces, **kw)
+
+    @property
+    def ntris(self):
+        return len(self.faces)
+
+    # ---- CPU reference paths -------------------------------------------------
+    def trace_cpu(self, rays: np.ndarray, hint='auto') -> np.ndarray:
+        rays = np.ascontiguousarray(rays).view(RAY_DTYPE).reshape(-1)
+        hits = np.empty(len(rays), HIT_DTYPE)
+        lib().lrt_tri_intersect1N(self.cpu, rays.ctypes.data_as(C.c_void_p), hits.ctypes.data_as(C.c_void_p),
+                                  len(rays), BATCH[hint])
+        return hits
+
+    def occluded_cpu(self, rays: np.ndarray, hint='auto') -> np.ndarray:
+        rays = np.ascontiguousarray(rays).view(RAY_DTYPE).reshape(-1)
+        occ = np.empty(len(rays), np.uint8)
+        lib().lrt_tri_occluded1N(self.cpu, rays.ctypes.data_as(C.c_void_p), occ.ctypes.data_as(C.c_void_p),
+                                 len(rays), BATCH[hint])
+        return occ.astype(bool)
+
+    # ---- HIP device paths (torch tensors in, torch tensors out, no copies) ----
+    def _device(self, fn, rays: torch.Tensor, out: torch.Tensor, what):
+        assert self.gpu, 'scene has no device copy (engine=None)'
+        L, e = lib(), self.engine
+        assert rays.dtype == torch.float32 and rays.shape[-1] == 8, 'rays: (n,8) float32'
+        n = rays.shape[0]
+        e._sync_before_launch()
+        p, b = _dptr(rays)
+        L.lrt_hip_dbuffer_rewrap(e._wrap[0], p, b)
+        p, b = _dptr(out)
+        L.lrt_hip_dbuffer_rewrap(e._wrap[1], p, b)
+        err = C.c_int(0)
+        r = fn(e.ptr, self.gpu, e._wrap[0], n, e._wrap[1], C.byref(err))
+        if r != 0:
+            _check(err, what, e.ptr)
+        return out
+
+    def trace(self, rays: torch.Tensor) -> torch.Tensor:
+        """rays (n,8) f32 [org, tmin, dir, tmax] -> hits (n,4) f32 viewed as {t,u,v,prim_id(bits)}."""
+        rays = rays.contiguous()
+        hits = torch.empty((rays.shape[0], 4), dtype=torch.float32, device=rays.device)
+        return self._device(lib().lrt_hip_scene_trace_device, rays, hits, 'trace_device')
+
+    def occluded(self, rays: torch.Tensor) -> torch.Tensor:
+        rays = rays.contiguous()
+        occ = torch.empty((rays.shape[0],), dtype=torch.uint8, device=rays.device)
+        return self._device(lib().lrt_hip_scene_occluded_device, rays, occ, 'occluded_device').bool()
+
+    def refit(self, tri_verts: torch.Tensor):
+        """tri_verts (ntris,9) f32 de-indexed triangle soup on the device (also refits the CPU BVH lazily: no)."""
+        L, e = lib(), self.engine
+        tri_verts = tri_verts.detach().contiguous()
+        assert tri_verts.shape == (self.ntris, 9)
+        e._sync_before_launch()
+        p, b = _dptr(tri_verts)
+        L.lrt_hip_dbuffer_rewrap(e._wrap[2], p, b)
+        err = C.c_int(0)
+        if L.lrt_hip_scene_refit_device(e.ptr, self.gpu, e._wrap[2], self.ntris, C.byref(err)) != 0:
+            _check(err, 'refit_device', e.ptr)
+
+    def refit_cpu(self, tri_verts: np.ndarray):
+        tri_verts = np.ascontiguousarray(tri_verts, np.float32).reshape(-1)
+        err = lib().lrt_tri_scene_refit(self.cpu, tri_verts.ctypes.data_as(C.c_void_p), self.ntris)
+        if err != 0:
+            raise RtError(f'refit_cpu: {RESULT_NAMES[err]}')
+
+    def close(self):
+        L = lib()
+        if getattr(self, 'gpu', None):
+            L.lrt_hip_scene_free(self.engine.ptr, self.gpu)
+            self.gpu = None
+        if getattr(self, 'cpu', None):
+            L.lrt_tri_scene_free(self.cpu)
+            self.cpu = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def unpack_hits(hits: torch.Tensor):
+    """(n,4) f32 -> t, u, v (f32) and prim_id (int64; -1 for miss), plus a hit mask."""
+    prim = hits[:, 3].view(torch.int32).long()
+    miss = prim == -1
+    return hits[:, 0], hits[:, 1], hits[:, 2], prim.masked_fill(miss, -1), ~miss
+
+
+def make_rays(org: torch.Tensor, dir: torch.Tensor, tmin=0.0, tmax=float('inf')) -> torch.Tensor:
+    """Pack (n,3) origins/directions into the (n,8) lrt_ray layout."""
+    n = dir.shape[0]
+    org = org.expand(n, 3) if org.dim() == 1 else org
+    r = torch.empty((n, 8), dtype=torch.float32, device=dir.device)
+    r[:, 0:3] = org
+    r[:, 3] = tmin
+    r[:, 4:7] = dir
+    r[:, 7] = tmax if tmax != float('inf') else 3.0e38
+    return r
