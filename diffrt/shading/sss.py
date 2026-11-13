@@ -404,28 +404,26 @@ class RandomWalkSSS:
         return sp.P.detach(), Nx, weight, valid
 
     def _replay_weight(self, tts, state, lps, lpe, sigma_t, alpha):
-        """Differentiable weight replay from the fused walk's per-step outputs. The kernel already computes the
-        (detached) channel pdfs lps/lpe (it needs them for its own hero-channel sampling), so this only needs the
-        vectorised differentiable log-weight: logw = sum(log(alpha*sigma_t) - sigma_t*tt - log(pdf)).
+        """Differentiable weight replay from the fused walk's per-step outputs (kernel pdfs lps/lpe are detached).
+
+        The per-step accumulation telescopes into whole-buffer reductions, because every step's contribution is
+        `-sigma_t*t_k` and the scattering steps additionally add `log(alpha*sigma_t)` once and subtract their
+        `log pdf`:
+
+            logw = N_sc*log(alpha*sigma_t) - sigma_t*T - sum_{scatter} lps - sum_{leave} lpe
+
+        with T = sum of the step distances and N_sc = number of scattering steps. This allocates no (steps,n,3)
+        temporaries and needs no host sync to find the last active step (steps past an exit hold t=0, state=0).
         state: 0 inactive, 1 scatter, 2 leave."""
-        nzr = torch.nonzero((state != 0).any(dim=1), as_tuple=False)
-        last = int(nzr[-1, 0]) if nzr.numel() else -1
-        if last < 0:
-            return torch.ones_like(sigma_t)
-        S = last + 1
-        tt = tts[:S]
+        sc = state == 1
+        ex = state == 2
+        nsc = sc.sum(0).to(sigma_t.dtype)                                # (n,) scattering steps per walk
+        total = tts.sum(0)                                               # (n,) path length
+        zero = torch.zeros((), dtype=lps.dtype, device=lps.device)
+        ls = torch.where(sc, lps, zero).sum(0)                           # (n,) sum of scatter log-pdfs
+        le = torch.where(ex, lpe, zero).sum(0)                           # (n,) sum of exit log-pdfs
         logas = torch.log((alpha * sigma_t).clamp_min(1e-30))            # (n,3)
-        logw = torch.zeros_like(sigma_t)
-        cz = 32
-        for c0 in range(0, S, cz):
-            c1 = min(S, c0 + cz)
-            t = tt[c0:c1]                                                # (c,n)
-            base = -sigma_t[None] * t[..., None]                         # (c,n,3)
-            log_sc = logas[None] + base - lps[c0:c1][..., None]
-            log_ex = base - lpe[c0:c1][..., None]
-            sc = (state[c0:c1] == 1)[..., None]
-            lv = (state[c0:c1] == 2)[..., None]
-            logw = logw + torch.where(sc, log_sc, torch.where(lv, log_ex, torch.zeros_like(log_sc))).sum(0)
+        logw = logas * nsc[:, None] - sigma_t * total[:, None] - ls[:, None] - le[:, None]
         return torch.exp(logw).clamp_max(self.weight_clamp)
 
     def _teleport_fused_grad(self, renderer, P, Ng, mat_id, params, r4, g, active, wo):

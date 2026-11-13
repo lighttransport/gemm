@@ -244,8 +244,10 @@ class Scene:
         exited = torch.empty((n,), dtype=torch.uint8, device=dev)
         tts = torch.zeros((max_steps, n), dtype=torch.float32, device=dev) if store_steps else None
         state = torch.zeros((max_steps, n), dtype=torch.uint8, device=dev) if store_steps else None
-        lps = torch.empty((max_steps, n), dtype=torch.float32, device=dev) if store_steps else None
-        lpe = torch.empty((max_steps, n), dtype=torch.float32, device=dev) if store_steps else None
+        # zero-initialised: steps after a walk's exit are never written, and the replay reduces over the whole
+        # buffer (a stale 0*inf would poison the sum)
+        lps = torch.zeros((max_steps, n), dtype=torch.float32, device=dev) if store_steps else None
+        lpe = torch.zeros((max_steps, n), dtype=torch.float32, device=dev) if store_steps else None
         e._sync_before_launch()
         buffs = []
 
