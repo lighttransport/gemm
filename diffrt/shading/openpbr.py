@@ -111,7 +111,12 @@ class MaterialSet(torch.nn.Module):
             off[name] = (pos, c)
             pos += 3
         # ONE embedding lookup (one sort-based backward) for all params instead of one per param
-        emb = Fn.embedding(mat_id, torch.cat(cols, dim=1))
+        stacked = torch.cat(cols, dim=1)
+        if bool((mat_id == mat_id[:1]).all()):
+            # uniform material (the common head-fit case): broadcast one row -> a sum in the backward, not a sort
+            emb = stacked[int(mat_id[0])].expand(mat_id.shape[0], -1)
+        else:
+            emb = Fn.embedding(mat_id, stacked)
         try:
             return {name: self.lookup(name, mat_id, uv, emb[:, off[name][0]:off[name][0] + off[name][1]])
                     for name in PARAM_NAMES}
