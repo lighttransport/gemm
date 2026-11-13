@@ -161,7 +161,13 @@ class EnvSH9(torch.nn.Module):
             self.mask[4:] = 0
 
     def radiance(self, d):
-        return (sh9_basis(d) @ (self.coeffs * self.mask)).clamp_min(0)
+        b = sh9_basis(d)                                   # (n,9)
+        c = self.coeffs * self.mask                        # (9,3)
+        # explicit 9-term sum: a tall-skinny (n,9)@(9,3) rocBLAS GEMM is overhead-bound (~15 ms at n=3e5)
+        L = b[:, 0:1] * c[0]
+        for k in range(1, 9):
+            L = L + b[:, k:k + 1] * c[k]
+        return L.clamp_min(0)
 
     def pdf(self, d):
         return torch.full((d.shape[0],), 1 / (4 * math.pi), device=d.device)
