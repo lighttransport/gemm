@@ -67,11 +67,13 @@ def lib():
             'diffrt_trace_one_device': (C.c_int, [P, P, P, C.c_uint32, P, P]),
             'diffrt_sss_walk_device': (C.c_int, [P, P, P, P, P, P, P, P, P, P, P, C.c_uint32, C.c_uint32,
                                                C.c_float, C.c_uint32, C.c_uint64, P, P, P, P, P]),
+            'diffrt_burley_probe_device': (C.c_int, [P, P, P, P, P, P, P, P, P, P, C.c_uint32, C.c_uint32,
+                                                     C.c_uint32, P, P, P]),
             'diffrt_rt_version': (C.c_char_p, []),
         }
         for name, (res, args) in sig.items():
             fn = getattr(L, name, None)
-            if fn is None and name in ('diffrt_trace_one_device', 'diffrt_sss_walk_device'):  # optional newer entries
+            if fn is None and name in ('diffrt_trace_one_device', 'diffrt_sss_walk_device', 'diffrt_burley_probe_device'):  # optional newer entries
                 continue
             fn.restype, fn.argtypes = res, args
         _LIB = L
@@ -268,6 +270,42 @@ class Scene:
             for d in buffs:
                 L.lrt_hip_dbuffer_unwrap(d)
         return logw, exited, hits, rays, tts, state
+
+    def burley_probe(self, start, dirn, remaining, walk_mat, tri_mat, active, max_hits):
+        """Fused Burley probe (forward): the max_hits sequential probe traces run in one kernel; returns per-candidate
+        hit records (n,max_hits,4) and ok flags (n,max_hits) for the torch pdf/weight/pick."""
+        L, e = lib(), self.engine
+        fn = getattr(L, 'diffrt_burley_probe_device', None)
+        if fn is None or not self.gpu:
+            raise RuntimeError('fused Burley probe unavailable in libdiffrt_rt.so; rebuild: make -C diffrt/native')
+        n, dev = start.shape[0], start.device
+        rays = torch.zeros((n, 8), dtype=torch.float32, device=dev)
+        hits = torch.zeros((n, 4), dtype=torch.float32, device=dev)
+        out_hits = torch.empty((n, max_hits, 4), dtype=torch.float32, device=dev)
+        out_ok = torch.empty((n, max_hits), dtype=torch.uint8, device=dev)
+        e._sync_before_launch()
+        buffs = []
+
+        def db(t):
+            p, b = _dptr(t)
+            d = L.lrt_hip_dbuffer_wrap(p, b)
+            buffs.append(d)
+            return d
+        try:
+            d_rays, d_hits = db(rays), db(hits)
+            d_start, d_dirn, d_rem = db(start), db(dirn), db(remaining)
+            d_wm, d_tm = db(walk_mat), db(tri_mat)
+            d_act = db(active) if active is not None else None
+            d_oh, d_ok = db(out_hits), db(out_ok)
+            err = C.c_int(0)
+            r = fn(e.ptr, self.gpu, d_rays, d_hits, d_start, d_dirn, d_rem, d_wm, d_tm, d_act,
+                   n, tri_mat.shape[0], int(max_hits), d_oh, d_ok, C.byref(err))
+            if r != 0:
+                _check(err, 'diffrt_burley_probe_device', e.ptr)
+        finally:
+            for d in buffs:
+                L.lrt_hip_dbuffer_unwrap(d)
+        return out_hits, out_ok
 
     def occluded(self, rays: torch.Tensor) -> torch.Tensor:
         rays = rays.contiguous()

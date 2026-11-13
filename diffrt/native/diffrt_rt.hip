@@ -293,6 +293,53 @@ __launch_bounds__(64) __global__ void k_sss_walk(
     out_exited[gid] = exited ? 1u : 0u;
 }
 
+
+/* ---- fused Burley probe: max_hits sequential probe traces on-device (forward path) ---------------- */
+template <unsigned W, unsigned STACK>
+__launch_bounds__(64) __global__ void k_burley_probe(
+    const uint32_t *__restrict__ nodes, const uint32_t *__restrict__ blocks,
+    uint32_t *__restrict__ rays, uint32_t *__restrict__ hits,
+    const float *__restrict__ start, const float *__restrict__ dirn, const float *__restrict__ rem0,
+    const uint32_t *__restrict__ walk_mat, const uint32_t *__restrict__ tri_mat,
+    const uint8_t *__restrict__ act, uint32_t root, uint32_t n, uint32_t ntris,
+    const float *__restrict__ wverts, uint32_t nwverts, uint32_t max_hits,
+    float *__restrict__ out_hits, uint8_t *__restrict__ out_ok) {
+    const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= n) return;
+    if (act && !act[gid]) {
+        for (uint32_t j = 0u; j < max_hits; j++) {
+            out_ok[gid * max_hits + j] = 0u;
+            size_t o = (size_t)(gid * max_hits + j) * 4u;
+            out_hits[o] = 0.f; out_hits[o + 1u] = 0.f; out_hits[o + 2u] = 0.f; out_hits[o + 3u] = 0.f;
+        }
+        return;
+    }
+    float ox = start[3u * gid], oy = start[3u * gid + 1u], oz = start[3u * gid + 2u];
+    float dx = dirn[3u * gid], dy = dirn[3u * gid + 1u], dz = dirn[3u * gid + 2u];
+    float rem = rem0[gid];
+    const uint32_t mymat = walk_mat[gid];
+    uint32_t *r8 = rays + (size_t)gid * 8u;
+    uint32_t *h4 = hits + (size_t)gid * 4u;
+    for (uint32_t j = 0u; j < max_hits; j++) {
+        r8[0] = __float_as_uint(ox); r8[1] = __float_as_uint(oy); r8[2] = __float_as_uint(oz);
+        r8[3] = __float_as_uint(0.0f);
+        r8[4] = __float_as_uint(dx); r8[5] = __float_as_uint(dy); r8[6] = __float_as_uint(dz);
+        r8[7] = __float_as_uint(fmaxf(rem, 0.0f));
+        diffrt_trace_one<W, STACK>(nodes, blocks, rays, hits, root, n, wverts, nwverts);
+        float t = __uint_as_float(h4[0]);
+        uint32_t prim = h4[3];
+        bool ok = (prim != LRT_HIP_NO_HIT) && (prim < ntris) && (tri_mat[prim] == mymat) && (rem > 0.0f);
+        size_t o = (size_t)(gid * max_hits + j) * 4u;
+        out_hits[o] = t; out_hits[o + 1u] = __uint_as_float(h4[1]); out_hits[o + 2u] = __uint_as_float(h4[2]); out_hits[o + 3u] = __uint_as_float(h4[3]);
+        out_ok[gid * max_hits + j] = ok ? 1u : 0u;
+        float Xx = ox + t * dx, Xy = oy + t * dy, Xz = oz + t * dz;
+        float m = fmaxf(fabsf(Xx), fmaxf(fabsf(Xy), fabsf(Xz)));
+        float step = t + 1e-4f * (1.0f + m);
+        ox += step * dx; oy += step * dy; oz += step * dz;
+        rem -= step;
+    }
+}
+
 extern "C" {
 
 /* Wrap an external device pointer. The returned buffer does not own `dptr`;
@@ -404,6 +451,44 @@ int diffrt_sss_walk_device(lrt_hip_engine *e, lrt_hip_scene *s,
         else DIFFRT_LAUNCH_WALK(8, 256);
     }
 #undef DIFFRT_LAUNCH_WALK
+    hipError_t hr = hipGetLastError();
+    if (hr != hipSuccess) { if (err) *err = LRT_RESULT_NOT_BUILT; return -1; }
+    if ((hr = hipStreamSynchronize(e->stream)) != hipSuccess) { if (err) *err = LRT_RESULT_NOT_BUILT; return -1; }
+    if (err) *err = LRT_RESULT_OK;
+    return 0;
+}
+
+
+int diffrt_burley_probe_device(lrt_hip_engine *e, lrt_hip_scene *s,
+                               lrt_hip_dbuffer *rays, lrt_hip_dbuffer *hits,
+                               lrt_hip_dbuffer *start, lrt_hip_dbuffer *dirn, lrt_hip_dbuffer *rem,
+                               lrt_hip_dbuffer *walk_mat, lrt_hip_dbuffer *tri_mat, lrt_hip_dbuffer *act,
+                               uint32_t n, uint32_t ntris, uint32_t max_hits,
+                               lrt_hip_dbuffer *out_hits, lrt_hip_dbuffer *out_ok, lrt_result *err) {
+    if (!e || !s || n == 0 || max_hits == 0 || !rays || !hits || !start || !dirn || !rem ||
+        !walk_mat || !tri_mat || !out_hits || !out_ok) { if (err) *err = LRT_RESULT_INVALID_ARGUMENT; return -1; }
+    const uint32_t W = s->layout, S = s->stack, root = s->root;
+    if (s->prim_kind != HIP_PRIM_TRI) { if (err) *err = LRT_RESULT_UNSUPPORTED; return -1; }
+#define DIFFRT_LAUNCH_PROBE(w, st)                                             \
+    hipLaunchKernelGGL((k_burley_probe<w, st>), dim3((n + 63u) / 64u), dim3(64),\
+        0, e->stream, s->d_nodes, s->d_blocks, (uint32_t *)rays->ptr,           \
+        (uint32_t *)hits->ptr, (const float *)start->ptr, (const float *)dirn->ptr, \
+        (const float *)rem->ptr, (const uint32_t *)walk_mat->ptr,              \
+        (const uint32_t *)tri_mat->ptr, act ? (const uint8_t *)act->ptr : NULL,\
+        root, n, ntris, s->d_wverts, s->nwverts, max_hits,                     \
+        (float *)out_hits->ptr, (uint8_t *)out_ok->ptr)
+    if (W == 4u) {
+        if (S == 32u) DIFFRT_LAUNCH_PROBE(4, 32);
+        else if (S == 64u) DIFFRT_LAUNCH_PROBE(4, 64);
+        else if (S == 128u) DIFFRT_LAUNCH_PROBE(4, 128);
+        else DIFFRT_LAUNCH_PROBE(4, 256);
+    } else {
+        if (S == 32u) DIFFRT_LAUNCH_PROBE(8, 32);
+        else if (S == 64u) DIFFRT_LAUNCH_PROBE(8, 64);
+        else if (S == 128u) DIFFRT_LAUNCH_PROBE(8, 128);
+        else DIFFRT_LAUNCH_PROBE(8, 256);
+    }
+#undef DIFFRT_LAUNCH_PROBE
     hipError_t hr = hipGetLastError();
     if (hr != hipSuccess) { if (err) *err = LRT_RESULT_NOT_BUILT; return -1; }
     if ((hr = hipStreamSynchronize(e->stream)) != hipSuccess) { if (err) *err = LRT_RESULT_NOT_BUILT; return -1; }

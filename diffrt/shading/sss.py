@@ -74,6 +74,14 @@ def mean_free_path(params):
     return A, l
 
 
+def _fused_available(renderer, symbol):
+    """A fused native entry point is available and the scene has a device copy."""
+    rs = getattr(renderer, 'rt_scene', None)
+    if rs is None or getattr(rs, 'gpu', None) is None:
+        return False
+    return getattr(rt.lib(), symbol, None) is not None
+
+
 def _outward(sp):
     """Authored (unflipped) exit normal and the geometric normal oriented like it."""
     N = sp.Nraw.detach()
@@ -85,7 +93,7 @@ class BurleySSS:
     """Probe-ray Burley BSSRDF. max_hits probe intersections per probe (sequential re-tracing)."""
 
     def __init__(self, max_hits=4, rmax_scale=16.0, weight_clamp=1e3, debug=False, weighted_pick=True,
-                 p_axis=(0.85, 0.075, 0.075), convention='cycles', grad_floor=0.1):
+                 p_axis=(0.85, 0.075, 0.075), convention='cycles', grad_floor=0.1, fused=True):
         """convention 'cycles': d = radius * 0.25/pi (Cycles bssrdf_setup_radius for BURLEY; matches Cycles BURLEY
         and RANDOM_WALK_SKIN bleed profiles); 'cb': d = l / s(A) (Christensen-Burley diffuse mean free path)."""
         self.convention = convention
@@ -96,6 +104,7 @@ class BurleySSS:
         self.debug = debug
         self.weighted_pick = weighted_pick
         self.stats = []
+        self.fused = fused
         self.last_geometric_normal = None
         self.grad_floor = grad_floor     # >0: no gradient through the entry-exit distance below grad_floor x d (value unchanged)
         self.entry_backfacing = None     # (n,) bool, set by the integrator: entry seen from behind its authored normal
@@ -130,39 +139,56 @@ class BurleySSS:
         start = P + rad[:, None] * (torch.cos(phi)[:, None] * u + torch.sin(phi)[:, None] * v) + h[:, None] * ax
         dirn = -ax
         cand_X, cand_N, cand_G, cand_ok = [], [], [], []
-        org = start
         remaining = 2 * h if active is None else torch.where(active, 2 * h, torch.zeros_like(h))
-        for _ in range(self.max_hits):
-            rays = rt.make_rays(org.detach(), dirn, 0.0, 1.0)
-            rays[:, 7] = remaining.clamp_min(0)
-            hits = renderer.rt_scene.trace(rays)
-            sp = interp.surface_points(hits, dirn, renderer.scene.verts, renderer.scene.faces,
-                                       renderer.scene.normals, renderer.scene.uvs, renderer.scene.mat_id)
-            ok = sp.valid & (sp.mat_id == mat_id) & (remaining > 0)
-            N_out, G_out = _outward(sp)
-            Xc = sp.P
-            if sp.P.requires_grad or org.requires_grad:
-                # the exit point is the re-intersection of the probe ray with the moving triangle, and the probe starts
-                # at the (differentiable) entry point: |X - P| then changes only through the local shape between them
-                # (strain x r), not through the displacement of the entry point itself
-                tri = renderer.scene.verts[renderer.scene.faces[sp.prim.clamp_min(0)]]
-                _, um, vm, okm = interp.moller_trumbore(org, dirn, tri)
-                bw = interp.bary(torch.where(okm, um, um.detach()), torch.where(okm, vm, vm.detach()))
-                Xc = (bw[..., None] * tri).sum(1)
-                # the exit normals at that (moving) point: interpolated authored normal and the moving triangle's normal,
-                # oriented like it (they were detached: the cosine at the exit never saw the surface move)
-                N_out = (bw[..., None] * renderer.scene.normals[sp.prim.clamp_min(0)]).sum(1)
-                N_out = N_out / N_out.norm(dim=-1, keepdim=True).clamp_min(1e-20)
-                G_out = torch.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0], dim=-1)
-                G_out = G_out / G_out.norm(dim=-1, keepdim=True).clamp_min(1e-20)
-                G_out = G_out * torch.where((G_out * N_out).sum(-1, keepdim=True) < 0, -1.0, 1.0)
-            cand_X.append(Xc)
-            cand_N.append(N_out)
-            cand_G.append(G_out)
-            cand_ok.append(ok)
-            step = sp.t + 1e-4 * (1 + sp.P.detach().abs().max(-1).values)
-            org = org + step[:, None] * dirn
-            remaining = remaining - step
+        fused = self.fused and not torch.is_grad_enabled() and _fused_available(renderer, 'diffrt_burley_probe_device')
+        if fused:
+            # forward path: run the max_hits sequential probe traces in one kernel; the candidate pdf/weight/pick stays
+            # in torch (detached here, so no autograd is needed)
+            oh, ook = renderer.rt_scene.burley_probe(
+                start.detach().contiguous(), dirn.detach().contiguous(), remaining.detach().contiguous(),
+                mat_id.to(torch.int32).contiguous(), renderer.scene.mat_id.to(torch.int32).contiguous(),
+                None if active is None else active.to(torch.uint8).contiguous(), self.max_hits)
+            for j in range(self.max_hits):
+                sp = interp.surface_points(oh[:, j], dirn, renderer.scene.verts.detach(), renderer.scene.faces,
+                                           renderer.scene.normals, renderer.scene.uvs, renderer.scene.mat_id)
+                N_out, G_out = _outward(sp)
+                cand_X.append(sp.P)
+                cand_N.append(N_out)
+                cand_G.append(G_out)
+                cand_ok.append(ook[:, j].bool())
+        else:
+            org = start
+            for _ in range(self.max_hits):
+                rays = rt.make_rays(org.detach(), dirn, 0.0, 1.0)
+                rays[:, 7] = remaining.clamp_min(0)
+                hits = renderer.rt_scene.trace(rays)
+                sp = interp.surface_points(hits, dirn, renderer.scene.verts, renderer.scene.faces,
+                                           renderer.scene.normals, renderer.scene.uvs, renderer.scene.mat_id)
+                ok = sp.valid & (sp.mat_id == mat_id) & (remaining > 0)
+                N_out, G_out = _outward(sp)
+                Xc = sp.P
+                if sp.P.requires_grad or org.requires_grad:
+                    # the exit point is the re-intersection of the probe ray with the moving triangle, and the probe starts
+                    # at the (differentiable) entry point: |X - P| then changes only through the local shape between them
+                    # (strain x r), not through the displacement of the entry point itself
+                    tri = renderer.scene.verts[renderer.scene.faces[sp.prim.clamp_min(0)]]
+                    _, um, vm, okm = interp.moller_trumbore(org, dirn, tri)
+                    bw = interp.bary(torch.where(okm, um, um.detach()), torch.where(okm, vm, vm.detach()))
+                    Xc = (bw[..., None] * tri).sum(1)
+                    # the exit normals at that (moving) point: interpolated authored normal and the moving triangle's normal,
+                    # oriented like it (they were detached: the cosine at the exit never saw the surface move)
+                    N_out = (bw[..., None] * renderer.scene.normals[sp.prim.clamp_min(0)]).sum(1)
+                    N_out = N_out / N_out.norm(dim=-1, keepdim=True).clamp_min(1e-20)
+                    G_out = torch.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0], dim=-1)
+                    G_out = G_out / G_out.norm(dim=-1, keepdim=True).clamp_min(1e-20)
+                    G_out = G_out * torch.where((G_out * N_out).sum(-1, keepdim=True) < 0, -1.0, 1.0)
+                cand_X.append(Xc)
+                cand_N.append(N_out)
+                cand_G.append(G_out)
+                cand_ok.append(ok)
+                step = sp.t + 1e-4 * (1 + sp.P.detach().abs().max(-1).values)
+                org = org + step[:, None] * dirn
+                remaining = remaining - step
         X = torch.stack(cand_X, 1)                            # (n,k,3)
         Nx = torch.stack(cand_N, 1)
         Gx = torch.stack(cand_G, 1)
