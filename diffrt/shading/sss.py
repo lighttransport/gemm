@@ -406,29 +406,47 @@ class RandomWalkSSS:
     def _replay_weight(self, tts, state, sigma_t, alpha):
         """Differentiable weight replay from the fused walk's per-step (tts, state): the ray tracing stays on-device,
         this reproduces the torch loop's log-weight accumulation with sigma_t/alpha live for autograd. state: 0
-        inactive, 1 scatter, 2 leave."""
+        inactive, 1 scatter, 2 leave. Two passes: a detached sequential pdf pass (the hero-channel beta recurrence is
+        not vectorisable), then a chunked vectorised differentiable log-weight (few graph nodes, not one per step)."""
         st_d = sigma_t.detach()
-        logw = torch.zeros_like(sigma_t)
-        beta = torch.ones_like(sigma_t)
-        # skip trailing steps where no walk is active: one small reduction + one host sync, instead of looping the
-        # full max_steps (most walks exit long before max_steps in non-dense media)
+        n = sigma_t.shape[0]
         nzr = torch.nonzero((state != 0).any(dim=1), as_tuple=False)
         last = int(nzr[-1, 0]) if nzr.numel() else -1
-        for k in range(last + 1):
-            st = state[k]
-            sc = st == 1
-            lv = st == 2
-            tt = tts[k]
-            pc = beta / beta.sum(-1, keepdim=True).clamp_min(1e-20)
-            e = torch.exp(-st_d * tt[:, None])
-            pdf_sc = (pc * st_d * e).sum(-1).clamp_min(1e-30)
-            pdf_ex = (pc * e).sum(-1).clamp_min(1e-30)
-            log_sc = torch.log((alpha * sigma_t).clamp_min(1e-30)) - sigma_t * tt[:, None] - torch.log(pdf_sc)[:, None]
-            log_ex = -sigma_t * tt[:, None] - torch.log(pdf_ex)[:, None]
-            logw = logw + torch.where(sc[:, None], log_sc, torch.where(lv[:, None], log_ex, torch.zeros_like(log_sc)))
-            with torch.no_grad():
-                beta = beta * torch.where(sc[:, None], (alpha.detach() * st_d * e) / pdf_sc[:, None],
-                                          torch.where(lv[:, None], e / pdf_ex[:, None], torch.ones_like(e)))
+        if last < 0:
+            return torch.ones_like(sigma_t)
+        S = last + 1
+        # detached pass: sequential channel pdfs (beta depends only on detached sigma_t/alpha)
+        beta = torch.ones_like(sigma_t)
+        lps = torch.empty((S, n), dtype=sigma_t.dtype, device=sigma_t.device)
+        lpe = torch.empty((S, n), dtype=sigma_t.dtype, device=sigma_t.device)
+        with torch.no_grad():
+            for k in range(S):
+                st = state[k]
+                sc = st == 1
+                lv = st == 2
+                tt = tts[k]
+                pc = beta / beta.sum(-1, keepdim=True).clamp_min(1e-20)
+                e = torch.exp(-st_d * tt[:, None])
+                psc = (pc * st_d * e).sum(-1).clamp_min(1e-30)
+                pex = (pc * e).sum(-1).clamp_min(1e-30)
+                lps[k] = torch.log(psc)
+                lpe[k] = torch.log(pex)
+                beta = beta * torch.where(sc[:, None], (alpha.detach() * st_d * e) / psc[:, None],
+                                          torch.where(lv[:, None], e / pex[:, None], torch.ones_like(e)))
+        # chunked vectorised differentiable log-weight
+        tt = tts[:S]
+        logas = torch.log((alpha * sigma_t).clamp_min(1e-30))          # (n,3)
+        logw = torch.zeros_like(sigma_t)
+        cz = 32
+        for c0 in range(0, S, cz):
+            c1 = min(S, c0 + cz)
+            t = tt[c0:c1]                                             # (c,n)
+            base = -sigma_t[None] * t[..., None]                      # (c,n,3)
+            log_sc = logas[None] + base - lps[c0:c1][..., None]
+            log_ex = base - lpe[c0:c1][..., None]
+            sc = (state[c0:c1] == 1)[..., None]
+            lv = (state[c0:c1] == 2)[..., None]
+            logw = logw + torch.where(sc, log_sc, torch.where(lv, log_ex, torch.zeros_like(log_sc))).sum(0)
         return torch.exp(logw).clamp_max(self.weight_clamp)
 
     def _teleport_fused_grad(self, renderer, P, Ng, mat_id, params, r4, g, active, wo):
