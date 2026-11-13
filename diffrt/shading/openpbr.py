@@ -315,6 +315,7 @@ class Lobes:
     atten: torch.Tensor = None        # (n,3) coat attenuation applied to all lobes
     E_ms: torch.Tensor = None         # (n,) single-scatter directional albedo for the multiscatter compensation
     has_coat: bool = True             # False: coat_weight is exactly zero and not fitted, so the coat lobe is skipped
+    has_spec: bool = True             # False: specular_weight is exactly zero and not fitted, so the spec lobe is skipped
 
 
 def lobes(p: dict, nv: torch.Tensor, sss_separate=False) -> Lobes:
@@ -350,17 +351,24 @@ def lobes(p: dict, nv: torch.Tensor, sss_separate=False) -> Lobes:
     has_coat = True
     if not coat_w.requires_grad and not bool((coat_w != 0).any()):
         has_coat = False
+    # likewise a specular lobe with weight exactly 0 (and no gradient needed) contributes nothing to f or to the pdf
+    has_spec = True
+    if not spec_w.requires_grad and not bool((spec_w != 0).any()):
+        has_spec = False
     pc = coat_w * spec_albedo_approx(coat_f0, crough, nv) + 1e-4 if has_coat else None
     probs = torch.stack([pd, ps, pc], -1) if has_coat else torch.stack([pd, ps], -1)
     probs = probs / probs.sum(-1, keepdim=True)
     if not has_coat:
         probs = torch.cat([probs, torch.zeros_like(probs[:, :1])], -1)   # coat is never sampled
+    if not has_spec:
+        probs = torch.cat([probs[:, :1], torch.zeros_like(probs[:, :1]), probs[:, 2:]], -1)  # nor is specular
+        probs = probs / probs.sum(-1, keepdim=True)
     atten = (torch.lerp(torch.ones_like(p['coat_color']), p['coat_color'], coat_w[:, None])
              * (1 - coat_w * schlick(nv, coat_f0))[:, None]) if has_coat else None
     E_ms = spec_albedo_approx(torch.ones_like(f0), torch.sqrt(alpha), nv).clamp(0.05, 1) if MULTISCATTER else None
     return Lobes(diff, f0, eta, spec_w, alpha, coat_w, coat_f0, crough * crough,
                  p['coat_color'], emission, probs.detach(), sw,
-                 e_spec, atten, E_ms, has_coat)
+                 e_spec, atten, E_ms, has_coat, has_spec)
 
 
 def eval_bsdf(L: Lobes, n, wo, wi, return_pdf=True):
@@ -381,32 +389,36 @@ def eval_bsdf(L: Lobes, n, wo, wi, return_pdf=True):
             torch.lerp(torch.ones_like(L.coat_color), L.coat_color, L.coat_w[:, None])
             * (1 - L.coat_w * schlick(nv, L.coat_f0))[:, None])
     else:
-        coat, atten = None, None
-    # dielectric specular
-    F = fresnel_dielectric(vh, L.eta) * (L.spec_w > 0)
-    spec = F * ggx_D(nh, L.alpha) * smith_G1(nv, L.alpha) * smith_G1(nl, L.alpha) / (4 * nv * nl)
-    if MULTISCATTER:
-        # Turquin 2019 energy compensation (Cycles' microfacet_ggx_preserve_energy): f *= 1 + F0 (1 - E) / E,
-        # E = single-scatter directional albedo of the lobe with F = 1 (cached in lobes: depends only on alpha, nv)
-        E = L.E_ms if L.E_ms is not None else spec_albedo_approx(torch.ones_like(L.f0), torch.sqrt(L.alpha), nv).clamp(0.05, 1)
-        spec = spec * (1 + L.f0 * (1 - E) / E)
+        coat = atten = None
+    # dielectric specular (skipped when specular_weight is exactly 0 and no gradient is needed)
+    if L.has_spec:
+        F = fresnel_dielectric(vh, L.eta) * (L.spec_w > 0)
+        spec = F * ggx_D(nh, L.alpha) * smith_G1(nv, L.alpha) * smith_G1(nl, L.alpha) / (4 * nv * nl)
+        if MULTISCATTER:
+            # Turquin 2019 energy compensation (Cycles' microfacet_ggx_preserve_energy): f *= 1 + F0 (1 - E) / E,
+            # E = single-scatter directional albedo of the lobe with F = 1 (cached in lobes: depends only on alpha, nv)
+            E = L.E_ms if L.E_ms is not None else spec_albedo_approx(
+                torch.ones_like(L.f0), torch.sqrt(L.alpha), nv).clamp(0.05, 1)
+            spec = spec * (1 + L.f0 * (1 - E) / E)
+    else:
+        spec = None
     # base diffuse under the specular layer (albedo scaling by the specular directional albedo)
     e_spec = L.e_spec if L.e_spec is not None else (L.spec_w > 0) * spec_albedo(L.f0, torch.sqrt(L.alpha), nv)
-    diff = L.diff_albedo * (1 - e_spec)[:, None] * INV_PI
+    f = L.diff_albedo * (1 - e_spec)[:, None] * INV_PI
+    if L.has_spec:
+        f = f + spec[:, None]
     if L.has_coat:
-        f = (diff + spec[:, None] + coat[:, None]) * atten
-    else:
-        f = diff + spec[:, None]
+        f = (f + coat[:, None]) * atten
     f = torch.where(up[:, None], f, torch.zeros_like(f))
     if not return_pdf:
         return f, None
-    pdf_d = nl * INV_PI
-    pdf_s = ggx_D(nh, L.alpha) * smith_G1(nv, L.alpha) * vh / nv / (4 * vh).clamp_min(1e-12)
+    pdf = L.probs[:, 0] * (nl * INV_PI)
+    if L.has_spec:
+        # GGX VNDF pdf = D(h) G1(wo) / (4 nv): inserting the sampling pdf's 1/(4 |wo.h|) makes the |wo.h| factors
+        # cancel exactly, so the (previously computed) vh/vh.clamp ratio is dropped instead of evaluated
+        pdf = pdf + L.probs[:, 1] * (ggx_D(nh, L.alpha) * smith_G1(nv, L.alpha) / (4 * nv))
     if L.has_coat:
-        pdf_c = ggx_D(nh, L.coat_alpha) * smith_G1(nv, L.coat_alpha) * vh / nv / (4 * vh).clamp_min(1e-12)
-        pdf = L.probs[:, 0] * pdf_d + L.probs[:, 1] * pdf_s + L.probs[:, 2] * pdf_c
-    else:
-        pdf = L.probs[:, 0] * pdf_d + L.probs[:, 1] * pdf_s
+        pdf = pdf + L.probs[:, 2] * (ggx_D(nh, L.coat_alpha) * smith_G1(nv, L.coat_alpha) / (4 * nv))
     pdf = torch.where(up, pdf, torch.zeros_like(pdf)).detach()
     return f, pdf
 
@@ -427,8 +439,11 @@ def sample_bsdf(L: Lobes, n, wo, r: torch.Tensor):
     # 5.7x too large), which pushed Cycles-target fits to roughness ~.8.
     wo_d = wo_l.detach()
     wi_d = sample_cosine(r2)
-    h_s = sample_ggx_vndf(wo_d, L.alpha.detach(), r2)
-    wi_s = 2 * _dot(wo_d, h_s)[:, None] * h_s - wo_d
+    if L.has_spec:
+        h_s = sample_ggx_vndf(wo_d, L.alpha.detach(), r2)
+        wi_s = 2 * _dot(wo_d, h_s)[:, None] * h_s - wo_d
+    else:
+        wi_s = wi_d                                   # specular probability is exactly 0: never selected
     if L.has_coat:
         h_c = sample_ggx_vndf(wo_d, L.coat_alpha.detach(), r2)
         wi_c = 2 * _dot(wo_d, h_c)[:, None] * h_c - wo_d
@@ -453,4 +468,4 @@ def lambert_where(lb: Lobes, mask: torch.Tensor) -> Lobes:
                  probs=torch.where(m1, torch.tensor([1.0, 0.0, 0.0], device=lb.probs.device).expand_as(lb.probs), lb.probs),
                  sss_weight=torch.where(mask, z, lb.sss_weight) if lb.sss_weight is not None else None,
                  e_spec=torch.where(mask, z, lb.e_spec) if lb.e_spec is not None else None,
-                 atten=None, E_ms=lb.E_ms, has_coat=lb.has_coat)
+                 atten=None, E_ms=lb.E_ms, has_coat=lb.has_coat, has_spec=lb.has_spec)
