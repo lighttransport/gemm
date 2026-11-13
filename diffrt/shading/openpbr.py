@@ -73,9 +73,10 @@ class MaterialSet(torch.nn.Module):
     def texture(self, key):
         return self.textures[self._slot_name(key)]
 
-    def lookup(self, name: str, mat_id: torch.Tensor, uv: torch.Tensor) -> torch.Tensor:
+    def lookup(self, name: str, mat_id: torch.Tensor, uv: torch.Tensor,
+               emb: torch.Tensor | None = None) -> torch.Tensor:
         """Per-hit parameter (n,c): texture sample where bound, otherwise the material constant (no host syncs)."""
-        out = Fn.embedding(mat_id, self.params[name])            # sort-based backward (no atomic scatter)
+        out = emb if emb is not None else Fn.embedding(mat_id, self.params[name])
         for slot in self.slots_for.get(name, ()):
             key = self._slot_name(self.slots[slot])
             cache = getattr(self, '_tex_cache', None)
@@ -102,8 +103,18 @@ class MaterialSet(torch.nn.Module):
     def gather(self, mat_id, uv) -> dict:
         self._onehot_cache = (None, None)
         self._tex_cache = {}                                     # dedupe texture gathers shared by several params
+        cols, off, pos = [], {}, 0
+        for name in PARAM_NAMES:
+            p = self.params[name]
+            c = p.shape[1]
+            cols.append(p if c == 3 else p.expand(-1, 3))        # pad scalars to 3 channels, sliced back below
+            off[name] = (pos, c)
+            pos += 3
+        # ONE embedding lookup (one sort-based backward) for all params instead of one per param
+        emb = Fn.embedding(mat_id, torch.cat(cols, dim=1))
         try:
-            return {name: self.lookup(name, mat_id, uv) for name in PARAM_NAMES}
+            return {name: self.lookup(name, mat_id, uv, emb[:, off[name][0]:off[name][0] + off[name][1]])
+                    for name in PARAM_NAMES}
         finally:
             self._tex_cache = None
 
