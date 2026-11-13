@@ -77,8 +77,16 @@ class MaterialSet(torch.nn.Module):
         """Per-hit parameter (n,c): texture sample where bound, otherwise the material constant (no host syncs)."""
         out = Fn.embedding(mat_id, self.params[name])            # sort-based backward (no atomic scatter)
         for slot in self.slots_for.get(name, ()):
-            tex = self.textures[self._slot_name(self.slots[slot])]
-            vals = sample_texture(tex, uv)[:, :out.shape[1]]
+            key = self._slot_name(self.slots[slot])
+            cache = getattr(self, '_tex_cache', None)
+            # several params (e.g. base_color and subsurface_color) share one texture: sample it once per gather and
+            # reuse the same graph node, so the gradient from both uses is summed into it exactly as before
+            full = cache.get(key) if cache is not None else None
+            if full is None:
+                full = sample_texture(self.textures[key], uv)
+                if cache is not None:
+                    cache[key] = full
+            vals = full[:, :out.shape[1]]
             sel = (self.tex_binding[name][mat_id] == slot)[:, None]
             out = torch.where(sel, vals, out)
         return out
@@ -93,7 +101,11 @@ class MaterialSet(torch.nn.Module):
 
     def gather(self, mat_id, uv) -> dict:
         self._onehot_cache = (None, None)
-        return {name: self.lookup(name, mat_id, uv) for name in PARAM_NAMES}
+        self._tex_cache = {}                                     # dedupe texture gathers shared by several params
+        try:
+            return {name: self.lookup(name, mat_id, uv) for name in PARAM_NAMES}
+        finally:
+            self._tex_cache = None
 
     @property
     def has_emission(self):
