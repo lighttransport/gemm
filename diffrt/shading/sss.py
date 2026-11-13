@@ -388,7 +388,7 @@ class RandomWalkSSS:
         tm = sc.mat_id.to(torch.int32).contiguous()
         act = None if active is None else active.to(torch.uint8).contiguous()
         seed = int(torch.randint(0, 2 ** 31 - 1, (1,), generator=g, device=dev, dtype=torch.int64).item())
-        logw, exited, hits, rays, _, _ = renderer.rt_scene.sss_walk_forward(
+        logw, exited, hits, rays, _, _, _, _ = renderer.rt_scene.sss_walk_forward(
             pos, wdir, sigma_t.detach().contiguous(), alpha.detach().contiguous(), wm, tm, act,
             self.max_steps, float(self.g), seed)
         valid = exited.bool()
@@ -403,45 +403,24 @@ class RandomWalkSSS:
         self.last_steps = self.max_steps
         return sp.P.detach(), Nx, weight, valid
 
-    def _replay_weight(self, tts, state, sigma_t, alpha):
-        """Differentiable weight replay from the fused walk's per-step (tts, state): the ray tracing stays on-device,
-        this reproduces the torch loop's log-weight accumulation with sigma_t/alpha live for autograd. state: 0
-        inactive, 1 scatter, 2 leave. Two passes: a detached sequential pdf pass (the hero-channel beta recurrence is
-        not vectorisable), then a chunked vectorised differentiable log-weight (few graph nodes, not one per step)."""
-        st_d = sigma_t.detach()
-        n = sigma_t.shape[0]
+    def _replay_weight(self, tts, state, lps, lpe, sigma_t, alpha):
+        """Differentiable weight replay from the fused walk's per-step outputs. The kernel already computes the
+        (detached) channel pdfs lps/lpe (it needs them for its own hero-channel sampling), so this only needs the
+        vectorised differentiable log-weight: logw = sum(log(alpha*sigma_t) - sigma_t*tt - log(pdf)).
+        state: 0 inactive, 1 scatter, 2 leave."""
         nzr = torch.nonzero((state != 0).any(dim=1), as_tuple=False)
         last = int(nzr[-1, 0]) if nzr.numel() else -1
         if last < 0:
             return torch.ones_like(sigma_t)
         S = last + 1
-        # detached pass: sequential channel pdfs (beta depends only on detached sigma_t/alpha)
-        beta = torch.ones_like(sigma_t)
-        lps = torch.empty((S, n), dtype=sigma_t.dtype, device=sigma_t.device)
-        lpe = torch.empty((S, n), dtype=sigma_t.dtype, device=sigma_t.device)
-        with torch.no_grad():
-            for k in range(S):
-                st = state[k]
-                sc = st == 1
-                lv = st == 2
-                tt = tts[k]
-                pc = beta / beta.sum(-1, keepdim=True).clamp_min(1e-20)
-                e = torch.exp(-st_d * tt[:, None])
-                psc = (pc * st_d * e).sum(-1).clamp_min(1e-30)
-                pex = (pc * e).sum(-1).clamp_min(1e-30)
-                lps[k] = torch.log(psc)
-                lpe[k] = torch.log(pex)
-                beta = beta * torch.where(sc[:, None], (alpha.detach() * st_d * e) / psc[:, None],
-                                          torch.where(lv[:, None], e / pex[:, None], torch.ones_like(e)))
-        # chunked vectorised differentiable log-weight
         tt = tts[:S]
-        logas = torch.log((alpha * sigma_t).clamp_min(1e-30))          # (n,3)
+        logas = torch.log((alpha * sigma_t).clamp_min(1e-30))            # (n,3)
         logw = torch.zeros_like(sigma_t)
         cz = 32
         for c0 in range(0, S, cz):
             c1 = min(S, c0 + cz)
-            t = tt[c0:c1]                                             # (c,n)
-            base = -sigma_t[None] * t[..., None]                      # (c,n,3)
+            t = tt[c0:c1]                                                # (c,n)
+            base = -sigma_t[None] * t[..., None]                         # (c,n,3)
             log_sc = logas[None] + base - lps[c0:c1][..., None]
             log_ex = base - lpe[c0:c1][..., None]
             sc = (state[c0:c1] == 1)[..., None]
@@ -461,10 +440,10 @@ class RandomWalkSSS:
         tm = sc.mat_id.to(torch.int32).contiguous()
         act = None if active is None else active.to(torch.uint8).contiguous()
         seed = int(torch.randint(0, 2 ** 31 - 1, (1,), generator=g, device=dev, dtype=torch.int64).item())
-        logw_det, exited, hits, rays, tts, state = renderer.rt_scene.sss_walk_forward(
+        logw_det, exited, hits, rays, tts, state, lps, lpe = renderer.rt_scene.sss_walk_forward(
             pos, wdir, sigma_t.detach().contiguous(), alpha.detach().contiguous(), wm, tm, act,
             self.max_steps, float(self.g), seed, store_steps=True)
-        weight = self._replay_weight(tts, state, sigma_t, alpha)
+        weight = self._replay_weight(tts, state, lps, lpe, sigma_t, alpha)
         valid = exited.bool()
         hits = torch.where(valid[:, None], hits, torch.zeros_like(hits))
         sp = interp.surface_points(hits, rays[:, 4:7], sc.verts.detach(), sc.faces, sc.normals, sc.uvs, sc.mat_id)

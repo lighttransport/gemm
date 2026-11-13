@@ -66,7 +66,7 @@ def lib():
             'lrt_hip_scene_refit_device': (C.c_int, [P, P, P, C.c_uint32, P]),
             'diffrt_trace_one_device': (C.c_int, [P, P, P, C.c_uint32, P, P]),
             'diffrt_sss_walk_device': (C.c_int, [P, P, P, P, P, P, P, P, P, P, P, C.c_uint32, C.c_uint32,
-                                               C.c_float, C.c_uint32, C.c_uint64, P, P, P, P, P]),
+                                               C.c_float, C.c_uint32, C.c_uint64, P, P, P, P, P, P, P]),
             'diffrt_burley_probe_device': (C.c_int, [P, P, P, P, P, P, P, P, P, P, C.c_uint32, C.c_uint32,
                                                      C.c_uint32, P, P, P]),
             'diffrt_rt_version': (C.c_char_p, []),
@@ -244,6 +244,8 @@ class Scene:
         exited = torch.empty((n,), dtype=torch.uint8, device=dev)
         tts = torch.zeros((max_steps, n), dtype=torch.float32, device=dev) if store_steps else None
         state = torch.zeros((max_steps, n), dtype=torch.uint8, device=dev) if store_steps else None
+        lps = torch.empty((max_steps, n), dtype=torch.float32, device=dev) if store_steps else None
+        lpe = torch.empty((max_steps, n), dtype=torch.float32, device=dev) if store_steps else None
         e._sync_before_launch()
         buffs = []
 
@@ -260,16 +262,18 @@ class Scene:
             d_lw, d_ex = db(logw), db(exited)
             d_tts = db(tts) if tts is not None else None
             d_state = db(state) if state is not None else None
+            d_lps = db(lps) if lps is not None else None
+            d_lpe = db(lpe) if lpe is not None else None
             err = C.c_int(0)
             r = fn(e.ptr, self.gpu, d_rays, d_hits, d_pos, d_wdir, d_sigt, d_alpha, d_wm, d_tm, d_act,
                    n, tri_mat.shape[0], float(g_aniso), int(max_steps), C.c_uint64(int(seed)),
-                   d_lw, d_ex, d_tts, d_state, C.byref(err))
+                   d_lw, d_ex, d_tts, d_state, d_lps, d_lpe, C.byref(err))
             if r != 0:
                 _check(err, 'diffrt_sss_walk_device', e.ptr)
         finally:
             for d in buffs:
                 L.lrt_hip_dbuffer_unwrap(d)
-        return logw, exited, hits, rays, tts, state
+        return logw, exited, hits, rays, tts, state, lps, lpe
 
     def burley_probe(self, start, dirn, remaining, walk_mat, tri_mat, active, max_hits):
         """Fused Burley probe (forward): the max_hits sequential probe traces run in one kernel; returns per-candidate

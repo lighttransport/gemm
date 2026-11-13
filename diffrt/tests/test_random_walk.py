@@ -86,12 +86,12 @@ class TestRandomWalk(unittest.TestCase):
         with torch.no_grad():
             wdir = m.entry_direction(N, None, params, r4)
             pos = (P - 1e-5 * (1 + P.abs().max(-1, keepdim=True).values) * N).contiguous()
-            logw, exited, hits, rays, tts, state = R.rt_scene.sss_walk_forward(
+            logw, exited, hits, rays, tts, state, lps, lpe = R.rt_scene.sss_walk_forward(
                 pos, wdir, sigma_t.detach().contiguous(), alpha.detach().contiguous(),
                 mid.to(torch.int32).contiguous(), sc.mat_id.to(torch.int32).contiguous(), None, 512, 0.0, 123,
                 store_steps=True)
             w_det = torch.exp(logw)
-            w_rep = m._replay_weight(tts, state, sigma_t.detach(), alpha.detach())
+            w_rep = m._replay_weight(tts, state, lps, lpe, sigma_t.detach(), alpha.detach())
             msk = exited.bool()
             rel = ((w_det - w_rep).abs() / w_det.clamp_min(1e-6))[msk]
             self.assertLess(float(rel.max()), 1e-3)                       # replay == kernel logw

@@ -239,7 +239,8 @@ __launch_bounds__(64) __global__ void k_sss_walk(
     const float *__restrict__ wverts, uint32_t nwverts,
     float g_aniso, uint32_t max_steps, uint64_t seed,
     float *__restrict__ out_logw, uint8_t *__restrict__ out_exited,
-    float *__restrict__ out_tts, uint8_t *__restrict__ out_state) {
+    float *__restrict__ out_tts, uint8_t *__restrict__ out_state,
+    float *__restrict__ out_lps, float *__restrict__ out_lpe) {
     const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= n) return;
     if (act && !act[gid]) { out_logw[3u * gid] = 0.f; out_logw[3u * gid + 1u] = 0.f; out_logw[3u * gid + 2u] = 0.f; out_exited[gid] = 0u; return; }
@@ -269,10 +270,14 @@ __launch_bounds__(64) __global__ void k_sss_walk(
         uint32_t prim = h4[3];
         bool hit = (prim != LRT_HIP_NO_HIT);
         float tts = hit ? __uint_as_float(h4[0]) : tfree;
-        if (out_tts) { size_t o = (size_t)step * n + gid; out_tts[o] = tts; out_state[o] = hit ? 2u : 1u; }
         float e0 = expf(-st0 * tts), e1 = expf(-st1 * tts), e2 = expf(-st2 * tts);
         float pdf_sc = pc0 * st0 * e0 + pc1 * st1 * e1 + pc2 * st2 * e2;
         float pdf_ex = pc0 * e0 + pc1 * e1 + pc2 * e2;
+        if (out_tts) {
+            size_t o = (size_t)step * n + gid;
+            out_tts[o] = tts; out_state[o] = hit ? 2u : 1u;
+            out_lps[o] = logf(fmaxf(pdf_sc, 1e-30f)); out_lpe[o] = logf(fmaxf(pdf_ex, 1e-30f));
+        }
         if (!hit) {
             float lp = logf(fmaxf(pdf_sc, 1e-30f));
             lw0 += logf(fmaxf(a0 * st0, 1e-30f)) - st0 * tts - lp;
@@ -422,6 +427,7 @@ int diffrt_sss_walk_device(lrt_hip_engine *e, lrt_hip_scene *s,
                            float g_aniso, uint32_t max_steps, uint64_t seed,
                            lrt_hip_dbuffer *logw, lrt_hip_dbuffer *exited,
                            lrt_hip_dbuffer *tts, lrt_hip_dbuffer *state,
+                           lrt_hip_dbuffer *lps, lrt_hip_dbuffer *lpe,
                            lrt_result *err) {
     if (!e || !s || n == 0 || !rays || !hits || !pos || !wdir || !sigt || !alpha ||
         !walk_mat || !tri_mat || !logw || !exited) {
@@ -438,7 +444,8 @@ int diffrt_sss_walk_device(lrt_hip_engine *e, lrt_hip_scene *s,
         act ? (const uint8_t *)act->ptr : NULL, root, n, ntris,                \
         s->d_wverts, s->nwverts, g_aniso, max_steps, seed,                     \
         (float *)logw->ptr, (uint8_t *)exited->ptr,                            \
-        tts ? (float *)tts->ptr : NULL, state ? (uint8_t *)state->ptr : NULL)
+        tts ? (float *)tts->ptr : NULL, state ? (uint8_t *)state->ptr : NULL,  \
+        lps ? (float *)lps->ptr : NULL, lpe ? (float *)lpe->ptr : NULL)
     if (W == 4u) {
         if (S == 32u) DIFFRT_LAUNCH_WALK(4, 32);
         else if (S == 64u) DIFFRT_LAUNCH_WALK(4, 64);
