@@ -130,8 +130,8 @@ def main():
                     sc = append_mesh(sc, LVm, LFm, emitter_material(f'macro_light{k + 1}', (1., 1., 1.),
                                                                     args.key_light / args.macro_light_size ** 2), f'macro_light{k + 1}')
             head_centre = centre
-    sss_model = (lambda: sss.BurleySSS()) if args.sss == 'burley' else (
-        lambda: sss.RandomWalkSSS(fused=not args.no_fused))
+    sss_model = ((lambda: sss.BurleySSS(fused=not args.no_fused)) if args.sss == 'burley' else
+                 (lambda: sss.RandomWalkSSS(fused=not args.no_fused)))
     sss_method = 'BURLEY' if args.sss == 'burley' else 'RANDOM_WALK_SKIN'
     coeffs = torch.tensor(SH_TRUTH)
     env_img = sh9_to_latlong(coeffs, 64, 128)

@@ -140,7 +140,8 @@ class BurleySSS:
         dirn = -ax
         cand_X, cand_N, cand_G, cand_ok = [], [], [], []
         remaining = 2 * h if active is None else torch.where(active, 2 * h, torch.zeros_like(h))
-        fused = self.fused and not torch.is_grad_enabled() and _fused_available(renderer, 'diffrt_burley_probe_device')
+        can_fuse = (not torch.is_grad_enabled()) or not (renderer.scene.verts.requires_grad or P.requires_grad)
+        fused = self.fused and can_fuse and _fused_available(renderer, 'diffrt_burley_probe_device')
         if fused:
             # forward path: run the max_hits sequential probe traces in one kernel; the candidate pdf/weight/pick stays
             # in torch (detached here, so no autograd is needed)
