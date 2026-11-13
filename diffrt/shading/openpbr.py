@@ -371,7 +371,7 @@ def lobes(p: dict, nv: torch.Tensor, sss_separate=False) -> Lobes:
                  e_spec, atten, E_ms, has_coat, has_spec)
 
 
-def eval_bsdf(L: Lobes, n, wo, wi, return_pdf=True):
+def _eval_bsdf_eager(L: Lobes, n, wo, wi, return_pdf=True):
     """f(wo,wi) (n,3) and mixture pdf (n,) for reflection directions; zero below the horizon."""
     nl = _dot(n, wi)
     nv = _dot(n, wo).clamp_min(1e-4)
@@ -421,6 +421,27 @@ def eval_bsdf(L: Lobes, n, wo, wi, return_pdf=True):
         pdf = pdf + L.probs[:, 2] * (ggx_D(nh, L.coat_alpha) * smith_G1(nv, L.coat_alpha) / (4 * nv))
     pdf = torch.where(up, pdf, torch.zeros_like(pdf)).detach()
     return f, pdf
+
+
+_COMPILED_EVAL = None
+
+
+def set_compiled(on: bool = True):
+    """Fuse the per-direction shader with torch.compile: `eval_bsdf` is ~30 small elementwise ops, each a separate
+    kernel, and it runs once per NEE direction plus once per BSDF sample. Measured on the head (hw=192, spp 8,
+    depth 2): render_grad 324 -> 289 ms (-11 %), forward 66 -> 58 ms (-12 %). Costs ~12 s compile on the first call
+    (and again if the shader's lobe set changes), so it is opt-in and intended for fits with many iterations."""
+    global eval_bsdf, _COMPILED_EVAL
+    if not on:
+        eval_bsdf = _eval_bsdf_eager
+        return False
+    if _COMPILED_EVAL is None:
+        _COMPILED_EVAL = torch.compile(_eval_bsdf_eager, dynamic=True)
+    eval_bsdf = _COMPILED_EVAL
+    return True
+
+
+eval_bsdf = _eval_bsdf_eager      # set_compiled() swaps this for the fused version
 
 
 def sample_bsdf(L: Lobes, n, wo, r: torch.Tensor):

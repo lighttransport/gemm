@@ -38,5 +38,20 @@ class TestReparam(unittest.TestCase):
         self.assertAlmostEqual(float(y[2]), 1.0, places=5)
 
 
+class TestShaderCompileSwitch(unittest.TestCase):
+    """`openpbr.set_compiled` swaps the per-direction shader and always restores the eager one."""
+
+    def test_swap_and_restore(self):
+        from diffrt.shading import openpbr
+        self.assertIs(openpbr.eval_bsdf, openpbr._eval_bsdf_eager)
+        try:
+            self.assertTrue(openpbr.set_compiled(True))
+            self.assertIsNot(openpbr.eval_bsdf, openpbr._eval_bsdf_eager)   # compiled wrapper installed
+            self.assertIs(openpbr.set_compiled(True), True)                # idempotent (reuses the wrapper)
+        finally:
+            self.assertFalse(openpbr.set_compiled(False))
+        self.assertIs(openpbr.eval_bsdf, openpbr._eval_bsdf_eager)
+
+
 if __name__ == '__main__':
     unittest.main()

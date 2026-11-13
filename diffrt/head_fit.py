@@ -93,6 +93,9 @@ def main():
                     help='diffrt subsurface model; Cycles references use BURLEY or RANDOM_WALK_SKIN to match')
     ap.add_argument('--no-fused', action='store_true',
                     help='force the torch per-step random-walk SSS (A/B benchmarking of the fused on-device walk)')
+    ap.add_argument('--compile-shader', action='store_true',
+                    help='fuse the per-direction BSDF shader with torch.compile (-11%% render_grad, -12%% forward at '
+                         'hw=192; ~12 s first-call compile), worth it for many-iteration fits')
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -130,6 +133,8 @@ def main():
                     sc = append_mesh(sc, LVm, LFm, emitter_material(f'macro_light{k + 1}', (1., 1., 1.),
                                                                     args.key_light / args.macro_light_size ** 2), f'macro_light{k + 1}')
             head_centre = centre
+    if args.compile_shader:
+        openpbr.set_compiled(True)
     sss_model = ((lambda: sss.BurleySSS(fused=not args.no_fused)) if args.sss == 'burley' else
                  (lambda: sss.RandomWalkSSS(fused=not args.no_fused)))
     sss_method = 'BURLEY' if args.sss == 'burley' else 'RANDOM_WALK_SKIN'
