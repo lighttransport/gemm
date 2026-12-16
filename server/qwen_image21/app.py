@@ -95,8 +95,8 @@ def request_backend(request: dict) -> str:
         raise ValueError("request must be a JSON object")
     mode = request.get("mode")
     backend = mode if mode in ("cuda", "rocm") else request.get("backend", "cuda")
-    if backend not in ("cuda", "rocm"):
-        raise ValueError("backend must be cuda or rocm")
+    if backend not in ("cuda", "rocm", "webgpu"):
+        raise ValueError("backend must be cuda, rocm or webgpu")
     return backend
 
 
@@ -111,6 +111,11 @@ class Progress:
     """
 
     STEP = re.compile(r"^fast: step (\d+)/(\d+) sigma=([0-9.]+)(?: ([0-9.]+) ms)?$")
+    # diffusers.js driver (tools/diffusersjs/diffusersjs_generate.mjs): step
+    # wall times between progress callbacks, no sigma (the checkpoint's own
+    # schedule is inside the pipeline).
+    WEBGPU_STEP = re.compile(r"^webgpu: step (\d+)/(\d+)(?: ([0-9.]+) ms)?$")
+    WEBGPU_STAGE = re.compile(r"^webgpu: stage (.+)$")
     LAYER = re.compile(r"^text: layer (\d+)/(\d+)\b")
     TILE = re.compile(r"^fast: tile (\d+)/(\d+)\b")
     DECODE = re.compile(r"^qimg21-vae: tile (\d+)/(\d+)\b")
@@ -155,6 +160,20 @@ class Progress:
             return {"kind": "step", "stage": self.stage, "index": index, "total": total,
                     "sigma": sigma, "ms": ms, "accum_ms": self.accum_ms,
                     "elapsed_ms": (now - self.started) * 1000.0}
+        if (match := self.WEBGPU_STEP.match(line)):
+            index, total = int(match.group(1)), int(match.group(2))
+            ms = float(match.group(3)) if match.group(3) else None
+            if ms is not None:
+                self.accum_ms += ms
+            self.stage_steps += 1
+            self.total_steps += 1
+            return {"kind": "step", "stage": self.stage, "index": index, "total": total,
+                    "sigma": 0.0, "ms": ms, "accum_ms": self.accum_ms,
+                    "elapsed_ms": (now - self.started) * 1000.0}
+        if (match := self.WEBGPU_STAGE.match(line)):
+            self.stage = match.group(1)
+            self.stage_started = now
+            return {"kind": "message", "text": f"diffusers.js: {match.group(1)}"}
         if (match := self.LAYER.match(line)):
             return {"kind": "layer", "stage": self.stage, "index": int(match.group(1)),
                     "total": int(match.group(2))}
@@ -774,7 +793,12 @@ class Demo:
                  python_rocm: Path | None = None,
                  python_cpu: Path | None = None,
                  fast: Path = DEFAULT_FAST,
-                 fast_packages: dict[str, Path] | None = None):
+                 fast_packages: dict[str, Path] | None = None,
+                 chrome: Path = Path("/usr/bin/google-chrome"),
+                 node: str = "node",
+                 webgpu_profile: Path | None = None,
+                 webgpu_model: str = "unsloth/Qwen-Image-2.1-GGUF",
+                 webgpu_gguf_file: str = "qwen-image-2.1-Q4_K_M.gguf"):
         self.model = model.resolve()
         self.quant = quant.resolve()
         # Preserve a venv/uv launcher symlink; Path.resolve() would collapse it
@@ -791,6 +815,17 @@ class Demo:
         self.fast_packages = {kind: path.resolve()
                               for kind, path in (fast_packages or DEFAULT_FAST_PACKAGES).items()}
         self.host, self.port = host, port
+        # diffusers.js (WebGPU) backend: headless Chrome running the vendored
+        # fork in third_party/diffusers.js. The profile dir holds the browser
+        # weight cache, so it must persist across runs.
+        self.chrome = chrome.absolute()
+        self.node = node
+        self.webgpu_profile = (webgpu_profile or (ROOT / "tmp/diffusersjs-profile")).resolve()
+        # Default to the base checkpoint so a compare against the server's
+        # PyTorch base snapshot runs the same model; Turbo is one flag away
+        # (--webgpu-model unsloth/Qwen-Image-2.1-Turbo-GGUF plus its gguf).
+        self.webgpu_model = webgpu_model
+        self.webgpu_gguf_file = webgpu_gguf_file
         self.lock = threading.Lock()
         # job id -> {"progress": Progress, "events": [...], "started": t}
         self.jobs: dict[str, dict] = {}
@@ -807,6 +842,44 @@ class Demo:
         kind = FAST_PRESETS[preset]
         return (backend != "rocm" or preset != "low8-fp4") and self.fast_binary(backend).is_file() and (
             kind is None or (self.fast_packages.get(kind, Path("/nonexistent")) / "manifest.json").is_file())
+
+    def webgpu_available(self) -> bool:
+        """Whether the diffusers.js backend can run here at all: a Chrome that
+        can do WebGPU, the vendored build, and the driver. GPU fitness itself
+        is the pipeline's checkAvailability, reported per run."""
+        return (self.chrome.is_file()
+                and (ROOT / "third_party/diffusers.js/dist/index.js").is_file()
+                and (ROOT / "tools/diffusersjs/diffusersjs_generate.mjs").is_file()
+                and (ROOT / "tools/diffusersjs/node_modules/puppeteer-core").is_dir())
+
+    def _native_webgpu(self, cfg: dict, out: Path, progress=None,
+                       initial_latents: Path | None = None) -> tuple[Path, Path]:
+        """Qwen-Image 2.1 via vendored diffusers.js in headless Chrome
+        (tools/diffusersjs/diffusersjs_generate.mjs). The checkpoint carries
+        its own sigma schedule (Turbo) or uses the requested step count (base);
+        the driver logs the timings this server already parses. A compare
+        passes the PyTorch reference's initial noise so both start equal."""
+        if not self.webgpu_available():
+            raise RuntimeError(
+                "WebGPU (diffusers.js) backend unavailable: need Chrome, "
+                "third_party/diffusers.js/dist/index.js (node build.mjs) and "
+                "tools/diffusersjs/node_modules/puppeteer-core (npm install)")
+        image = out / "webgpu.png"
+        command = [self.node, "tools/diffusersjs/diffusersjs_generate.mjs",
+                   "--model", self.webgpu_model,
+                   "--prompt", cfg["prompt"], "--height", str(cfg["height"]),
+                   "--width", str(cfg["width"]), "--steps", str(cfg["steps"]),
+                   "--seed", str(cfg["seed"]), "--chrome", str(self.chrome),
+                   "--profile", str(self.webgpu_profile),
+                   "--gguf-file", self.webgpu_gguf_file,
+                   "--timeout", "2700", "--out", str(image)]
+        if initial_latents is not None:
+            command += ["--initial-latents", str(initial_latents)]
+        if cfg["negative_prompt"]:
+            command += ["--negative", cfg["negative_prompt"], "--true-cfg", "4.0"]
+        log = out / "webgpu.log"
+        self._run(command, ROOT, log, progress=progress)
+        return image, log
 
     def reference_python(self, device: str) -> Path:
         """Which interpreter runs the PyTorch reference for a device.
@@ -936,14 +1009,17 @@ class Demo:
         if mode in {"cuda", "rocm"}:
             backend = mode
             mode = "native"
-        if backend not in {"cuda", "rocm"}:
-            raise ValueError("backend must be cuda or rocm")
+        if backend not in {"cuda", "rocm", "webgpu"}:
+            raise ValueError("backend must be cuda, rocm or webgpu")
         if mode not in {"native", "reference", "compare"}:
             raise ValueError("mode must be native, reference, or compare")
         # Where the PyTorch reference runs. Defaulting to the native backend
         # keeps every existing request pointing where it always did: a CUDA
         # request gets the CUDA reference, an ROCm one the ROCm reference.
-        reference_device = request.get("reference_device") or backend
+        # WebGPU has no PyTorch build; its compare partner is the ROCm
+        # reference (the same physical AMD GPU the WebGPU run used).
+        reference_device = (request.get("reference_device")
+                            or (backend if backend in REFERENCE_DEVICES else "rocm"))
         if reference_device not in REFERENCE_DEVICES:
             raise ValueError("reference_device must be one of " + ", ".join(REFERENCE_DEVICES))
         if mode in {"reference", "compare"}:
@@ -955,6 +1031,11 @@ class Demo:
                                  f"{build['reason']}")
         quantized = bool(request.get("quantized", False))
         preset = request.get("preset") or None
+        if backend == "webgpu" and (preset is not None or quantized):
+            # diffusers.js picks its own GGUF quantization (see --gguf-file);
+            # the native runners' presets and INT8 package do not apply.
+            raise ValueError("a WebGPU (diffusers.js) run takes no preset or quantized "
+                             "weights; pick cuda or rocm for those")
         if preset is not None:
             if preset not in FAST_PRESETS:
                 raise ValueError("preset must be one of " + ", ".join(FAST_PRESETS))
@@ -1260,11 +1341,15 @@ class Demo:
         # per device, because the driver writes reference.png and run.json by
         # fixed name and a second run would overwrite the first one's record.
         dump = out / "reference" / device
+        # ROCm PyTorch's efficient SDPA lacks a kernel for the Qwen3-VL text
+        # encoder's grouped attention; the default backend covers both the text
+        # encoder and the denoiser there.
+        sdpa = "efficient" if device == "cuda" else "default"
         command = [str(python), "cuda/qimg21/reference.py", "--model", str(self.model),
                    "--device", device,
                    "--prompt", cfg["prompt"], "--height", str(cfg["height"]),
                    "--width", str(cfg["width"]), "--steps", str(cfg["steps"]),
-                   "--seed", str(cfg["seed"]), "--dtype", "bf16", "--sdpa-backend", "efficient",
+                   "--seed", str(cfg["seed"]), "--dtype", "bf16", "--sdpa-backend", sdpa,
                    "--dump-dir", str(dump)]
         # The initial noise is cheap to save and does not change the picture.
         # A compare starts the runner from it, and the step-0 preview needs it.
@@ -1348,9 +1433,17 @@ class Demo:
                     self._say(job_id, f"Qwen {backend.upper()} native")
                     work = job / f"{backend}-work"
                     side_start = time.monotonic()
-                    with self._previews(job_id, "native", work / "steps", work / "latents.npy", cfg):
-                        native_path, log = self._native(cfg, job, self._progress(job_id, "encode prompt"),
-                                                        initial_latents=latents)
+                    if backend == "webgpu":
+                        # No step dumps on this path, hence no previews; the
+                        # driver's own progress lines drive the panel. In a
+                        # compare it still starts from the reference noise.
+                        native_path, log = self._native_webgpu(
+                            cfg, job, self._progress(job_id, "diffusers.js (WebGPU)"),
+                            initial_latents=latents)
+                    else:
+                        with self._previews(job_id, "native", work / "steps", work / "latents.npy", cfg):
+                            native_path, log = self._native(cfg, job, self._progress(job_id, "encode prompt"),
+                                                            initial_latents=latents)
                     native_ms = round((time.monotonic() - side_start) * 1000)
                     self._say(job_id, f"Qwen {backend.upper()} native complete")
                     breakdown = (timing_breakdown(job / "resident-start.log", "load resident denoiser")
@@ -1511,6 +1604,7 @@ class Handler(BaseHTTPRequestHandler):
                                              "fast": SIZE_LIMIT_FAST, "tiled": SIZE_LIMIT_TILED},
                              "native": {backend: all(components[backend].values())
                                         for backend in ("cuda", "rocm")},
+                             "webgpu": demo.webgpu_available(),
                              "native_components": components,
                              # Probed once: reference_devices() caches per interpreter,
                              # but building it twice here would read as two probes.
@@ -1542,7 +1636,10 @@ class Handler(BaseHTTPRequestHandler):
                 sys.path.insert(0, str(ROOT))
             from server.vhuman.gpu import file_lock
             backend = request_backend(request)
-            with file_lock(ROOT / "tmp/pixal3d/device-locks" / f"{backend}-0.lock", 900):
+            # WebGPU runs on the same AMD GPU as the ROCm backend, so it takes
+            # that device's lock rather than a lock of its own.
+            lock_backend = "rocm" if backend == "webgpu" else backend
+            with file_lock(ROOT / "tmp/pixal3d/device-locks" / f"{lock_backend}-0.lock", 900):
                 result = self.server.demo.generate(request, job_id)  # type: ignore[attr-defined]
             self._json(200, {"ok": True, **result})
         except (ValueError, json.JSONDecodeError) as exc:
@@ -1573,6 +1670,15 @@ def main() -> int:
     ap.add_argument("--nvfp4-package", type=Path, default=DEFAULT_FAST_PACKAGES["nvfp4"],
                     help="pack_fast.py nvfp4-svd package (low8-fp4)")
     ap.add_argument("--work-dir", type=Path, default=ROOT / "tmp/qimg21-web-jobs")
+    ap.add_argument("--chrome", type=Path, default=Path("/usr/bin/google-chrome"),
+                    help="headless Chrome for the diffusers.js (WebGPU) backend")
+    ap.add_argument("--node", default="node", help="Node.js binary for the diffusers.js driver")
+    ap.add_argument("--webgpu-profile", type=Path, default=None,
+                    help="persistent Chrome profile holding the diffusers.js weight cache")
+    ap.add_argument("--webgpu-model", default="unsloth/Qwen-Image-2.1-GGUF",
+                    help="HF repo id for the diffusers.js (WebGPU) checkpoint")
+    ap.add_argument("--webgpu-gguf-file", default="qwen-image-2.1-Q4_K_M.gguf",
+                    help="denoiser GGUF in the diffusers.js checkpoint repo")
     ap.add_argument("--host", default="127.0.0.1"); ap.add_argument("--port", type=int, default=8091)
     args = ap.parse_args()
     if not args.model.is_dir(): ap.error(f"model directory not found: {args.model}")
@@ -1580,7 +1686,9 @@ def main() -> int:
     demo = Demo(args.model, args.quant_package, args.python, args.work_dir, args.native,
                 args.host, args.port, native_rocm=args.native_rocm,
                 python_rocm=args.python_rocm, python_cpu=args.python_cpu, fast=args.fast,
-                fast_packages={"int8": args.int8_package, "nvfp4": args.nvfp4_package})
+                fast_packages={"int8": args.int8_package, "nvfp4": args.nvfp4_package},
+                chrome=args.chrome, node=args.node, webgpu_profile=args.webgpu_profile,
+                webgpu_model=args.webgpu_model, webgpu_gguf_file=args.webgpu_gguf_file)
     server = ThreadingHTTPServer((args.host, args.port), Handler); server.demo = demo  # type: ignore[attr-defined]
     print(f"Qwen Image 2.1 demo: http://{args.host}:{args.port}")
 

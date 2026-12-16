@@ -449,6 +449,31 @@ server/qwen_image21/run.sh \
   --quant-package tmp/qimg21-int8-package
 ```
 
+## WebGPU backend (diffusers.js, offscreen)
+
+`backend=webgpu` runs Qwen-Image 2.1 through the vendored diffusers.js fork
+(`third_party/diffusers.js`, see its `PATCHES.md`) inside **headless Chrome**
+on WebGPU — no display, no page interaction — via
+`tools/diffusersjs/diffusersjs_generate.mjs`. The form's backend select gains
+"WebGPU · diffusers.js (offscreen)"; presets, the quantized switch and the
+tiled refine do not apply to it (the server refuses them), its Turbo
+checkpoint carries its own sigma schedule (so `steps` is forwarded but
+ignored), and a compare pairs it with the ROCm PyTorch reference. Runs take
+the ROCm device lock, since WebGPU uses the same AMD GPU. A pure-Node Dawn
+driver (`tools/diffusersjs/diffusersjs_node_generate.mjs`, patch #2) shares
+the same progress contract and can stream the local BF16 snapshot at
+`~/models/qimg-21` directly.
+
+Launch flags: `--chrome`, `--node`, `--webgpu-profile` (persistent profile
+holding the ~22 GB weight cache), `--webgpu-model` (default
+`unsloth/Qwen-Image-2.1-GGUF`, matching the server's PyTorch base snapshot
+for compare), and `--webgpu-gguf-file` (default
+`qwen-image-2.1-Q4_K_M.gguf`; pass `--webgpu-model
+unsloth/Qwen-Image-2.1-Turbo-GGUF --webgpu-gguf-file
+qwen-image-2.1-turbo-Q4_K_M.gguf` for the Turbo checkpoint, whose saved
+schedule ignores `steps`). `GET /api/health` reports `webgpu` readiness.
+Setup, drivers and limits: `tools/diffusersjs/README.md`.
+
 The browser is at `http://127.0.0.1:8091/`; the JSON endpoints are
 `GET /api/health`, `POST /api/generate` and `GET /api/progress`.
 

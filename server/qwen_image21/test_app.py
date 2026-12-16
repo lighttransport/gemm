@@ -79,6 +79,51 @@ class QwenImage21RoutingTest(unittest.TestCase):
             compare = demo._validate({"prompt": "apple", "backend": "rocm", "mode": "compare"})
             self.assertEqual((compare["backend"], compare["mode"]), ("rocm", "compare"))
 
+    def test_webgpu_backend_requests(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "tmp", prefix="qimg21-test-") as td:
+            demo = self.make_demo(Path(td))
+            cfg = demo._validate({"prompt": "apple", "backend": "webgpu", "mode": "native"})
+            self.assertEqual((cfg["backend"], cfg["mode"]), ("webgpu", "native"))
+            # No PyTorch build is named "webgpu": a compare pairs it with ROCm.
+            self.assertEqual(cfg["reference_device"], "rocm")
+            compare = demo._validate({"prompt": "apple", "backend": "webgpu", "mode": "compare"})
+            self.assertEqual(compare["reference_device"], "rocm")
+            for bad in ({"prompt": "apple", "backend": "webgpu", "preset": "low8"},
+                        {"prompt": "apple", "backend": "webgpu", "quantized": True},
+                        {"prompt": "apple", "backend": "webgpu", "upscale": 2}):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        demo._validate(bad)
+
+    def test_webgpu_command_selects_driver(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "tmp", prefix="qimg21-test-") as td:
+            root = Path(td)
+            demo = self.make_demo(root)
+            cfg = demo._validate({"prompt": "apple", "backend": "webgpu", "negative_prompt": "blurry"})
+            commands = []
+            noise = root / "initial_latents.npy"
+            with mock.patch.object(demo, "webgpu_available", return_value=True), \
+                 mock.patch.object(demo, "_run", side_effect=lambda command, cwd, log, env=None, progress=None: commands.append(command)):
+                image, log = demo._native_webgpu(cfg, root / "out", initial_latents=noise)
+            command = commands[0]
+            self.assertIn("tools/diffusersjs/diffusersjs_generate.mjs", command)
+            self.assertEqual(command[command.index("--model") + 1], "unsloth/Qwen-Image-2.1-GGUF")
+            self.assertIn("--gguf-file", command)
+            self.assertIn("--negative", command)
+            self.assertEqual(command[command.index("--initial-latents") + 1], str(noise))
+            self.assertEqual(image.name, "webgpu.png")
+            self.assertEqual(log.name, "webgpu.log")
+
+    def test_webgpu_progress_lines(self):
+        tracker = Progress(time.monotonic())
+        event = tracker.feed("webgpu: stage text_encoder", time.monotonic())
+        self.assertEqual(event["kind"], "message")
+        self.assertEqual(tracker.stage, "text_encoder")
+        event = tracker.feed("webgpu: step 3/8 1250 ms", time.monotonic())
+        self.assertEqual((event["kind"], event["index"], event["total"], event["ms"]),
+                         ("step", 3, 8, 1250.0))
+        self.assertEqual(tracker.accum_ms, 1250.0)
+
     def test_native_components_include_attention_plugin(self):
         with tempfile.TemporaryDirectory(dir=ROOT / "tmp", prefix="qimg21-test-") as td:
             demo = self.make_demo(Path(td))
