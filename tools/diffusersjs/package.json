@@ -1,0 +1,10 @@
+{
+  "name": "diffusersjs-tools",
+  "private": true,
+  "type": "module",
+  "description": "Headless-Chrome / Node drivers for vendored diffusers.js (Qwen-Image 2.1 on WebGPU).",
+  "dependencies": {
+    "puppeteer-core": "24.31.0",
+    "webgpu": "^0.6.2"
+  }
+}

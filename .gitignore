@@ -204,7 +204,15 @@ trellis2_repo/
 
 # RDNA4 FP8: extracted hipBLASLt Tensile kernel ELF (regenerate via rdna4/fp8/extract_fp8_kernel.sh)
 rdna4/fp8/fp8_kernel_gfx1201.co
-third_party/
+third_party/*
+# Vendored diffusers.js fork (patched for offscreen WebGPU; see its PATCHES.md).
+# Track the sources, not its build output or dependency tree.
+!third_party/diffusers.js/
+third_party/diffusers.js/*
+!third_party/diffusers.js/**
+third_party/diffusers.js/node_modules/
+third_party/diffusers.js/dist/
+tools/diffusersjs/node_modules/
 
 # trellis2 HIP runner test artifacts (regenerate via test_hip_trellis2 / dump_per_block_synth.py)
 rdna4/trellis2/hip_*.npy

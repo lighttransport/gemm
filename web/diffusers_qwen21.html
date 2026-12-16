@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>diffusers.js Qwen-Image 2.1 runner (offscreen WebGPU)</title>
+</head>
+<body>
+<p>Offscreen runner page for tools/diffusersjs_generate.mjs. Not a demo UI:
+it exposes window.__runDiffusersQwen21(opts) for the headless driver.</p>
+<script type="module">
+import { QwenImage21Pipeline, Generator } from "/vendor/index.js";
+
+function log(obj) {
+  // The Node driver reads these off the page console (prefix "DIFFUSERSJS:").
+  console.log("DIFFUSERSJS:" + JSON.stringify(obj));
+}
+
+function toBase64(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(s);
+}
+
+window.__runDiffusersQwen21 = async (o) => {
+  globalThis.__qwenImageNoPrefixCache = !!o.no_prefix_cache;
+  const t0 = performance.now();
+  const stageEvents = [];
+  const mark = (stage) => {
+    const now = performance.now();
+    const entry = { stage, at_ms: now - t0 };
+    stageEvents.push(entry);
+    log({ type: "stage", stage, elapsed_s: entry.at_ms / 1000 });
+  };
+  log({ type: "start", model: o.model, gguf_file: o.gguf_file ?? null,
+        width: o.width, height: o.height, steps: o.steps ?? null, seed: o.seed });
+  const tLoad = performance.now();
+  const avail = await QwenImage21Pipeline.checkAvailability(
+    o.model, o.gguf_file ? { gguf_file: o.gguf_file } : {});
+  log({ type: "availability", ok: avail.ok, reason: avail.reason ?? null });
+  if (!avail.ok) throw new Error(avail.reason || "checkpoint unavailable on this device");
+
+  const pipe = await QwenImage21Pipeline.from_pretrained(o.model, {
+    ...(o.gguf_file ? { gguf_file: o.gguf_file } : {}),
+    progress_callback: (ev) => log({ type: "load", phase: ev.phase, component: ev.component ?? null,
+      loaded: ev.loaded ?? null, total: ev.total ?? null, fromCache: ev.fromCache ?? null }),
+  });
+  // 16 GB VRAM cannot hold text encoder + denoiser + VAE at once.
+  pipe.enable_model_cpu_offload();
+  const loadMs = performance.now() - tLoad;
+
+  const call = {
+    prompt: o.prompt,
+    height: o.height,
+    width: o.width,
+    generator: new Generator().manual_seed(o.seed),
+    progress_callback: (stage, step, total) => {
+      if (stage === "denoise") {
+        log({ type: "step", step: step ?? null, total: total ?? null,
+              elapsed_s: (performance.now() - t0) / 1000 });
+      } else {
+        mark(stage);
+      }
+    },
+  };
+  if (o.steps) call.num_inference_steps = o.steps;
+  if (o.sigmas) call.sigmas = o.sigmas;
+  if (o.output_type) call.output_type = o.output_type;
+  if (o.negative_prompt) {
+    call.negative_prompt = o.negative_prompt;
+    call.true_cfg_scale = o.true_cfg_scale ?? 4;
+  }
+  if (o.latents_b64) {
+    const bin = atob(o.latents_b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    call.latents = new Float32Array(bytes.buffer);
+  }
+  let finalLatents = null;
+  if (o.capture_latents) {
+    call.callback_on_step_end = (p, step, timestep, kwargs) => {
+      const lat = kwargs?.latents;
+      if (lat) finalLatents = lat;
+      return undefined;
+    };
+    call.callback_on_step_end_tensor_inputs = ["latents"];
+  }
+  let images;
+  const tCall = performance.now();
+  const callStages = [];
+  for (let i = 0; i < (o.calls ?? 1); i++) {
+    call.generator = new Generator().manual_seed(o.seed + i);
+    mark("call_start");
+    ({ images } = await pipe(call));
+    log({ type: "call_done", index: i, elapsed_s: (performance.now() - t0) / 1000 });
+  }
+  const genMs = performance.now() - tCall;
+  mark("decode_done");
+  // Stage durations from successive marks: text_encoder -> transformer ->
+  // vae -> decode_done. "done" is marked after PNG encoding below.
+  const timings = { load_ms: loadMs, call_ms: genMs, stages: [] };
+  if (o.calls && o.calls > 1) {
+    for (const e of stageEvents) timings.stages.push({ stage: e.stage, at_ms: e.at_ms });
+  } else {
+    for (let i = 0; i < stageEvents.length; i++) {
+      const cur = stageEvents[i];
+      const next = stageEvents[i + 1];
+      if (["call_start", "text_encoder", "transformer", "vae", "decode_done"].includes(cur.stage)) {
+        timings.stages.push({
+          stage: cur.stage,
+          at_ms: cur.at_ms,
+          duration_ms: next ? next.at_ms - cur.at_ms : null,
+        });
+      }
+    }
+  }
+  const img = Array.isArray(images) ? images[0] : images;
+  if (img instanceof Float32Array) finalLatents = img;
+  const pngB64 = img instanceof Float32Array ? null : toBase64(img.png());
+  await pipe.dispose();
+  mark("done");
+  timings.total_ms = performance.now() - t0;
+  let latentsB64 = null;
+  let latentsShape = null;
+  if (finalLatents) {
+    const u8 = new Uint8Array(finalLatents.buffer, finalLatents.byteOffset, finalLatents.byteLength);
+    let s = "";
+    for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    latentsB64 = btoa(s);
+    latentsShape = [finalLatents.length / 64, 64];
+  }
+  log({ type: "done", elapsed_s: (performance.now() - t0) / 1000,
+        call_ms: genMs, width: o.width, height: o.height });
+  return { png_b64: pngB64, width: o.width, height: o.height,
+           call_ms: genMs, total_ms: performance.now() - t0,
+           timings, latents_b64: latentsB64, latents_shape: latentsShape };
+};
+window.__diffusersReady = true;
+</script>
+</body>
+</html>

@@ -1,0 +1,33 @@
+{
+  "name": "@huggingface/diffusers",
+  "version": "0.0.1-preview.1",
+  "description": "Image, video and music generation in your browser with WebGPU",
+  "private": false,
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist/index.js",
+    "index.d.ts",
+    "AGENTS.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc --noEmit && node --experimental-strip-types build.ts"
+  },
+  "dependencies": {
+    "@huggingface/kernels": "0.0.1-preview.5",
+    "@huggingface/jinja": "0.5.13",
+    "@huggingface/tokenizers": "0.2.0"
+  },
+  "devDependencies": {
+    "@webgpu/types": "^0.1.71",
+    "esbuild": "0.28.1",
+    "typescript": "^6.0.3"
+  }
+}
