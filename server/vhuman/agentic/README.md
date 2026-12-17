@@ -279,3 +279,17 @@ Different-person check (synthetic, MetaHuman `mh_000000`, held out from the ear 
 close-ups for fitting, +-90 held out; fixture `landmark_max_yaw: 45` lets registration triangulate from the +-40 views.
 Held-out ear IoU 0.51/0.50 -> 0.77/0.75, centre offset 28/29 -> 11/13 px, registration median 3.0 mm. Both sides
 improve equally, so the Multiface left-ear offset is specific to that subject/rig, not a left/right bias of the method.
+
+## Experimental: joint inverse rendering (`ear_invrender.py`, plan Stage 3) — paused
+
+Per-vertex albedo, one world-space SH lighting shared by all views (fixed rig lights), per-camera log gains and a
+bounded normal displacement; image colours are sampled at detached projections so the surface cannot slide to align
+texture. `--shadows N` adds per-vertex visibility over N sphere directions (ambient occlusion + cast shadows; torch
+Moller-Trumbore, ~110 s/ear on CPU). Not wired into `reconstruct.py`.
+
+E057 held-out shading correlation (left/right): placed ear 0.593/0.423; geometry at smooth 6 0.594/0.483 (26 flips,
+clean); smooth 2 0.611/0.496 but lumpy (39 flips); with shadows 0.573/0.429. Baking the fitted albedo was worse than
+the `_delight` bake: without shadows the albedo absorbs crevice shadows (corr with sky visibility +0.25), with shadows
+it over-compensates (-0.23, no interreflection). Albedo log-luminance std stays 0.55-0.70 either way: after fitting,
+training views still disagree ~35% in colour at the same surface point. The bottleneck is per-view ear registration
+(ear centres 10-40 px off in held-out views), not the shading model; resume Stage 3 after sub-mm ear alignment.
