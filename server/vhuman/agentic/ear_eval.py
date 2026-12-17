@@ -73,7 +73,7 @@ def recon_landmarks(geometry):
 
 def register(fixture, geometry, *, reproj_px=12.):
     from ..metahuman.register import umeyama
-    target, reproj, nviews = fixture_landmarks(fixture)
+    target, reproj, nviews = fixture_landmarks(fixture, fixture.get('landmark_max_yaw', 32.))
     target, reproj = target[:468], reproj[:468]  # drop iris points (no GNM attachment)
     source, conf = recon_landmarks(geometry)
     ok = np.isfinite(target).all(1) & (reproj < reproj_px) & (conf > .5)

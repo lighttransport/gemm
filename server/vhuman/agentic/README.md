@@ -274,3 +274,8 @@ there the ear is unobserved rather than outside the mask. Held-out IoU: E057 0.5
 calibrated 0.45/0.71, white-balance gain 1.64/0.79/1.64 (E057: 1.65/0.79/1.65). The left ear's centre offset stays
 the largest error on both captures (44 and 61 px), so it is systematic and not explained by frame clipping.
 Stage keys: ear_calibrated_v3, ear_prior_v4_sam3.
+
+Different-person check (synthetic, MetaHuman `mh_000000`, held out from the ear prior): renders front/+-40/ear
+close-ups for fitting, +-90 held out; fixture `landmark_max_yaw: 45` lets registration triangulate from the +-40 views.
+Held-out ear IoU 0.51/0.50 -> 0.77/0.75, centre offset 28/29 -> 11/13 px, registration median 3.0 mm. Both sides
+improve equally, so the Multiface left-ear offset is specific to that subject/rig, not a left/right bias of the method.
