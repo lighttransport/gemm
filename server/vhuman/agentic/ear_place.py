@@ -173,7 +173,20 @@ def observations(fixture, sign, masks, roles=('train',), min_yaw=28.):
     return out
 
 
-def fit_side(h, prior, name, obs, masks, *, modes=8, steps=150, lam=1., tr_w=.005, pen_w=.05, rot_w=1., q_w=0., relief=0., log=print):
+def _normal_map(path, cam, sigma):
+    """Sapiens crop normals -> world frame, blurred; returns (3,H,W) float tensor and crop origin."""
+    import cv2
+    import torch
+    z = np.load(path)
+    n = z['normals'].astype(np.float32)@np.diag([1., -1., -1.]).astype(np.float32)   # OpenGL -> OpenCV camera
+    n = n@(np.diag([1., -1., -1.])@cam.rotation).astype(np.float32)                   # camera -> world
+    n = np.stack([cv2.GaussianBlur(n[..., c], (0, 0), sigma) for c in range(3)], 0)
+    n /= np.maximum(np.linalg.norm(n, axis=0, keepdims=True), 1e-6)
+    return torch.tensor(n), z['box'][:2].astype(float)
+
+
+def fit_side(h, prior, name, obs, masks, *, modes=8, steps=150, lam=1., tr_w=.005, pen_w=.05, rot_w=1., q_w=0., relief=0.,
+             normals=None, n_w=0., n_sigma=3., init=None, log=print):
     import torch
     import scipy.ndimage as nd
     st = side_setup(h, prior, name)
@@ -189,6 +202,23 @@ def fit_side(h, prior, name, obs, masks, *, modes=8, steps=150, lam=1., tr_w=.00
     tr = torch.zeros(3, dtype=dt, requires_grad=True)
     ls = torch.zeros(1, dtype=dt, requires_grad=True)
     c = torch.zeros(modes, dtype=dt, requires_grad=True)
+    if init:
+        with torch.no_grad():
+            rot[:] = torch.tensor(init['rot']); tr[:] = torch.tensor(init['tr']); ls[:] = float(np.log(init['scale']))
+            m0 = min(modes, len(init['coeffs'])); c[:m0] = torch.tensor(init['coeffs'][:m0])
+    # local triangles of this side's dense ear for differentiable vertex normals (band excluded from the loss)
+    ttri_all = h['topo']['triangles']; tnat_all = h['topo']['native_count']
+    loc_all = -np.ones(len(h['topo']['base'])+tnat_all, np.int64); loc_all[tnat_all+st['k']] = np.arange(len(st['k']))
+    ltri = loc_all[ttri_all]; ltri = torch.tensor(ltri[(ltri >= 0).all(1)])
+    nloss_v = torch.tensor(~st['in_band'] & (st['ear_dist'] > .002))
+
+    def vnormals(p):
+        cc = p[ltri]
+        fn = torch.linalg.cross(cc[:, 1]-cc[:, 0], cc[:, 2]-cc[:, 0])
+        nv = torch.zeros_like(p)
+        for i in range(3):
+            nv = nv.index_add(0, ltri[:, i], fn)
+        return nv/nv.norm(dim=1, keepdim=True).clamp_min(1e-12)
 
     def shape():
         local = mean+(c[:, None, None]*basis).sum(0)
@@ -223,7 +253,10 @@ def fit_side(h, prior, name, obs, masks, *, modes=8, steps=150, lam=1., tr_w=.00
         edge = np.argwhere(m8-nd.binary_erosion(m8) > 0)[:, ::-1].astype(float)
         edge = torch.tensor(edge[np.linspace(0, len(edge)-1, min(600, len(edge))).astype(int)], dtype=dt)
         scale = float(np.sqrt(mask.sum()))
-        views.append(dict(o=o, P=P, out=outside, edge=edge, scale=scale, vis=None, mask=mask))
+        nmap = None
+        if normals is not None and n_w > 0 and (Path(normals)/f"{o['view']['camera_id']}.npz").exists():
+            nmap = _normal_map(Path(normals)/f"{o['view']['camera_id']}.npz", cam, n_sigma)
+        views.append(dict(o=o, P=P, out=outside, edge=edge, scale=scale, vis=None, mask=mask, nmap=nmap))
     if not views:
         return None, dict(fallback='no usable views')
     log(f'{name}: {len(views)} views', [v['o']['view']['camera_id'] for v in views])
@@ -310,6 +343,20 @@ def fit_side(h, prior, name, obs, masks, *, modes=8, steps=150, lam=1., tr_w=.00
             dmin = torch.cdist(v['edge'], q).min(1).values
             d_cov = torch.nn.functional.smooth_l1_loss(dmin/v['scale'], torch.zeros_like(dmin), beta=.02)
             loss = loss+d_in+d_cov
+            if v['nmap'] is not None:
+                nm, (bx, by) = v['nmap']
+                sel = vis & nloss_v
+                nv = vnormals(pos)[sel]
+                q2 = xy[sel]
+                Hn, Wn = nm.shape[1:]
+                g2 = torch.stack([(q2[:, 0]-bx)/(Wn-1)*2-1, (q2[:, 1]-by)/(Hn-1)*2-1], -1).float()[None, None]
+                tgt = torch.nn.functional.grid_sample(nm[None], g2, align_corners=True)[0, :, 0].T.to(dt)
+                to_cam = v['o']['cam'].origin
+                facing = ((torch.tensor(to_cam)-pos[sel])*nv).sum(1) > 0
+                if facing.sum() > 20:
+                    cosv = (nv*tgt).sum(1)[facing]
+                    loss = loss+n_w*(1-cosv).mean()
+                    v['ncos'] = float(cosv.detach().mean())
         depth = ((pos-keep['q'])*keep['n']).sum(1)[keep['m']]
         pen = torch.relu(-depth/.001).pow(2).mean() if keep['m'].any() else 0
         bm = keep['m'] & band_t
@@ -339,6 +386,8 @@ def fit_side(h, prior, name, obs, masks, *, modes=8, steps=150, lam=1., tr_w=.00
     rep = dict(**rep_pen, views=[v['o']['view']['camera_id'] for v in views], modes=modes, steps=steps,
                rotation_deg=float(np.linalg.norm(rot.detach().numpy()))*57.2958, translation_mm=(tr.detach().numpy()*1e3).tolist(),
                scale=float(torch.exp(ls)), coeffs=c.detach().numpy().tolist(), prior_side=st['side'],
+               rot=rot.detach().numpy().tolist(), tr=tr.detach().numpy().tolist(),
+               normal_cos={v['o']['view']['camera_id']: v.get('ncos') for v in views},
                prior_key_match_mm=st['match_mm'], loss=[hist[0], hist[-1]],
                base_shift_mm=float(np.linalg.norm(pos-st['base'], axis=1).max()*1e3))
     return (st['k'], pos), rep
@@ -418,6 +467,12 @@ def main():
     ap.add_argument('--quality', type=float, default=0., help='mesh-quality barrier weight')
     ap.add_argument('--relief', type=float, default=0., help='gain of prior mean relief applied after the fit')
     ap.add_argument('--masks', type=Path, default=None, help='sam3_ears.py output dir')
+    ap.add_argument('--normals', type=Path, default=None, help='sapiens_normals.py output dir')
+    ap.add_argument('--normal-weight', type=float, default=0.)
+    ap.add_argument('--normal-sigma', type=float, default=3.)
+    ap.add_argument('--rot-weight', type=float, default=1.)
+    ap.add_argument('--lam', type=float, default=1.)
+    ap.add_argument('--init', type=Path, default=None, help='report.json of a previous fit to start from')
     a = ap.parse_args()
     fx = json.loads(a.fixture.read_text()); reg = json.loads(a.registration.read_text())
     a.out.mkdir(parents=True, exist_ok=True)
@@ -437,7 +492,10 @@ def main():
             k = h['topo']['sides'][name]['new']
             sign = 1 if h['topo']['base'][k][:, 0].mean() > 0 else -1
             obs = observations(fx, sign, masks)
-            res, r = fit_side(h, prior, name, obs, masks, modes=a.modes, steps=a.steps, q_w=a.quality, relief=a.relief)
+            init = (lambda r: r.get('fits', r)[name])(json.loads(a.init.read_text())) if a.init else None
+            res, r = fit_side(h, prior, name, obs, masks, modes=a.modes, steps=a.steps, q_w=a.quality, relief=a.relief,
+                              normals=a.normals, n_w=a.normal_weight, n_sigma=a.normal_sigma, rot_w=a.rot_weight,
+                              lam=a.lam, init=init)
             rep[name] = r
             if res is not None:
                 pos[res[0]] = res[1]
@@ -653,23 +711,26 @@ def bake_calibrated(out, fixture, reg, *, res=1024, roles=('train',), min_yaw=28
 
 
 BV2 = dict(band=.012, smooth=30., quality=10., modes=8, steps=150, feather=.004, prior_feather=.004)
+P1A = dict(BV2, normal_weight=.5, normal_sigma=3.)   # bv2 + Sapiens normal-map term (used when a normals cache exists)
 
 
-def fit_both(h, prior, fixture, masks, *, modes=8, steps=150, quality=10., log=print):
+def fit_both(h, prior, fixture, masks, *, modes=8, steps=150, quality=10., normals=None, normal_weight=0.,
+             normal_sigma=3., log=print):
     """Fit both ears; returns (positions over all dense vertices, unfitted base, per-side reports)."""
     pos0 = h['topo']['base'].copy(); pos = pos0.copy(); rep = {}
     for name in ('left', 'right'):
         k = h['topo']['sides'][name]['new']
         sign = 1 if h['topo']['base'][k][:, 0].mean() > 0 else -1   # +yaw cameras see subject-left (+x)
         res, r = fit_side(h, prior, name, observations(fixture, sign, masks), masks, modes=modes, steps=steps,
-                          q_w=quality, log=log)
+                          q_w=quality, normals=normals, n_w=normal_weight, n_sigma=normal_sigma, log=log)
         rep[name] = r
         if res is not None:
             pos[res[0]] = res[1]
     return pos, pos0, rep
 
 
-def calibrated(root, fixture_path, out, *, masks_dir=None, bake=True, settings=BV2, prior_path=None, log=print):
+def calibrated(root, fixture_path, out, *, masks_dir=None, normals_dir=None, bake=True, settings=None, prior_path=None,
+               log=print):
     """Stage entry for reconstruct.py: calibrated ear placement with the MetaHuman-derived prior (bv2 recipe).
 
     fixture_path: JSON with calibrated views (ear_fixture.build format: image, camera, yaw, pitch, role).
@@ -678,6 +739,8 @@ def calibrated(root, fixture_path, out, *, masks_dir=None, bake=True, settings=B
     root, out = Path(root), Path(out)
     fixture = json.loads(Path(fixture_path).read_text())
     geometry = root/'geometry/reconstruction/front/geometry.npz'
+    if settings is None:
+        settings = P1A if normals_dir else BV2
     reg = E.register(fixture, geometry)
     (out/'registration.json').write_text(json.dumps(reg, indent=1))
     log('registration', reg['inliers'], reg['residual_mm'])
@@ -687,12 +750,15 @@ def calibrated(root, fixture_path, out, *, masks_dir=None, bake=True, settings=B
     with FaceParser() as fp:
         masks = E.EarMasks(fp, masks_dir)
         pos, pos0, fits = fit_both(h, prior, fixture, masks, modes=settings['modes'], steps=settings['steps'],
-                                   quality=settings['quality'], log=log)
+                                   quality=settings['quality'], normals=normals_dir,
+                                   normal_weight=settings.get('normal_weight', 0.) if normals_dir else 0.,
+                                   normal_sigma=settings.get('normal_sigma', 3.), log=log)
         holdout = [v for v in fixture['views'] if v.get('role') == 'holdout']
         scores = dict(before=score(fixture, h, pos0, masks), after=score(fixture, h, pos, masks)) if holdout else {}
     np.savez_compressed(out/'ear_place.npz', positions=pos, base=pos0, band_m=h['band_m'])
     scene = apply_dense(root, out/'ear_place.npz', reg, out)
     baked = bake_calibrated(out, fixture, reg, log=log) if bake else None
     return dict(method='calibrated_prior_v1', settings=settings, prior=str(prior_path or PRIOR),
-                mask_source=str(masks_dir) if masks_dir else 'parser', registration=reg, fits=fits,
+                mask_source=str(masks_dir) if masks_dir else 'parser',
+                normal_source=str(normals_dir) if normals_dir else None, registration=reg, fits=fits,
                 heldout=scores, scene=scene, bake=baked, static_only=True)

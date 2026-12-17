@@ -79,6 +79,7 @@ def main(argv=None):
     p.add_argument('--ear-calibrated', type=Path, help='calibrated view fixture (ear_fixture.py format): fit ear placement '
                    'and shape with the MetaHuman-derived prior through the real cameras')
     p.add_argument('--ear-masks', type=Path, help='SAM 3 ear mask cache from sam3_ears.py (default: face parser)')
+    p.add_argument('--ear-normals', type=Path, help='Sapiens ear normal cache from sapiens_normals.py (adds a normal-map term)')
     p.add_argument('--ear-bake', action='store_true', help='bake ear colour atlases from the calibrated photos')
     p.add_argument('--device', choices=['cpu', 'hip', 'cuda'], default='cpu')
     p.add_argument('--vram-budget-gib', type=float, default=7.2)
@@ -86,8 +87,8 @@ def main(argv=None):
     a.ear_detail = bool(a.ear_detail or a.generate_sides or a.ear_views or a.ear_calibrated)
     if a.ear_calibrated and (a.ear_views or a.generate_sides):
         p.error('--ear-calibrated replaces --ear-views/--generate-sides')
-    if (a.ear_masks or a.ear_bake) and not a.ear_calibrated:
-        p.error('--ear-masks/--ear-bake require --ear-calibrated')
+    if (a.ear_masks or a.ear_bake or a.ear_normals) and not a.ear_calibrated:
+        p.error('--ear-masks/--ear-normals/--ear-bake require --ear-calibrated')
     if not 0 < a.vram_budget_gib <= 8 or ((a.render or a.ear_detail) and a.stage != 'scene'):
         p.error('renders require scene stage and a positive budget of at most 8 GiB')
     a.res, a.iterations = (256, 20) if a.quality == 'preview' else (2048, 400)
@@ -179,7 +180,10 @@ def execute(a, root, config):
             key = f'ear_calibrated_v1_{"bake" if a.ear_bake else "geo"}_{fingerprint(a.ear_calibrated)}'
             if a.ear_masks:
                 key += '_sam3'
-            stage(key, lambda out: calibrated(root, a.ear_calibrated, out, masks_dir=a.ear_masks, bake=a.ear_bake))
+            if a.ear_normals:
+                key += '_normals'
+            stage(key, lambda out: calibrated(root, a.ear_calibrated, out, masks_dir=a.ear_masks,
+                                                normals_dir=a.ear_normals, bake=a.ear_bake))
             fusion = root/key
         if a.render:
             from .render_detail import render

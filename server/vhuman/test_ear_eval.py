@@ -77,3 +77,25 @@ class EarMasksTest(unittest.TestCase):
             self.assertEqual(pick.sum(), 100)                  # speck removed, hole filled
             pick, _ = src.pick({'camera_id': 'cam'}, None, np.array([45., 30.]))
             self.assertTrue(pick[30, 45])
+
+
+class NormalMapTest(unittest.TestCase):
+    def test_sapiens_frame_to_world(self):
+        """A normal pointing at the camera (OpenGL +z) must map to the world direction toward the camera centre."""
+        import tempfile
+        from pathlib import Path
+        from scipy.spatial.transform import Rotation
+        from server.vhuman.agentic.ear_place import _normal_map
+        from server.vhuman.reconstruction.reference import Camera
+        R = Rotation.from_euler('xyz', [10, 40, -5], degrees=True).as_matrix()
+        cam = Camera(1000., 32., 24., np.array([.3, .1, .5]), R)
+        n = np.zeros((8, 6, 3), np.float16); n[..., 2] = 1
+        with tempfile.TemporaryDirectory() as d:
+            np.savez(Path(d)/'c.npz', normals=n, box=np.array([10, 20, 16, 28]))
+            m, origin = _normal_map(Path(d)/'c.npz', cam, 1.)
+        toward = -(np.diag([1., -1., -1.])@R)[2]          # OpenCV forward is +z; toward the camera is -z
+        self.assertTrue(np.allclose(m[:, 4, 3].numpy(), toward, atol=1e-5))
+        self.assertEqual(origin.tolist(), [10., 20.])
+
+    def test_normals_flag_needs_fixture(self):
+        CalibratedArgsTest().check('--ear-normals', 'n')

@@ -198,6 +198,20 @@ $P -m server.vhuman.agentic.reconstruct --front FRONT --out OUT --quality previe
 local SAM 3 weights (SAM License). Multiface E057 frame 021897, held-out cameras 400018/400042: ear silhouette IoU
 0.38/0.64 -> 0.55/0.80, 8 flipped triangles per side, 81 s CPU, 1.5 GB peak RSS.
 
+`--ear-normals DIR` adds a Sapiens surface-normal term (settings `P1A`, weight 0.5) to the same low-dimensional fit:
+the blurred network normals, rotated from the network's OpenGL camera frame to world, are compared with mesh normals
+at visible ear vertices. Build the cache with the CPU venv (TorchScript needs torch.jit; ~1.5 min per view):
+
+```bash
+tmp/vhuman-cpu-venv/bin/python server/vhuman/agentic/sapiens_normals.py --fixture tmp/earfx/fixture.json \
+  --masks tmp/earfx/sam3 --out tmp/earfx/normals    # weights: Sapiens normal 1B, CC BY-NC 4.0, local file
+```
+
+Held-out 400018/400042: IoU 0.556/0.794, ear-centre offset 43.8/11.7 -> 40.1/7.2 px, right-ear median angle to the
+held-out Sapiens normals 36.8 -> 30.5 deg, 17 flipped triangles per side, 61 s CPU. Rejected: per-vertex normal
+offsets (`ear_normals.py`; held-out angle flat, rippled renders) and freeing 20 prior modes (coefficients hit the
+clamp, left ear drifts, flips 77-120).
+
 Known limits: the left ear stays oversized/posterior; folds come from the smoothed prior and are shallow; the bake copies
 photo fold shading onto prior folds (double folds on the left) and keeps the source green cast. Rejected experiments:
 prior mean relief (`--relief`, crumpled folds) and multi-view photo-consistency fold fits (`ear_mvs.py`; held-out colour
