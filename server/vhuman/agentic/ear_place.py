@@ -509,6 +509,7 @@ def main():
     ap.add_argument('--rot-weight', type=float, default=1.)
     ap.add_argument('--lam', type=float, default=1.)
     ap.add_argument('--cov-trim', type=float, default=0.)
+    ap.add_argument('--min-yaw', type=float, default=28.)
     ap.add_argument('--root-move', action='store_true')
     ap.add_argument('--scale-weight', type=float, default=1.)
     ap.add_argument('--aniso', action='store_true')
@@ -534,7 +535,7 @@ def main():
             # +yaw cameras see the subject-left (+x) ear in this fixture; pick by ear position.
             k = h['topo']['sides'][name]['new']
             sign = 1 if h['topo']['base'][k][:, 0].mean() > 0 else -1
-            obs = observations(fx, sign, masks)
+            obs = observations(fx, sign, masks, min_yaw=a.min_yaw)
             init = (lambda r: r.get('fits', r)[name])(json.loads(a.init.read_text())) if a.init else None
             res, r = fit_side(h, prior, name, obs, masks, modes=a.modes, steps=a.steps, q_w=a.quality, relief=a.relief,
                               normals=a.normals, n_w=a.normal_weight, n_sigma=a.normal_sigma, rot_w=a.rot_weight,
@@ -548,7 +549,8 @@ def main():
         rep['fitted'] = score(fx, h, pos, masks)
         rep['fitted_train'] = score(fx, h, pos, masks, roles=('train',))
     np.savez_compressed(a.out/'ear_place.npz', positions=pos, base=pos0, band_m=h['band_m'])
-    overlay(fx, h, pos0, a.out/'overlay_before.jpg'); overlay(fx, h, pos, a.out/'overlay_after.jpg')
+    if any(v['role'] == 'holdout' for v in fx['views']):
+        overlay(fx, h, pos0, a.out/'overlay_before.jpg'); overlay(fx, h, pos, a.out/'overlay_after.jpg')
     (a.out/'report.json').write_text(json.dumps(rep, indent=1))
     for k in ('baseline_dense', 'fitted', 'fitted_train'):
         for row in rep[k]:
@@ -682,7 +684,7 @@ def _delight(colour, valid, conf, is_ear, res, fine_px=4., coarse_px=150., stren
     return colour*np.exp(dl)[:, None], float(np.std((mid-coarse)[valid][k > .5])) if (k > .5).any() else 0.
 
 
-def bake_calibrated(out, fixture, reg, *, res=1024, roles=('train',), min_yaw=28., delight=0., log=print):
+def bake_calibrated(out, fixture, reg, *, res=1024, roles=('train',), min_yaw=28., delight=0., feather_px=0., border_px=0., log=print):
     """Bake ear_<side>.png atlases (+ ear_uv_<side> channels) for a scene written by apply_dense.
 
     Colour comes only from calibrated real photos: texel -> 3D (inverse registration) -> camera -> depth test.
@@ -727,8 +729,9 @@ def bake_calibrated(out, fixture, reg, *, res=1024, roles=('train',), min_yaw=28
         texuv = (original[tid[valid]]*b).sum(1)
         anchor = np.stack([nd.map_coordinates(lin(base[..., c]), (texuv[:, ::-1]*len(base)-.5).T, order=1, mode='nearest')
                            for c in range(3)], 1)
-        is_ear = (ear_v[faces].mean(1) > .5)
-        ring = ~is_ear  # band / root skin: colour reference
+        ear_s = (ear_v[faces]*b[:, :, 0]).sum(1)          # barycentric ear membership (continuous across triangles)
+        is_ear = ear_s > .5
+        ring = ear_s < .05  # band / root skin: colour reference
         acc = np.zeros((valid.sum(), 3)); wsum = np.zeros(valid.sum()); used = []
         for v in views:
             if (v['yaw'] > 0) != (side == 'left'):  # +yaw cameras see subject-left
@@ -745,6 +748,15 @@ def bake_calibrated(out, fixture, reg, *, res=1024, roles=('train',), min_yaw=28
             vis = np.zeros(len(X), bool)
             vis[inside] = z[inside] <= zbuf[yi[inside], xi[inside]]+.0015
             facing = np.clip(((cam.origin-X)/np.linalg.norm(cam.origin-X, axis=1, keepdims=True)*N).sum(1), 0, 1)
+            if feather_px > 0:   # ramp each view's weight down toward its own occlusion boundaries (no hard seams)
+                import cv2
+                va = np.zeros((res, res), np.float32); va[valid] = vis
+                ins = np.zeros((res, res), np.float32); ins[valid] = 1
+                soft = cv2.GaussianBlur(va, (0, 0), feather_px)/np.maximum(cv2.GaussianBlur(ins, (0, 0), feather_px), 1e-6)
+                vis = vis*np.clip((soft[valid]-.5)*2, 0, 1)
+            if border_px > 0:   # cameras that crop the ear: fade toward the frame edge instead of a straight colour cut
+                edge = np.minimum.reduce([xy[:, 0], W-1-xy[:, 0], xy[:, 1], H-1-xy[:, 1]])
+                vis = vis*np.clip(edge/border_px, 0, 1)
             w = vis*facing**4
             if (w > .05).sum() < 200:
                 continue
@@ -761,9 +773,9 @@ def bake_calibrated(out, fixture, reg, *, res=1024, roles=('train',), min_yaw=28
         conf = np.clip(wsum/.5, 0, 1)
         shading_std = None
         if delight > 0:
-            colour, shading_std = _delight(colour, valid, conf, is_ear.astype(np.float32), res, strength=delight)
+            colour, shading_std = _delight(colour, valid, conf, ear_s.astype(np.float32), res, strength=delight)
         fade = (weight_v[faces]*b[:, :, 0]).sum(1)  # 0 at band outer edge region
-        alpha = conf*np.where(is_ear, 1., np.clip(fade, 0, 1))
+        alpha = conf*np.maximum(ear_s, np.clip(fade, 0, 1))
         img = np.zeros((res, res, 4), np.float32)
         img[valid, :3] = srgb(np.clip(colour, 0, 1)); img[valid, 3] = alpha
         near = nd.distance_transform_edt(~valid, return_distances=False, return_indices=True)
@@ -845,19 +857,62 @@ def prior_positions(h, prior, name, modes=0):
     return st['k'], st['base']+st['motion_w'][:, None]*(free-st['base'])
 
 
-def prior_only(root, out, *, settings=BV2, prior_path=None, log=print):
+def _apply_motion(h, prior, name, motion):
+    """Prior-mean ear for one side moved by a fitted (rot, tr, scale) in fit_side's parameterisation (no shape modes)."""
+    st = side_setup(h, prior, name)
+    k, free = prior_positions(h, prior, name)
+    # prior_positions already includes the motion feather; recompute the unfeathered prior shape for the similarity
+    prior_pos = st['s0']*st['mean']@st['r0'].T+st['t0']
+    d = st['prior_w'][:, None]*(prior_pos-st['base'])
+    free = st['base']+(st['lowpass']@d if st['lowpass'] is not None else d)
+    import torch
+    R = rodrigues(torch.tensor(motion['rot'], dtype=torch.float64)+1e-9).numpy()
+    moved = motion['scale']*(free-st['pivot'])@R.T+st['pivot']+np.asarray(motion['tr'])
+    return k, st['base']+st['motion_w'][:, None]*(moved-st['base'])
+
+
+def prior_only(root, out, *, settings=BV2, prior_path=None, masks_dir=None, log=print):
     """Stage entry for single-portrait runs: replace the GNM ear by the MetaHuman-prior dense ear in the reconstruction
-    frame (no calibrated views). Geometry only; the ear keeps the auricle colour map."""
+    frame. With masks_dir (SAM 3 cache for camera_id 'front'), each ear visible in the front photo is fitted through the
+    reconstruction's own front camera (similarity + 8 prior modes, silhouettes only); an ear that cannot be fitted gets
+    the other side's fitted motion mirrored across the x=0 midplane. Geometry only; the ear keeps the auricle colours."""
+    from ..face_parsing import FaceParser
     root, out = Path(root), Path(out)
     geometry = root/'geometry/reconstruction/front/geometry.npz'
     h = build_head(geometry, IDENTITY, settings['band'])
     h.update(feather_m=settings['feather'], prior_feather_m=settings['prior_feather'], smooth_alpha=settings['smooth'])
     prior = load_prior(prior_path or PRIOR)
     pos0 = h['topo']['base'].copy(); pos = pos0.copy()
+    fits = {}
+    if masks_dir is not None:
+        folder = root/'geometry/reconstruction/front'
+        manifest = json.loads((folder/'manifest.json').read_text())
+        obs_doc = json.loads((folder/'observations.json').read_text())
+        fixture = dict(views=[dict(camera_id='front', image=str(folder/obs_doc['views'][0]['image']), yaw=0., pitch=0.,
+                                   role='train', camera=manifest['geometry']['fitted_cameras'][0])])
+        with FaceParser() as fp:
+            masks = E.EarMasks(fp, masks_dir)
+            for name in ('left', 'right'):
+                k = h['topo']['sides'][name]['new']
+                sign = 1 if h['topo']['base'][k][:, 0].mean() > 0 else -1
+                res, r = fit_side(h, prior, name, observations(fixture, sign, masks, min_yaw=0.), masks,
+                                  modes=settings['modes'], steps=settings['steps'], q_w=settings['quality'], log=log)
+                if res is not None:
+                    pos[res[0]] = res[1]; fits[name] = r
     for name in ('left', 'right'):
-        k, p = prior_positions(h, prior, name)
+        if name in fits:
+            continue
+        other = fits.get('right' if name == 'left' else 'left')
+        if other is not None:
+            rx, ry, rz = other['rot']; tx, ty, tz = other['tr']
+            motion = dict(rot=[rx, -ry, -rz], tr=[-tx, ty, tz], scale=other['scale'])
+            k, p = _apply_motion(h, prior, name, motion)
+            fits[name] = dict(mirrored_from='right' if name == 'left' else 'left', motion=motion)
+        else:
+            k, p = prior_positions(h, prior, name)
+            fits[name] = dict(prior_mean=True)
         pos[k] = p
-    tri = h['topo']['triangles']; nat = h['topo']['native_count']
+    tri = h['topo']['triangles']
     allb = np.r_[h['full'], pos0]; allp = np.r_[h['full'], pos]
     mesh = dict(stretch_p99=float(np.percentile(em.edge_ratio(allb, allp, tri), 99)),
                 flipped=int((em.oriented_area_ratio(allb, allp, tri) < 0).sum()),
@@ -865,5 +920,6 @@ def prior_only(root, out, *, settings=BV2, prior_path=None, log=print):
     np.savez_compressed(out/'ear_place.npz', positions=pos, base=pos0, band_m=h['band_m'])
     scene = apply_dense(root, out/'ear_place.npz', IDENTITY, out)
     log('prior ear', mesh)
-    return dict(method='prior_only_v1', settings=settings, prior=str(prior_path or PRIOR), mesh=mesh, scene=scene,
-                static_only=True)
+    return dict(method='prior_only_v2' if masks_dir else 'prior_only_v1', settings=settings,
+                prior=str(prior_path or PRIOR), mask_source=str(masks_dir) if masks_dir else None, fits=fits, mesh=mesh,
+                scene=scene, static_only=True)

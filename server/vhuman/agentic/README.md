@@ -227,6 +227,25 @@ definition and image-border clipping at 400018 rather than fit freedom.
 helix/antihelix/concha/lobe instead of the template's muddled folds; on Multiface held-out views the silhouette IoU is
 slightly lower than the GNM ear (0.32/0.59 vs 0.38/0.64) because nothing places it against a photo. Opt-in only.
 
+With `--ear-masks DIR` (SAM 3 on the front portrait, cached as `DIR/front.npz`), each ear visible in the front photo
+is fitted through the reconstruction's own front camera (similarity + 8 prior modes, silhouettes only, `bv2`
+regularisation); an ear that cannot be fitted (e.g. cropped by the frame) gets the fitted side's motion mirrored across
+x=0. Multiface E057 front 400030: held-out IoU 0.43/0.68 (GNM ear 0.38/0.64), 1 flipped triangle. Known artifact:
+the band behind/above the ear inherits the auricle colour map, which streaks when the ear moves ~10 mm.
+
+Bake seam notes: `bake_calibrated(feather_px=, border_px=)` (default off) feather each camera's weight at its own
+occlusion boundaries and toward the image border; ear membership is barycentric. A residual straight-edged patch on the
+left helix survives all of these and appears inside single-camera bakes, i.e. it is placement-driven photo content.
+
+```bash
+python - <<'PY'   # one-view fixture for sam3_ears.py from the reconstruction's front camera
+import json; r='OUT/geometry/reconstruction/front'; m=json.load(open(r+'/manifest.json'))
+json.dump(dict(views=[dict(camera_id='front', image=r+'/view_0.png', yaw=0., pitch=0., role='train',
+          camera=m['geometry']['fitted_cameras'][0])]), open('front_fixture.json', 'w'))
+PY
+tmp/sam3-venv/bin/python server/vhuman/agentic/sam3_ears.py --fixture front_fixture.json --out MASKS --min-yaw 0
+```
+
 Known limits: the left ear stays oversized/posterior; folds come from the smoothed prior and are shallow; the bake copies
 photo fold shading onto prior folds (double folds on the left) and keeps the source green cast. Rejected experiments:
 prior mean relief (`--relief`, crumpled folds) and multi-view photo-consistency fold fits (`ear_mvs.py`; held-out colour

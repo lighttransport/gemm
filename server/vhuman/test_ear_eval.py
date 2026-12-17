@@ -55,6 +55,7 @@ class CalibratedArgsTest(unittest.TestCase):
     def test_masks_and_bake_need_fixture(self):
         self.check('--ear-masks', 'm')
         self.check('--ear-bake')
+        self.check('--ear-prior', '--ear-bake')
 
     def test_fixture_excludes_other_ear_inputs(self):
         self.check('--ear-calibrated', 'f.json', '--ear-views', 'v.json')
