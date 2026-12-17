@@ -230,8 +230,10 @@ slightly lower than the GNM ear (0.32/0.59 vs 0.38/0.64) because nothing places 
 With `--ear-masks DIR` (SAM 3 on the front portrait, cached as `DIR/front.npz`), each ear visible in the front photo
 is fitted through the reconstruction's own front camera (similarity + 8 prior modes, silhouettes only, `bv2`
 regularisation); an ear that cannot be fitted (e.g. cropped by the frame) gets the fitted side's motion mirrored across
-x=0. Multiface E057 front 400030: held-out IoU 0.43/0.68 (GNM ear 0.38/0.64), 1 flipped triangle. Known artifact:
-the band behind/above the ear inherits the auricle colour map, which streaks when the ear moves ~10 mm.
+x=0. The front-view fit uses a stiff translation prior (`PRIOR_SINGLE`, tr_w 0.5): free translation (~3 mm) sheared
+the 12 mm band into comb-like shading ridges behind the helix (not colour and not the tiled pore normals: both were
+ruled out with flat-albedo and faded-micro-normal renders). Multiface E057 front 400030: held-out IoU 0.42/0.65
+(free translation 0.43/0.68; GNM ear 0.38/0.64), 0 flipped triangles. A wider band (18 mm) made the fit fail.
 
 Bake seam notes: `bake_calibrated(feather_px=, border_px=)` (default off) feather each camera's weight at its own
 occlusion boundaries and toward the image border; ear membership is barycentric. A residual straight-edged patch on the
