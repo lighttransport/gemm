@@ -79,6 +79,9 @@ def main(argv=None):
     p.add_argument('--ear-calibrated', type=Path, help='calibrated view fixture (ear_fixture.py format): fit ear placement '
                    'and shape with the MetaHuman-derived prior through the real cameras')
     p.add_argument('--ear-masks', type=Path, help='SAM 3 ear mask cache from sam3_ears.py (default: face parser)')
+    p.add_argument('--white-balance', choices=['none', 'skin-prior'], default='none',
+                   help='skin-prior: remove a green/magenta camera cast with one gain on the skin material '
+                        '(MetaHuman skin-albedo population; renders only)')
     p.add_argument('--ear-prior', action='store_true', help='single-portrait: replace the GNM ear by the MetaHuman-prior '
                    'dense ear (no calibrated views; clean anatomy, uncalibrated placement)')
     p.add_argument('--ear-normals', type=Path, help='Sapiens ear normal cache from sapiens_normals.py (adds a normal-map term)')
@@ -194,16 +197,24 @@ def execute(a, root, config):
             stage(key, lambda out: calibrated(root, a.ear_calibrated, out, masks_dir=a.ear_masks,
                                                 normals_dir=a.ear_normals, bake=a.ear_bake))
             fusion = root/key
+        gain = None
+        if a.white_balance == 'skin-prior':
+            from .white_balance import estimate
+            wb = stage('white_balance_v1', lambda out: estimate(root/'assets/candidate'))
+            gain = wb['gain']
         if a.render:
             from .render_detail import render
             for camera in a.render:
                 name = f'render_{camera}_{a.device}_{a.vram_budget_gib:g}'
+                if gain is not None:
+                    name += '_wb'
                 if fusion:
                     name += '_' + fusion.name
                 elif a.ear_detail:
                     name += '_auricle'
                 stage(name, lambda out: render(root, out, camera, a.device, a.vram_budget_gib,
-                                               a.quality == 'preview', ear_detail=a.ear_detail, fusion=fusion))
+                                               a.quality == 'preview', ear_detail=a.ear_detail, fusion=fusion,
+                                               albedo_gain=gain))
             render_gallery(root)
 
 

@@ -29,7 +29,7 @@ class RenderWorker(subprocess.Popen):
         return status
 
 
-def render(root, out, camera, device, budget, preview, *, ear_detail=False, fusion=None):
+def render(root, out, camera, device, budget, preview, *, ear_detail=False, fusion=None, albedo_gain=None):
     script = Path(__file__).resolve().parents[1]/'reconstruction/cycles_scene.py'
     attempts = []
     for backend in ([device, 'cpu'] if device != 'cpu' else ['cpu']):
@@ -40,6 +40,8 @@ def render(root, out, camera, device, budget, preview, *, ear_detail=False, fusi
             request = dict(out=tmp, camera=camera, device=backend, preset='draft', quality='full',
                            samples=8 if preview else 64, resolution=512 if preview else 1024)
             request['material_overrides'] = json.loads((root/'placement/report.json').read_text())['material_overrides']
+            if albedo_gain is not None:
+                request['albedo_gain'] = [float(v) for v in albedo_gain]
             if fusion:
                 for atlas in source.glob('*.png'):
                     if atlas.stem in ('ear_left','ear_right','side_left','side_right'):

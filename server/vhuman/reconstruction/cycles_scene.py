@@ -869,6 +869,12 @@ def run(request):
         links.new(node.inputs['Base Color'].links[0].from_socket,mix.inputs[1])
         links.new(cavity.outputs['Color'],mix.inputs[2])
         links.new(mix.outputs[0],node.inputs['Base Color'])
+    if request.get('albedo_gain'):
+        # pipeline-wide skin white balance (agentic/white_balance.py): one linear gain on the final skin Base Color
+        wb=nodes.new('ShaderNodeVectorMath');wb.operation='MULTIPLY'
+        wb.inputs[1].default_value=[float(v) for v in request['albedo_gain']]
+        links.new(node.inputs['Base Color'].links[0].from_socket,wb.inputs[0])
+        links.new(wb.outputs[0],node.inputs['Base Color'])
     # eye material overrides (metahuman.compare_render EYE_SWEEP): sclera/iris/cornea roughness, cornea IOR, cornea
     # Specular IOR Level, iris_/sclera_gain (texture x gain), iris_/sclera_sat (HSV saturation), cornea_shadow, iris_specular (Specular IOR Level), eye_offset_<side>_m, iris_emit / iris_emission_strength / cornea_camera (diagnostics); absent = the authored values.
     eye_mo=dict(request.get('material_overrides') or {})

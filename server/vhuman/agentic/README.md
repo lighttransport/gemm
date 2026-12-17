@@ -231,3 +231,15 @@ Known limits: the left ear stays oversized/posterior; folds come from the smooth
 photo fold shading onto prior folds (double folds on the left) and keeps the source green cast. Rejected experiments:
 prior mean relief (`--relief`, crumpled folds) and multi-view photo-consistency fold fits (`ear_mvs.py`; held-out colour
 deviation improves but renders crumple, i.e. that metric rewards texture sliding and must not be used alone).
+
+## Skin white balance (`--white-balance skin-prior`)
+
+Some sources (Multiface) carry a strong green camera cast that the head map and every ear bake inherit.
+`white_balance.py` measures the subject's median linear log-chroma over observed skin, and moves only its
+green/magenta component to the median of 100 local MetaHuman basecolor textures (skin tone across people varies mainly
+along red-blue, which is kept). The gain is renormalised to keep the median skin luminance, written to the
+`white_balance_v1` stage, and applied in Cycles as one multiply on the skin material's final Base Color, so the head
+map, ear colour, ear atlases and cavity shading change together with no seam. Render stage names gain `_wb`.
+Multiface E057: green axis +0.45 (population p10..p90 -0.31..+0.02) -> -0.15, gain (1.65, 0.79, 1.65).
+Textures on disk are unchanged; regenerate the population target with
+`python -m server.vhuman.agentic.white_balance --mh /mnt/nvme01/data/vhuman-mh/v1/samples`.
