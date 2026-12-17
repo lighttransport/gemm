@@ -1,0 +1,79 @@
+import unittest
+
+import numpy as np
+
+from server.vhuman.agentic import ear_eval as E
+from server.vhuman.reconstruction.reference import Camera
+
+
+def camera(yaw):
+    a = np.deg2rad(yaw)
+    origin = np.array([np.sin(a), .05, np.cos(a)])*.9
+    z = origin/np.linalg.norm(origin)              # renderer looks along -z
+    x = np.cross([0, 1, 0], z); x /= np.linalg.norm(x)
+    return Camera(4000., 640., 1000., origin, np.stack([x, np.cross(z, x), z]), 4100., 3.)
+
+
+class EarEvalTest(unittest.TestCase):
+    def test_projection_matrix_matches_camera(self):
+        cam = camera(30)
+        p = np.random.default_rng(0).normal(scale=.05, size=(20, 3))
+        xy, _ = cam.project(p)
+        h = np.c_[p, np.ones(len(p))]@E._P(cam).T
+        np.testing.assert_allclose(h[:, :2]/h[:, 2:], xy, atol=1e-6)
+
+    def test_triangulate_recovers_points(self):
+        cams = [camera(y) for y in (-30, 0, 25)]
+        p = np.random.default_rng(1).normal(scale=.05, size=(15, 3))
+        xys = np.array([c.project(p)[0] for c in cams])
+        xys[0, 3] = np.nan                         # missing in one view is fine
+        np.testing.assert_allclose(E.triangulate(cams, xys), p, atol=1e-7)
+
+    def test_transform_and_raster(self):
+        reg = dict(scale=2., rotation=np.eye(3).tolist(), translation=[0, 0, .1])
+        np.testing.assert_allclose(E.transform([[1, 0, 0]], reg), [[2, 0, .1]])
+        cam = camera(0)
+        tri = np.array([[0, 1, 2]])
+        pts = np.array([[-.05, -.05, 0], [.05, -.05, 0], [0, .05, 0]])
+        ids = E.raster(cam, pts, tri, (2000, 1280))
+        self.assertGreater((ids == 0).sum(), 1000)
+        self.assertEqual(ids[0, 0], -1)
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+class CalibratedArgsTest(unittest.TestCase):
+    def check(self, *extra):
+        import contextlib, io, tempfile
+        from server.vhuman.agentic import reconstruct
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                reconstruct.main(['--front', 'x.png', '--out', d, *extra])
+
+    def test_masks_and_bake_need_fixture(self):
+        self.check('--ear-masks', 'm')
+        self.check('--ear-bake')
+
+    def test_fixture_excludes_other_ear_inputs(self):
+        self.check('--ear-calibrated', 'f.json', '--ear-views', 'v.json')
+
+
+class EarMasksTest(unittest.TestCase):
+    def test_sam3_cache_cleanup_and_pick(self):
+        import tempfile
+        from pathlib import Path
+        m = np.zeros((2, 40, 64), bool)
+        m[0, 5:15, 5:15] = True; m[0, 0, 60] = True          # ear + stray speck
+        m[0, 9, 9] = False                                     # hole
+        m[1, 25:35, 40:50] = True
+        with tempfile.TemporaryDirectory() as d:
+            np.savez(Path(d)/'cam.npz', masks=np.packbits(m, axis=-1), shape=np.array(m.shape),
+                     scores=np.array([.9, .8]), boxes=np.zeros((2, 4)))
+            src = E.EarMasks(None, d)
+            pick, kind = src.pick({'camera_id': 'cam'}, None, np.array([10., 10.]))
+            self.assertEqual(kind, 'sam3')
+            self.assertEqual(pick.sum(), 100)                  # speck removed, hole filled
+            pick, _ = src.pick({'camera_id': 'cam'}, None, np.array([45., 30.]))
+            self.assertTrue(pick[30, 45])

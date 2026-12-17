@@ -169,3 +169,36 @@ detail, with generated alpha limited to 18 percent. Hand-supplied ear-only
 masks skip this layer. Check `side_texels` for coverage above 5 percent
 opacity. This layer estimates local variation, including possible stubble
 or residual shadows, and does not measure pore depth.
+
+## Calibrated ear placement with the MetaHuman-derived prior
+
+`--ear-calibrated FIXTURE` fits each ear through real calibrated cameras instead of the yaw/pitch box fit. The fixture
+lists views with full cameras (`ear_fixture.py` builds one from Multiface KRT; views with `role: holdout` are scored,
+never fitted). The stage:
+
+1. registers the reconstruction into the camera frame by a trimmed similarity between MediaPipe landmarks triangulated
+   over near-frontal views and the same landmarks on the GNM surface (`ear_eval.register`; photos only);
+2. subdivides the GNM ear with a 12 mm moving skin band and replaces its shape by the dense-ear prior
+   (`ear_prior_band12.npz`, rebuilt from local MetaHuman heads; see `metahuman/README.md`) under a fitted similarity and
+   8 prior modes, low-passed (alpha 30). Loss: ear silhouettes (SAM 3 masks via `--ear-masks`, else the face parser)
+   with depth-tested visibility against the fixed head only, a head keep-out term, band-on-surface and a mesh-quality
+   barrier (`ear_place.py`, settings `BV2`);
+3. writes a static scene with the dense ear (`apply_dense`) and, with `--ear-bake`, colour atlases from the calibrated
+   photos (`bake_calibrated`).
+
+```bash
+P=tmp/vhuman-cpu-venv/bin/python
+$P -m server.vhuman.agentic.ear_fixture --out tmp/earfx                     # Multiface fixture + holdout split
+tmp/sam3-venv/bin/python server/vhuman/agentic/sam3_ears.py --fixture tmp/earfx/fixture.json --out tmp/earfx/sam3
+$P -m server.vhuman.agentic.reconstruct --front FRONT --out OUT --quality preview --resume \
+  --ear-calibrated tmp/earfx/fixture.json --ear-masks tmp/earfx/sam3 --ear-bake --render ear_left --render ear_right
+```
+
+`sam3_ears.py` runs in its own venv (transformers >= 5, torchvision, CPU torch; ~40 s per 2048 px image) with the
+local SAM 3 weights (SAM License). Multiface E057 frame 021897, held-out cameras 400018/400042: ear silhouette IoU
+0.38/0.64 -> 0.55/0.80, 8 flipped triangles per side, 81 s CPU, 1.5 GB peak RSS.
+
+Known limits: the left ear stays oversized/posterior; folds come from the smoothed prior and are shallow; the bake copies
+photo fold shading onto prior folds (double folds on the left) and keeps the source green cast. Rejected experiments:
+prior mean relief (`--relief`, crumpled folds) and multi-view photo-consistency fold fits (`ear_mvs.py`; held-out colour
+deviation improves but renders crumple, i.e. that metric rewards texture sliding and must not be used alone).
