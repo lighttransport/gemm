@@ -95,20 +95,42 @@ class EarObjective:
         sel = np.zeros(len(points), bool)
         sel[self.setup['idx']] = True
         self.ear_tri = sel[triangles].all(1)
+        # Mixed root faces move with the flap and must take part in occlusion.
+        moved = sel[triangles].any(1)
+        self.dynamic = np.flatnonzero(moved)
+        self.fixed = np.flatnonzero(~moved)
+        self.background = {}
         from ...reconstruction.mv_conditioning import VIEWS
         cams = {n: ortho_camera(e, a, res) for n, e, a in VIEWS}
         self.cams = cams
         self.targets = targets
-        self.front0 = ear_silhouette(points, triangles, self.ear_tri, self.frame, cams['front'], res)
+        self.front0 = self.silhouette(points, 'front')
         self.w_front, self.w_prior, self.gw = w_front, w_prior, generated_weight
+
+    def silhouette(self, points, name):
+        camera = self.cams[name]
+        size = (self.res, self.res)
+        if name not in self.background:
+            ids, _, z = rasterize(self.frame(self.points), self.tri[self.fixed], camera, size)
+            fixed_ids = np.full(size, len(self.tri), np.int32)
+            hit = ids >= 0
+            fixed_ids[hit] = self.fixed[ids[hit]]
+            self.background[name] = fixed_ids, z
+        fixed_ids, depth = self.background[name]
+        ids, _, z = rasterize(self.frame(points), self.tri[self.dynamic], camera, size)
+        hit = ids >= 0
+        faces = self.dynamic[ids[hit]]
+        # Reference rasterizer keeps the first triangle on exact depth ties.
+        hit[hit] = self.ear_tri[faces] & ((z[hit] < depth[hit]) |
+                                         ((z[hit] == depth[hit]) & (faces < fixed_ids[hit])))
+        return hit
 
     def render(self, v):
         p = deform(self.points, self.setup, v)
         out = {}
         for name, mask, _ in self.targets:
-            out[name] = iou(ear_silhouette(p, self.tri, self.ear_tri, self.frame, self.cams[name], self.res), mask)
-        out['front_lock'] = iou(ear_silhouette(p, self.tri, self.ear_tri, self.frame, self.cams['front'], self.res),
-                                self.front0)
+            out[name] = iou(self.silhouette(p, name), mask)
+        out['front_lock'] = iou(self.silhouette(p, 'front'), self.front0)
         out['_prior'] = float(sum(((v[n] - d) / (hi - lo)) ** 2 for n, lo, hi, d in PARAMS))
         return out
 

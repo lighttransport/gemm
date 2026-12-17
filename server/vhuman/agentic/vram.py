@@ -60,3 +60,35 @@ class VramGuard:
     def record(self):
         return {'stage': self.stage, 'peak_vram_gb': None if self.peak is None else round(self.peak, 3),
                 'budget_gb': self.budget}
+
+
+def guarded_worker(command, *, budget_gb=7.2, reserve_gb=0., sampler=used_gb,
+                   launch=subprocess.Popen, interval=.05):
+    """Run one isolated GPU process. Caller supplies the CPU fallback."""
+    if not 0 < budget_gb <= 8 or reserve_gb < 0 or interval <= 0:
+        raise ValueError('invalid GPU budget')
+    peak = sampler()
+    result = dict(peak_vram_gb=peak, budget_gb=budget_gb, accepted=False)
+    if peak is None or peak + reserve_gb >= budget_gb:
+        return dict(result, reason='telemetry unavailable' if peak is None else 'insufficient headroom')
+    worker = launch(command)
+    try:
+        while True:
+            current = sampler()
+            if current is None:
+                return dict(result, reason='telemetry unavailable')
+            result['peak_vram_gb'] = max(current, result['peak_vram_gb'])
+            if current > budget_gb:
+                return dict(result, reason='budget exceeded')
+            code = worker.poll()
+            if code is not None:
+                return {**result, 'accepted': code == 0, 'exit_code': code}
+            time.sleep(interval)
+    finally:
+        if worker.poll() is None:
+            worker.terminate()
+            try:
+                worker.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait()

@@ -9,7 +9,7 @@ from PIL import Image
 from .reference import srgb_to_linear
 
 
-def parsing_masks(view, out, parser):
+def parsing_masks(view, out, parser, *, strict_skin=False):
     """Image-only masks, computed before fitting; manual annotations win."""
     from scipy.ndimage import binary_dilation
     from pathlib import Path
@@ -17,6 +17,8 @@ def parsing_masks(view, out, parser):
     labels, confidence = parser.predict(image)
     occluders = np.isin(labels, [6, 9, 15, 16, 17, 18])
     exclusion = binary_dilation(occluders, iterations=2) | (confidence < .4) | mouth_mask(labels,confidence)
+    if strict_skin:
+        exclusion |= skin_bake_mask(labels, confidence)
     skin = np.isin(labels, [1, 2, 3, 4, 5, 7, 8, 10, 11, 12, 13, 14])
     out = Path(out)
     manual_exclusion = bool(view.get('exclusion_mask_path'))

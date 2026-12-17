@@ -1,0 +1,208 @@
+"""Opt-in CPU portrait reconstruction. Each stage publishes an immutable directory."""
+import argparse
+import fcntl
+import json
+from pathlib import Path
+import resource
+import tempfile
+import time
+
+import numpy as np
+
+from .. import face_assets
+from ..reconstruction import observations, pipeline, multiview
+from ..reconstruction.reference import pixal_camera
+from ..rig.face_models import GNM_SHA256, GNM_REVISION
+from ..rig.common import load_subject
+
+
+def geometry(a, out):
+    pipeline.direct_seed(Path(a.front), out, 'gnm_v3')
+    options = dict(res=256, texture_res=a.res, iterations=a.iterations,
+                   threads=4, occlusion_mode=a.mask, protect_front=False)
+    pipeline.run(out, run_id='front', **options)
+    records = []
+    if a.view:
+        folder = out/'reconstruction/front'
+        doc = observations.observe(a.front, pixal_camera(load_subject(out)), dense=True)
+        with np.load(folder/'geometry.npz') as z:
+            points, triangles = z['captured'][0], z['triangles']
+        from ..reconstruction.reference import Camera
+        manifest = json.loads((folder/'manifest.json').read_text())
+        camera = Camera.from_dict(manifest['geometry']['fitted_cameras'][0])
+        doc['views'][0]['camera'] = camera.as_dict()
+        for path in a.view:
+            try:
+                view = observations.observe(path, dense=True)['views'][0]
+                fits = []
+                for yaw in (-85, -35, 0, 35, 85):
+                    candidate = dict(view)
+                    try:
+                        score = multiview.estimate_camera(points, triangles, candidate, camera, yaw)
+                        fits.append((score, candidate))
+                    except multiview.MultiviewRejected:
+                        continue
+                if not fits:
+                    raise ValueError('no supported camera')
+                score, candidate = min(fits, key=lambda x: x[0]['median_error_1024px'])
+                candidate['synthetic'] = False
+                doc['views'].append(candidate)
+                records.append(dict(path=path, accepted=True, **score))
+            except ValueError as error:
+                records.append(dict(path=path, accepted=False, reason=str(error)))
+        if len(doc['views']) > 1:
+            path = out/'registered.json'
+            path.write_text(json.dumps(doc))
+            pipeline.run(out, run_id='joint', observation_file=path, **options)
+    return dict(views=records, candidate='joint' if any(r['accepted'] for r in records) else 'front')
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--front', required=True)
+    p.add_argument('--view', action='append', default=[])
+    p.add_argument('--eye-closeup', action='append', default=[])
+    p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--profile', choices=['8gb'], default='8gb')
+    p.add_argument('--quality', choices=['preview', 'high'], default='high')
+    p.add_argument('--mask', choices=['auto', 'strict_skin'], default='auto')
+    p.add_argument('--resume', action='store_true')
+    p.add_argument('--stage', choices=["geometry", "eyes", "skin", "sides", "scene"], default="scene")
+    from ..reconstruction.render_cameras import CAMERAS
+    p.add_argument('--render', choices=list(CAMERAS), action='append', default=[])
+    p.add_argument('--device', choices=['cpu', 'hip', 'cuda'], default='cpu')
+    p.add_argument('--vram-budget-gib', type=float, default=7.2)
+    a = p.parse_args(argv)
+    if not 0 < a.vram_budget_gib <= 8 or (a.render and a.stage != 'scene'):
+        p.error('renders require scene stage and a positive budget of at most 8 GiB')
+    a.res, a.iterations = (256, 20) if a.quality == 'preview' else (2048, 400)
+    if len(a.view) > 15:
+        p.error('at most 15 additional views')
+    config = dict(schema=3, mask=a.mask, quality=a.quality, backend='cpu',
+                  inputs=[(str(Path(f).resolve()), observations.sha256(f))
+                          for f in [a.front, *a.view, *a.eye_closeup]], views=len(a.view),
+                  weights=dict(gnm=[GNM_REVISION, GNM_SHA256, 'Apache-2.0'],
+                               landmarks=['float16/1', observations.TASK_SHA256, 'Apache-2.0'],
+                               parsing=[face_assets.PARSING_REVISION, face_assets.PARSING_SHA256, 'MIT']))
+    root = a.out.resolve()
+    root.mkdir(parents=True, exist_ok=a.resume)
+    with (root/'.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            p.error('another reconstruction is active in this output directory')
+        execute(a, root, config)
+
+
+def execute(a, root, config):
+    config_path = root/'config.json'
+    encoded = json.dumps(config, indent=2)
+    if config_path.exists():
+        if config_path.read_text() != encoded:
+            raise ValueError('resume configuration or input mismatch')
+    else:
+        with config_path.open('x') as f:
+            f.write(encoded)
+
+    def stage(name, fn):
+        dest = root/name
+        if not dest.exists():
+            start = time.monotonic()
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                work = Path(tmp)/'work'
+                work.mkdir()
+                result = fn(work)
+                result.update(seconds=time.monotonic()-start, cpu_peak_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                              peak_vram_gb=max((r['peak_vram_gb'] for r in result.get('attempts', [])
+                                                if r['peak_vram_gb'] is not None), default=None),
+                              backend=result.get('device', 'cpu'))
+                (work/'report.json').write_text(json.dumps(result, indent=2, default=float))
+                work.rename(dest)
+        print(dest, flush=True)
+        return json.loads((dest/'report.json').read_text())
+
+    fit = stage('geometry', lambda out: geometry(a, out))
+    if a.stage == 'geometry':
+        return
+    from .portrait_detail import eyes, skin, sides
+    views = [v['path'] for v in fit['views'] if v['accepted']]
+    stage('eyes', lambda out: eyes(a.front, views, a.eye_closeup, out))
+    if a.stage == 'eyes':
+        return
+    candidate = root/'geometry/reconstruction'/fit['candidate']
+    stage('skin', lambda out: skin(candidate, out))
+    if a.stage in ("sides", "scene"):
+        stage("sides", lambda out: sides(candidate, root/"skin", out))
+    if a.stage == "scene":
+        from .portrait_detail import assemble, scene_assets
+        stage("assets", lambda out: assemble(candidate, root, out))
+        stage('scene', lambda out: scene_assets(root, out))
+        from .portrait_detail import eye_depth
+        stage('placement', lambda out: eye_depth(root, out))
+        stage('review', lambda out: review(root, candidate, out))
+        if a.render:
+            from .render_detail import render
+            for camera in a.render:
+                name = f'render_{camera}_{a.device}_{a.vram_budget_gib:g}'
+                stage(name, lambda out: render(root, out, camera, a.device, a.vram_budget_gib,
+                                               a.quality == 'preview'))
+            render_gallery(root)
+
+
+def render_gallery(root):
+    from html import escape
+    pages = ['<!doctype html><meta charset="utf-8"><title>Cycles inspection</title>',
+             '<style>body{background:#20232a;color:white;font:16px sans-serif}'
+             'a{color:skyblue}img{max-width:100%}</style>',
+             '<h1>Cycles inspection</h1><a href="review/index.html">Maps and coverage</a>']
+    for folder in sorted(root.glob('render_*')):
+        if not (folder/'report.json').is_file():
+            continue
+        report = json.loads((folder/'report.json').read_text())
+        name = escape(folder.name)
+        pages.append(f'<h2>{name}</h2><a href="{name}/report.json">Measurements</a><br>'
+                     f'<img src="{name}/beauty.png" alt="{name}">')
+        if report.get('eye_crops'):
+            pages.append('<p>Source, render and three times absolute difference</p>')
+            for side, scores in sorted(report['eye_crops'].items(),
+                                       key=lambda item: -item[1]['mae_rgb8']):
+                pages.append(f'<p>{escape(side)} eye, RGB8 mean error {scores["mae_rgb8"]:.2f}</p>'
+                             f'<img src="{name}/{escape(side)}_comparison.png">')
+    with tempfile.NamedTemporaryFile(dir=root, mode='w', delete=False) as f:
+        f.write(''.join(pages))
+    Path(f.name).replace(root/'renders.html')
+
+
+def review(root, candidate, out):
+    from PIL import Image
+    from ..reconstruction.provenance import validate_candidate
+    validate_candidate(root/'assets/candidate')
+    observed = np.asarray(Image.open(candidate/'skin_coverage.png')) > 0
+    before = np.asarray(Image.open(candidate/'skin_basecolor.png'))
+    after = np.asarray(Image.open(root/'assets/candidate/skin_basecolor.png'))
+    if not np.array_equal(before[observed], after[observed]):
+        raise ValueError('photographed skin changed during completion')
+    reports = {name: json.loads((root/name/'report.json').read_text())
+               for name in ('geometry', 'eyes', 'skin', 'sides', 'assets', 'scene', 'placement')}
+    panels = [('Portrait', candidate/'portrait.png'), ('Iris', root/'scene/iris.png'),
+              ('Original atlas', candidate/'skin_basecolor.png'),
+              ('Completed atlas', root/'sides/skin_basecolor.png'),
+              ('Synthetic detail', root/'sides/synthetic_detail.png'),
+              ('Estimated creases', root/'skin/ridge_confidence.png'),
+              ('Left lid target, original and fitted', root/'placement/left.png'),
+              ('Right lid target, original and fitted', root/'placement/right.png'),
+              ('Detail normals', root/'skin/detail_normal.png')]
+    html = ['<!doctype html><meta charset="utf-8"><title>Portrait review</title>',
+            '<style>body{font:16px sans-serif;background:#20232a;color:white}'
+            'figure{display:inline-block;margin:12px}img{width:360px}</style>',
+            '<h1>Portrait reconstruction</h1><a style="color:skyblue" href="report.json">Stage reports</a><br>']
+    for label, path in panels:
+        if not path.is_file():
+            continue
+        html.append(f'<figure><img src="../{path.relative_to(root)}"><figcaption>{label}</figcaption></figure>')
+    (out/'index.html').write_text(''.join(html))
+    return dict(stages=reports, protected_texels=int(observed.sum()), protected_changed=0)
+
+
+if __name__ == '__main__':
+    main()

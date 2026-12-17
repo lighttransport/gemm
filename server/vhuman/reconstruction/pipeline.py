@@ -94,8 +94,8 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
     """texture_images: optional {requested_yaw_deg(str): image path} of delit copies used ONLY for texture baking;
     landmarks, cameras and geometry keep the original photographs (stage 2a of the quality study)."""
     folder = Path(folder)
-    if occlusion_mode not in ('auto','manual'):
-        raise ValueError('occlusion mode must be auto or manual')
+    if occlusion_mode not in ('auto','manual','strict_skin'):
+        raise ValueError('occlusion mode must be auto, strict_skin or manual')
     if not 0<=detail_um<=30:raise ValueError('detail must be 0..30 micrometres')
     texture_res=texture_res or res
     if texture_res not in (256,512,1024,2048):raise ValueError('invalid texture resolution')
@@ -128,12 +128,12 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
                 v['camera'] = pixal_camera(subject).as_dict()
             cams.append(Camera.from_dict(v['camera']))
         parsing_reports = []
-        if occlusion_mode == 'auto':
+        if occlusion_mode in ('auto','strict_skin'):
             from ..face_parsing import FaceParser
             from .occlusion import parsing_masks
             parser = FaceParser(threads=threads)
             for i, view in enumerate(doc['views']):
-                parsing_reports.append(parsing_masks(view, staging/f'parsing_{i}', parser))
+                parsing_reports.append(parsing_masks(view, staging/f'parsing_{i}', parser, strict_skin=occlusion_mode=='strict_skin'))
         neutral, captured = initial.astype(np.float32),np.repeat(initial[None].astype(np.float32),len(doc['views']),axis=0)
         report = dict(status='geometry held at surface initialization')
         if profile in ('geometry','full'):
@@ -314,7 +314,7 @@ def main():
     ap.add_argument('--detail-um',type=float,default=0.,help='optional authored normal detail, 0..30 micrometres')
     ap.add_argument('--spatial-materials',action='store_true',help='regional reflectance fitting only with calibrated multi-light observations')
     ap.add_argument('--auto-exclusions',action='store_true',help='optional photo/model-derived occlusion heuristic for texture baking')
-    ap.add_argument('--occlusion-mode',choices=['auto','manual'],default='auto')
+    ap.add_argument('--occlusion-mode',choices=['auto','manual','strict_skin'],default='auto')
     ap.add_argument('--texture-images',type=Path,help='json {requested_yaw_deg: delit image} used only for texture baking')
     a = ap.parse_args()
     if a.portrait:

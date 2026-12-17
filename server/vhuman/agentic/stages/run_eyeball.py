@@ -46,7 +46,7 @@ def swatch(lab, size=96):
     return np.resize(img, (size, size, 3))
 
 
-def main(argv=None):
+def main(argv=None, *, extracted=None):
     ap = argparse.ArgumentParser()
     ap.add_argument('--front', required=True)
     ap.add_argument('--view', action='append', default=[])
@@ -62,6 +62,8 @@ def main(argv=None):
     with VramGuard('eyeball', strict=False) as g:  # CPU-only stage; the guard reads device-global VRAM
         report = EP.personalize(a.front, a.view, out / 'personalize')
         rows = EP.extract_plates([a.front] + a.view, parser=FaceParser())
+        if extracted is not None:
+            extracted.extend(rows)
         pix, radii, plates = [], [], []
         for r in rows:
             if r.get('plate') is None:
