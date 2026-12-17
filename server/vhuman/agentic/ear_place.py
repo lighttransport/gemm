@@ -186,7 +186,8 @@ def _normal_map(path, cam, sigma):
 
 
 def fit_side(h, prior, name, obs, masks, *, modes=8, steps=150, lam=1., tr_w=.005, pen_w=.05, rot_w=1., q_w=0., relief=0.,
-             normals=None, n_w=0., n_sigma=3., init=None, log=print):
+             normals=None, n_w=0., n_sigma=3., init=None, cov_trim=0., root_move=False, root_tr_mm=3., scale_w=1., aniso=False, protrude=False,
+             protrude_max_deg=30., log=print):
     import torch
     import scipy.ndimage as nd
     st = side_setup(h, prior, name)
@@ -202,6 +203,24 @@ def fit_side(h, prior, name, obs, masks, *, modes=8, steps=150, lam=1., tr_w=.00
     tr = torch.zeros(3, dtype=dt, requires_grad=True)
     ls = torch.zeros(1, dtype=dt, requires_grad=True)
     c = torch.zeros(modes, dtype=dt, requires_grad=True)
+    lh = torch.zeros(1, dtype=dt, requires_grad=True)
+    _b = st['base'][~st['in_band']]; _b = _b-_b.mean(0)
+    up = torch.tensor(np.linalg.svd(_b, full_matrices=False)[2][0], dtype=dt)   # longest extent of the ear
+    pa = torch.zeros(1, dtype=dt, requires_grad=True)
+    loop = st['ear_dist'] < .0015
+    # hinge on the anterior attachment line (+z is forward in the registered head frame)
+    _lp = st['base'][loop] if loop.any() else st['base'][None, :].reshape(-1, 3)
+    hinge = torch.tensor(_lp[_lp[:, 2] >= np.quantile(_lp[:, 2], .75)].mean(0), dtype=dt)
+    hinge_w = torch.tensor(em.smoothstep(st['ear_dist']/.004), dtype=dt)[:, None]
+    # sign so a positive angle moves the ear rim laterally (away from the head centre in x)
+    with torch.no_grad():
+        _Rp = rodrigues(up*.1)
+        _rim = torch.tensor(st['base'][st['ear_dist'] > .01], dtype=dt)
+        _side = 1. if _rim[:, 0].mean() > 0 else -1.
+        psign = 1. if float((((_rim-hinge)@_Rp.T+hinge)[:, 0]-_rim[:, 0]).mean())*_side > 0 else -1.
+    rrot = torch.zeros(3, dtype=dt, requires_grad=True)
+    rtr = torch.zeros(3, dtype=dt, requires_grad=True)
+    root_w = torch.tensor(em.smoothstep(st['root']/max(h['band_m'], 1e-6)), dtype=dt)[:, None]
     if init:
         with torch.no_grad():
             rot[:] = torch.tensor(init['rot']); tr[:] = torch.tensor(init['tr']); ls[:] = float(np.log(init['scale']))
@@ -225,8 +244,18 @@ def fit_side(h, prior, name, obs, masks, *, modes=8, steps=150, lam=1., tr_w=.00
         prior_pos = st['s0']*local@r0.T+t0
         free = base+(lowpass@(prior_w*(prior_pos-base)) if lowpass is not None else prior_w*(prior_pos-base))
         R = rodrigues(rot+1e-9)
-        moved = torch.exp(ls)*(free-pivot)@R.T+pivot+tr
-        return base+motion_w*(moved-base)
+        if protrude:   # hinge the ear (not the band) away from the head about its long axis through the root
+            Rp = rodrigues(up*(pa*psign)+1e-12)
+            free = free+hinge_w*(((free-hinge)@Rp.T+hinge)-free)
+        rel = free-pivot
+        if aniso:   # extra stretch along the ear's long (vertical) axis
+            rel = rel+(torch.exp(lh)-1)*(rel@up)[:, None]*up[None]
+        moved = torch.exp(ls)*rel@R.T+pivot+tr
+        out_ = base+motion_w*(moved-base)
+        if root_move:   # second rigid motion of the whole ear + band, fading to zero at the band's outer edge
+            Rr = rodrigues(rrot+1e-9)
+            out_ = out_+root_w*(((out_-pivot)@Rr.T+pivot+rtr)-out_)
+        return out_
 
     views = []
     for o in obs:
@@ -320,7 +349,8 @@ def fit_side(h, prior, name, obs, masks, *, modes=8, steps=150, lam=1., tr_w=.00
             v['vis'] = torch.tensor(seen[h['topo']['native_count']+st['k']])
 
     opt = torch.optim.Adam([{'params': [rot], 'lr': .02}, {'params': [tr], 'lr': .0005},
-                            {'params': [ls], 'lr': .005}, {'params': [c], 'lr': .05}])
+                            {'params': [ls], 'lr': .005}, {'params': [c], 'lr': .05},
+                            {'params': [lh], 'lr': .005}, {'params': [pa], 'lr': .01}, {'params': [rrot], 'lr': .01}, {'params': [rtr], 'lr': .0003}])
     hist = []
     for it in range(steps):
         if it % 50 == 0:
@@ -341,6 +371,8 @@ def fit_side(h, prior, name, obs, masks, *, modes=8, steps=150, lam=1., tr_w=.00
             inside = torch.nn.functional.grid_sample(v['out'][None, None], g, align_corners=True)[0, 0, 0]
             d_in = torch.nn.functional.smooth_l1_loss(inside/v['scale'], torch.zeros_like(inside), beta=.02)
             dmin = torch.cdist(v['edge'], q).min(1).values
+            if cov_trim > 0:   # ignore the mask edge farthest from the ear (SAM bleeding into temple/sideburn skin)
+                dmin = torch.sort(dmin).values[:max(1, int(len(dmin)*(1-cov_trim)))]
             d_cov = torch.nn.functional.smooth_l1_loss(dmin/v['scale'], torch.zeros_like(dmin), beta=.02)
             loss = loss+d_in+d_cov
             if v['nmap'] is not None:
@@ -362,11 +394,14 @@ def fit_side(h, prior, name, obs, masks, *, modes=8, steps=150, lam=1., tr_w=.00
         bm = keep['m'] & band_t
         if bm.any():  # band skin slides on the head: no normal offset either way
             pen = pen+(((pos-keep['q'])*keep['n']).sum(1)[bm]/.001).pow(2).mean()
-        loss = loss/len(views)+pen_w*pen+q_w*quality(pos)+lam*1e-3*(c**2).sum()+rot_w*(rot**2).sum()+(ls**2).sum()+tr_w*((tr/.005)**2).sum()
+        loss = loss/len(views)+pen_w*pen+q_w*quality(pos)+lam*1e-3*(c**2).sum()+rot_w*(rot**2).sum()+scale_w*(ls**2).sum()+scale_w*(lh**2).sum()+tr_w*((tr/.005)**2).sum()
+        if root_move:
+            loss = loss+((rtr/(root_tr_mm*1e-3))**2).sum()*.01+((rrot/np.radians(10))**2).sum()*.01
         loss.backward()
         opt.step()
         with torch.no_grad():
-            c.clamp_(-3, 3); ls.clamp_(-.2, .2)
+            c.clamp_(-3, 3); ls.clamp_(-.25, .25); lh.clamp_(-.2, .2)
+            pa.clamp_(np.radians(-5), np.radians(protrude_max_deg))
         hist.append(float(loss.detach()))
         if it % 50 == 0 or it == steps-1:
             log(f'  it {it} loss {float(loss):.4f} rot_deg {float(torch.linalg.norm(rot))*57.3:.2f} '
@@ -387,6 +422,7 @@ def fit_side(h, prior, name, obs, masks, *, modes=8, steps=150, lam=1., tr_w=.00
                rotation_deg=float(np.linalg.norm(rot.detach().numpy()))*57.2958, translation_mm=(tr.detach().numpy()*1e3).tolist(),
                scale=float(torch.exp(ls)), coeffs=c.detach().numpy().tolist(), prior_side=st['side'],
                rot=rot.detach().numpy().tolist(), tr=tr.detach().numpy().tolist(),
+               height_scale=float(torch.exp(lh)), protrusion_deg=float(np.degrees(float(pa.detach()))), root_rot_deg=float(np.degrees(np.linalg.norm(rrot.detach().numpy()))), root_tr_mm=(rtr.detach().numpy()*1e3).tolist(),
                normal_cos={v['o']['view']['camera_id']: v.get('ncos') for v in views},
                prior_key_match_mm=st['match_mm'], loss=[hist[0], hist[-1]],
                base_shift_mm=float(np.linalg.norm(pos-st['base'], axis=1).max()*1e3))
@@ -472,6 +508,13 @@ def main():
     ap.add_argument('--normal-sigma', type=float, default=3.)
     ap.add_argument('--rot-weight', type=float, default=1.)
     ap.add_argument('--lam', type=float, default=1.)
+    ap.add_argument('--cov-trim', type=float, default=0.)
+    ap.add_argument('--root-move', action='store_true')
+    ap.add_argument('--scale-weight', type=float, default=1.)
+    ap.add_argument('--aniso', action='store_true')
+    ap.add_argument('--protrude', action='store_true')
+    ap.add_argument('--protrude-max', type=float, default=30.)
+    ap.add_argument('--root-tr-mm', type=float, default=3.)
     ap.add_argument('--init', type=Path, default=None, help='report.json of a previous fit to start from')
     a = ap.parse_args()
     fx = json.loads(a.fixture.read_text()); reg = json.loads(a.registration.read_text())
@@ -495,7 +538,9 @@ def main():
             init = (lambda r: r.get('fits', r)[name])(json.loads(a.init.read_text())) if a.init else None
             res, r = fit_side(h, prior, name, obs, masks, modes=a.modes, steps=a.steps, q_w=a.quality, relief=a.relief,
                               normals=a.normals, n_w=a.normal_weight, n_sigma=a.normal_sigma, rot_w=a.rot_weight,
-                              lam=a.lam, init=init)
+                              lam=a.lam, init=init, cov_trim=a.cov_trim,
+                              root_move=a.root_move, root_tr_mm=a.root_tr_mm, scale_w=a.scale_weight, aniso=a.aniso,
+                              protrude=a.protrude, protrude_max_deg=a.protrude_max)
             rep[name] = r
             if res is not None:
                 pos[res[0]] = res[1]
@@ -618,7 +663,26 @@ def _depth_buffer(cam, points, triangles, shape):
     return depth
 
 
-def bake_calibrated(out, fixture, reg, *, res=1024, roles=('train',), min_yaw=28., log=print):
+def _delight(colour, valid, conf, is_ear, res, fine_px=4., coarse_px=150., strength=1.):
+    """Remove fold-scale shading from baked linear colour in atlas space: keep chroma, keep luminance detail finer
+    than fine_px (pores) and coarser than coarse_px (overall tone); flatten the band between (folds, crevice shadow)."""
+    import cv2
+    w = np.zeros((res, res), np.float32); w[valid] = np.clip(conf, 0, 1)*is_ear
+    lum = np.zeros((res, res), np.float32)
+    L = np.maximum(colour@np.array([.2126, .7152, .0722]), 1e-4)
+    lum[valid] = np.log(L)
+
+    def nblur(x, s):
+        return cv2.GaussianBlur(x*w, (0, 0), s)/np.maximum(cv2.GaussianBlur(w, (0, 0), s), 1e-6)
+
+    mid = nblur(lum, fine_px); coarse = nblur(lum, coarse_px)
+    new = lum-strength*(mid-coarse)            # replace the mid band by the coarse level
+    k = is_ear*np.clip(conf, 0, 1)
+    dl = (new[valid]-lum[valid])*k
+    return colour*np.exp(dl)[:, None], float(np.std((mid-coarse)[valid][k > .5])) if (k > .5).any() else 0.
+
+
+def bake_calibrated(out, fixture, reg, *, res=1024, roles=('train',), min_yaw=28., delight=0., log=print):
     """Bake ear_<side>.png atlases (+ ear_uv_<side> channels) for a scene written by apply_dense.
 
     Colour comes only from calibrated real photos: texel -> 3D (inverse registration) -> camera -> depth test.
@@ -695,6 +759,9 @@ def bake_calibrated(out, fixture, reg, *, res=1024, roles=('train',), min_yaw=28
             used.append(dict(camera_id=v['camera_id'], yaw=v['yaw'], gain=gain.round(3).tolist(), texels=int((w > .05).sum())))
         colour = np.exp(acc/np.maximum(wsum, 1e-6)[:, None])
         conf = np.clip(wsum/.5, 0, 1)
+        shading_std = None
+        if delight > 0:
+            colour, shading_std = _delight(colour, valid, conf, is_ear.astype(np.float32), res, strength=delight)
         fade = (weight_v[faces]*b[:, :, 0]).sum(1)  # 0 at band outer edge region
         alpha = conf*np.where(is_ear, 1., np.clip(fade, 0, 1))
         img = np.zeros((res, res, 4), np.float32)
@@ -704,13 +771,14 @@ def bake_calibrated(out, fixture, reg, *, res=1024, roles=('train',), min_yaw=28
         Image.fromarray(np.rint(np.clip(img, 0, 1)*255).astype(np.uint8)).save(out/f'ear_{side}.png')
         channel = np.zeros_like(uvs); channel[selected] = luv
         data[f'ear_uv_{side}'] = channel.astype(np.float32)
-        report[side] = dict(views=used, texels=int(valid.sum()), covered=float((conf > .5).mean()))
+        report[side] = dict(views=used, texels=int(valid.sum()), covered=float((conf > .5).mean()),
+                            delight=delight, removed_shading_log_std=shading_std)
         log(side, report[side]['covered'], [u['camera_id'] for u in used])
     np.savez_compressed(path, **data)
     return report
 
 
-BV2 = dict(band=.012, smooth=30., quality=10., modes=8, steps=150, feather=.004, prior_feather=.004)
+BV2 = dict(band=.012, smooth=30., quality=10., modes=8, steps=150, feather=.004, prior_feather=.004, delight=1.)
 P1A = dict(BV2, normal_weight=.5, normal_sigma=3.)   # bv2 + Sapiens normal-map term (used when a normals cache exists)
 
 
@@ -757,7 +825,7 @@ def calibrated(root, fixture_path, out, *, masks_dir=None, normals_dir=None, bak
         scores = dict(before=score(fixture, h, pos0, masks), after=score(fixture, h, pos, masks)) if holdout else {}
     np.savez_compressed(out/'ear_place.npz', positions=pos, base=pos0, band_m=h['band_m'])
     scene = apply_dense(root, out/'ear_place.npz', reg, out)
-    baked = bake_calibrated(out, fixture, reg, log=log) if bake else None
+    baked = bake_calibrated(out, fixture, reg, delight=settings.get('delight', 1.), log=log) if bake else None
     return dict(method='calibrated_prior_v1', settings=settings, prior=str(prior_path or PRIOR),
                 mask_source=str(masks_dir) if masks_dir else 'parser',
                 normal_source=str(normals_dir) if normals_dir else None, registration=reg, fits=fits,

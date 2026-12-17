@@ -99,3 +99,25 @@ class NormalMapTest(unittest.TestCase):
 
     def test_normals_flag_needs_fixture(self):
         CalibratedArgsTest().check('--ear-normals', 'n')
+
+
+class DelightTest(unittest.TestCase):
+    def test_removes_fold_band_keeps_fine_and_chroma(self):
+        from server.vhuman.agentic.ear_place import _delight
+        res = 256
+        y, x = np.mgrid[:res, :res].astype(float)
+        fold = .6*np.sin(2*np.pi*x/48)               # fold-scale shading (period ~ 48 px)
+        fine = .1*np.sin(2*np.pi*(x+y)/4)            # pore-scale texture
+        L = np.exp(-2+fold+fine)
+        chroma = np.array([1.2, 1., .7])
+        valid = np.ones((res, res), bool)
+        colour = (L[valid][:, None]*chroma)
+        out, _ = _delight(colour, valid, np.ones(valid.sum()), np.ones(valid.sum(), np.float32), res)
+        lo = np.log(out@np.array([.2126, .7152, .0722])).reshape(res, res)
+        lo = lo-lo.mean()
+        inner = np.s_[32:-32, 32:-32]
+        proj = lambda img, basis: float((img[inner]*basis[inner]).sum()/(basis[inner]**2).sum())
+        self.assertLess(abs(proj(lo, np.sin(2*np.pi*x/48))), .15)       # fold band mostly gone (was .6)
+        self.assertGreater(proj(lo, np.sin(2*np.pi*(x+y)/4)), .07)       # fine detail kept (was .1)
+        ratio = out/out.sum(1, keepdims=True)
+        self.assertTrue(np.allclose(ratio, chroma/chroma.sum(), atol=1e-6))

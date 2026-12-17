@@ -212,6 +212,16 @@ held-out Sapiens normals 36.8 -> 30.5 deg, 17 flipped triangles per side, 61 s C
 offsets (`ear_normals.py`; held-out angle flat, rippled renders) and freeing 20 prior modes (coefficients hit the
 clamp, left ear drifts, flips 77-120).
 
+`--ear-bake` removes fold-scale shading from the baked ear colour (`_delight`, on by default via `delight=1`): in the
+atlas (~17 px/mm) the log-luminance band between a 4 px and a 150 px Gaussian (crevice/fold shadow, ~1-8 mm) is
+replaced by the coarse level, while pore-scale detail, overall tone and chroma are kept. The band/root ring stays
+matched to the head map. This removes the doubled, painted-on folds; the green source cast is unchanged.
+
+Placement experiments after `--ear-normals` (root motion, free/anisotropic scale, a protrusion hinge, trimmed mask
+edges) all changed held-out numbers by ~1 px/1 deg: the fitted ear is almost never self-occluded and its outline is
+72-95% of the SAM 3 mask, which includes pre-tragus/sideburn skin, so the remaining left-ear gap is mostly mask
+definition and image-border clipping at 400018 rather than fit freedom.
+
 Known limits: the left ear stays oversized/posterior; folds come from the smoothed prior and are shallow; the bake copies
 photo fold shading onto prior folds (double folds on the left) and keeps the source green cast. Rejected experiments:
 prior mean relief (`--relief`, crumpled folds) and multi-view photo-consistency fold fits (`ear_mvs.py`; held-out colour
