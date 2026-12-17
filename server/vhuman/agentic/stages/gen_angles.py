@@ -15,6 +15,14 @@ from PIL import Image
 from ..vram import VramGuard
 
 
+def pose_prompt(angle, pitch):
+    side = 'right' if angle > 0 else 'left'
+    azimuth = {45: f'front-{side} quarter view', 90: f'{side} side view',
+               135: f'back-{side} quarter view'}[abs(angle)]
+    elevation = {0: 'eye-level shot', 30: 'elevated shot', -30: 'low-angle shot'}[pitch]
+    return f'<sks> {azimuth} {elevation} medium shot'
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument('--portrait', required=True)
@@ -27,6 +35,8 @@ def main(argv=None):
     ap.add_argument('--offload-blocks', type=int, default=0)
     ap.add_argument('--backend', default='auto', help='auto picks the native INT4 pack built with the LoRA (GGUF stalls on RDNA4)')
     ap.add_argument('--encoder-device', default='cpu', help='cpu keeps the prompt encoder off the GPU next to the resident DiT')
+    ap.add_argument('--ear-poses', action='store_true')
+    ap.add_argument('--size', type=int, default=1024)
     a = ap.parse_args(argv)
     from ...portrait import ANGLE_LORAS, EDIT_NEGATIVE, PRESERVE, angle_prompt
     from ...reconstruction import qwen_edit_backend
@@ -34,7 +44,17 @@ def main(argv=None):
     (out / 'raw').mkdir(parents=True, exist_ok=True)
     log = out / 'generation.json'
     rec = json.loads(log.read_text()) if log.exists() else {'portrait': a.portrait, 'lora': a.lora, 'views': []}
-    todo = [(ang, k) for k in range(a.seeds) for ang in a.angles if not (out / 'raw' / f'{ang}_s{k}.png').exists()]
+    poses = [(angle, 0) for angle in a.angles]
+    if a.ear_poses:
+        poses = [(sign*yaw, pitch) for sign in (1,-1)
+                 for yaw, pitch in ((90,0),(45,0),(90,30),(90,-30),(135,0),(135,30))]
+    todo = []
+    for k in range(a.seeds):
+        for ang, pitch in poses:
+            suffix = f'_e{pitch}' if pitch else ''
+            path = out/'raw'/f'{ang}{suffix}_s{k}.png'
+            if not path.exists():
+                todo.append((ang, pitch, k, path))
     if not todo:
         print('nothing to do')
         return
@@ -45,14 +65,13 @@ def main(argv=None):
                                                  encoder_device=a.encoder_device)
         rec['load_s'] = round(time.time() - t0, 1)
         rec['editor'] = type(editor).__name__
-        for ang, k in todo:
-            prompt = angle_prompt(ang, a.lora) + ' ' + PRESERVE
-            seed = a.seed0 + 1000 * k + ang % 360
+        for ang, pitch, k, f in todo:
+            prompt = (pose_prompt(ang, pitch) if a.ear_poses else angle_prompt(ang, a.lora)) + ' ' + PRESERVE
+            seed = a.seed0 + 1000*k + ang % 360 + {-30: 10000, 0: 0, 30: 20000}[pitch]
             t = time.time()
-            img, _ = editor([ref], prompt, steps=a.steps, seed=seed, cfg=4., size=1024, negative=EDIT_NEGATIVE)
-            f = out / 'raw' / f'{ang}_s{k}.png'
+            img, _ = editor([ref], prompt, steps=a.steps, seed=seed, cfg=4., size=a.size, negative=EDIT_NEGATIVE)
             Image.fromarray(img).save(f)
-            rec['views'].append(dict(file=f.name, yaw_deg=ang, sample=k, seed=seed, prompt=prompt, steps=a.steps,
+            rec['views'].append(dict(file=f.name, yaw_deg=ang, pitch_deg=pitch, sample=k, seed=seed, prompt=prompt, steps=a.steps,
                                      seconds=round(time.time() - t, 1)))
             rec['vram'] = g.record()
             log.write_text(json.dumps(rec, indent=1))

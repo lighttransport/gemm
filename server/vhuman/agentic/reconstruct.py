@@ -70,10 +70,16 @@ def main(argv=None):
     p.add_argument('--stage', choices=["geometry", "eyes", "skin", "sides", "scene"], default="scene")
     from ..reconstruction.render_cameras import CAMERAS
     p.add_argument('--render', choices=list(CAMERAS), action='append', default=[])
+    inputs = p.add_mutually_exclusive_group()
+    inputs.add_argument('--ear-views', type=Path, help='manifest of real or generated side images')
+    inputs.add_argument('--generate-sides', choices=['qwen2511'])
+    p.add_argument('--ear-resolution', type=int, choices=[256,512,1024,2048], default=1024)
+    p.add_argument('--ear-method', choices=['splat','fixed'], default='splat')
     p.add_argument('--ear-detail', action='store_true', help='build contour-relative ear folds for static Cycles renders')
     p.add_argument('--device', choices=['cpu', 'hip', 'cuda'], default='cpu')
     p.add_argument('--vram-budget-gib', type=float, default=7.2)
     a = p.parse_args(argv)
+    a.ear_detail = bool(a.ear_detail or a.generate_sides or a.ear_views)
     if not 0 < a.vram_budget_gib <= 8 or ((a.render or a.ear_detail) and a.stage != 'scene'):
         p.error('renders require scene stage and a positive budget of at most 8 GiB')
     a.res, a.iterations = (256, 20) if a.quality == 'preview' else (2048, 400)
@@ -144,14 +150,31 @@ def execute(a, root, config):
         if a.ear_detail:
             from .auricle import build
             stage('auricle', lambda out: build(root, out))
+        fusion = None
+        if a.ear_views or a.generate_sides:
+            from .ear_fusion import generate, fingerprint, fit
+            manifest = a.ear_views
+            if a.generate_sides:
+                job = f'angles_{a.vram_budget_gib:g}'
+                generation = stage(job, lambda out: generate(a.front, out, a.vram_budget_gib))
+                if generation['count']:
+                    manifest = root/job/'views.json'
+                else:
+                    print('No generated views available. Using anatomical ear fallback.', flush=True)
+            if manifest:
+                key = f'fusion_{a.ear_method}_{a.ear_resolution}_{fingerprint(manifest)}'
+                stage(key, lambda out: fit(root, manifest, out, res=a.ear_resolution, mode=a.ear_method))
+                fusion = root/key
         if a.render:
             from .render_detail import render
             for camera in a.render:
                 name = f'render_{camera}_{a.device}_{a.vram_budget_gib:g}'
-                if a.ear_detail:
+                if fusion:
+                    name += '_' + fusion.name
+                elif a.ear_detail:
                     name += '_auricle'
                 stage(name, lambda out: render(root, out, camera, a.device, a.vram_budget_gib,
-                                               a.quality == 'preview', ear_detail=a.ear_detail))
+                                               a.quality == 'preview', ear_detail=a.ear_detail, fusion=fusion))
             render_gallery(root)
 
 

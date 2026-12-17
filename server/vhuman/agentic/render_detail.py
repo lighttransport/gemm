@@ -29,18 +29,22 @@ class RenderWorker(subprocess.Popen):
         return status
 
 
-def render(root, out, camera, device, budget, preview, *, ear_detail=False):
+def render(root, out, camera, device, budget, preview, *, ear_detail=False, fusion=None):
     script = Path(__file__).resolve().parents[1]/'reconstruction/cycles_scene.py'
     attempts = []
     for backend in ([device, 'cpu'] if device != 'cpu' else ['cpu']):
         with tempfile.TemporaryDirectory(dir=out) as tmp:
             work = Path(tmp)
-            source = root/'auricle' if ear_detail else root
+            source = fusion or (root/'auricle' if ear_detail else root)
             shutil.copytree(source/'scene', work, dirs_exist_ok=True)
             request = dict(out=tmp, camera=camera, device=backend, preset='draft', quality='full',
                            samples=8 if preview else 64, resolution=512 if preview else 1024)
             request['material_overrides'] = json.loads((root/'placement/report.json').read_text())['material_overrides']
-            if ear_detail:
+            if fusion:
+                for atlas in source.glob('ear_*.png'):
+                    if atlas.stem in ('ear_left','ear_right'):
+                        shutil.copyfile(atlas, work/atlas.name)
+            if ear_detail or fusion:
                 shutil.copyfile(source/'ear_color.png', work/'ear_color.png')
                 request['ear_color'] = True
             path = work/'request.json'

@@ -213,6 +213,7 @@ def build(root, out):
     border = t[~ear[t].all(1)]
     distance = cKDTree(updated[np.unique(border)]).query(updated)[0]
     data['auricle_weight'] = em.smoothstep(distance/.005).astype(np.float32)
+    data['auricle_mask'] = ear
     data.update(skin_positions=updated, skin_triangles=t, skin_uvs=uv, skin_profile_weight=profile)
     np.savez_compressed(out/'scene/scene_assets.npz', **data)
     return dict(ears=stats, corrected=int(changed.sum()), corrected_observed=int((changed & observed).sum()),

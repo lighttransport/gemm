@@ -99,3 +99,58 @@ of photographed pixels, including real cool lighting or jewellery. Check
 The original candidate, confidence maps and rig stay unchanged. Short-range
 ambient occlusion is confined to the ear and evaluated in Cycles. The
 folds and tint are anatomical priors. This variant has no motion bindings.
+
+## Experimental multiview ear bake
+
+Use this additional stage on a static scene with the CPU PyTorch, SciPy and
+OpenCV environment. Add the following options to the reconstruction command.
+
+```sh
+--ear-views views.json --ear-method splat --ear-resolution 1024 \
+--render ear_left --render ear_right --render yaw_p90 --render yaw_m90
+```
+
+The manifest takes paths relative to itself. Supply approximate yaw and
+elevation in degrees. Positive yaw shows the subject's left ear with the
+nose pointing to image left. An optional white-on-black ear mask at source
+resolution bypasses face parsing for tightly cropped images.
+
+```json
+{"views":[
+  {"image":"profile.png","yaw":90,"pitch":0,"kind":"photo"},
+  {"image":"above.png","mask":"ear.png","yaw":90,"pitch":30,"kind":"photo"},
+  {"image":"rear.png","yaw":135,"pitch":0,"kind":"generated"}
+]}
+```
+
+Use neutral expressions, diffuse light and three or more distinct directions
+per ear when possible. Do not label synthetic images as photos. The runner
+uses bounding boxes and bounded affine camera refinement. Manually check
+yaw, orientation, identity and occlusion. Images rejected for a missing or
+ambiguous mask are listed in the fusion report. A single view can supply
+texture. Geometry requires overlapping observations at least 18 degrees
+apart with consistent normalized colour. Synthetic-only offsets are reduced
+to 35 percent. Fully unsupported ears retain the contour-based result.
+
+Alternatively use `--generate-sides qwen2511` with a GPU PyTorch environment,
+the local Edit-2511 GGUF pack and fal Multiple-Angles LoRA. This requests
+twelve poses with CPU prompt encoding and one-block offloading in a separate
+process. The memory guard reserves 3 GiB and can skip the entire job.
+Generation is experimental and its fit on an 8 GiB card is unverified.
+Use a new output directory to retry a cached failed generation.
+The separate `--view` inputs remain real full-face photographs used by GNM.
+
+The CPU fitter assigns one local Gaussian per ear vertex. It optimizes
+normal offsets, projected radius, log colour, directional lighting and
+camera corrections. `--ear-method fixed` freezes radius for comparison.
+Sparse truncated signed-distance samples along the original vertex normals
+preserve mesh connectivity. This cannot discover a new disconnected surface.
+The bake uses bounded bidirectional UV flow, soft low-frequency colour fusion
+and single-view detail selection. Diffuse appearance still contains residual
+lighting. The dedicated RGBA atlas blends into the original Cycles shader.
+The original head and photographic atlas are retained.
+
+Inspect `fusion_*/report.json`, the fitted arrays and `support_{side}.png`.
+Support codes are 0 for fallback, 1 for photo, 2 for synthetic and 3 for
+mixed. The training residual is in log colour and is not a held-out score.
+The output retains the static-only limitation of the auricle pass.

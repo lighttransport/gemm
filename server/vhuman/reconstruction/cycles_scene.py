@@ -835,6 +835,18 @@ def run(request):
     full=request.get('quality','baseline')=='full';ablate=set(request.get('ablate',[]))
     skin_full=full and '2c' not in ablate and (out/'skin_templates.npz').is_file()
     if skin_full:full_skin_graph(skin,node,bound,out,request)
+    for side in ('left', 'right'):
+        if 'ear_uv_'+side in data:
+            layer=image_node(nodes,out/f'ear_{side}.png')
+            layer.image.alpha_mode='CHANNEL_PACKED'
+            layer.extension='CLIP'
+            coords=nodes.new('ShaderNodeUVMap');coords.uv_map='ear_uv_'+side
+            links.new(coords.outputs['UV'],layer.inputs['Vector'])
+            mix=nodes.new('ShaderNodeMixRGB')
+            links.new(layer.outputs['Alpha'],mix.inputs[0])
+            links.new(node.inputs['Base Color'].links[0].from_socket,mix.inputs[1])
+            links.new(layer.outputs['Color'],mix.inputs[2])
+            links.new(mix.outputs[0],node.inputs['Base Color'])
     if 'auricle_weight' in data:
         # Short-range cavity shading evaluated on the final subdivided surface.
         attr=nodes.new('ShaderNodeAttribute');attr.attribute_name='auricle_weight'
@@ -1191,6 +1203,14 @@ def run(request):
         for key in ('enamel_tip','tongue_axis'):
             if name+'_'+key in data:
                 attribute=mesh.attributes.new(key,'FLOAT','POINT');attribute.data.foreach_set('value',data[name+'_'+key].astype(np.float32))
+        if name=='skin':
+            for side in ('left', 'right'):
+                key='ear_uv_'+side
+                if key in data:
+                    channel=mesh.uv_layers.new(name=key)
+                    values=data[key].reshape(-1,2).copy();values[:,1]=1-values[:,1]
+                    channel.data.foreach_set('uv',values.ravel())
+                    mesh.uv_layers.active_index=0;mesh.uv_layers[0].active_render=True
         if name=='skin' and 'auricle_weight' in data:
             field=mesh.attributes.new('auricle_weight','FLOAT','POINT')
             field.data.foreach_set('value',data['auricle_weight'])
