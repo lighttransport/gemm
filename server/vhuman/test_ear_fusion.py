@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from .agentic.ear_fusion import observe, project, sample, optimize, fuse_depth, align_colors, bake
+from .agentic.ear_fusion import observe, project, sample, optimize, fuse_depth, align_colors, bake, bake_side
 from .agentic.stages.gen_angles import pose_prompt
 
 
@@ -60,6 +60,46 @@ class EarFusionTests(unittest.TestCase):
                 self.assertEqual(im.mode,'RGBA')
             with Image.open(out/'support_left.png') as im:
                 self.assertTrue((np.asarray(im)==3).any())
+
+    def test_side_detail(self):
+        uv = project(self.points,self.normal,self.view)[0]
+        ear = (uv[:,0] < .5)
+        data = dict(skin_positions=self.points, skin_triangles=self.tri,
+                    skin_uvs=uv[self.tri], auricle_mask=ear)
+        rgb = np.tile((self.view['rgb']*255).astype('uint8'),(2,3,1))
+        skin = np.ones(rgb.shape[:2],bool)
+        view = dict(self.view,context=(rgb,skin,[16,16]))
+        state = dict(camera=np.zeros((1,2,3)))
+        with tempfile.TemporaryDirectory() as tmp:
+            def run():
+                return bake_side(data,np.flatnonzero(ear),[(view,None,None,None)],
+                                 state,Path(tmp),'left',256)
+            self.assertGreater(run(),10000)
+            with Image.open(Path(tmp)/'side_left.png') as im:
+                pixels = np.asarray(im)
+                self.assertGreater(pixels[:,:,3].max(),240)
+                self.assertGreater(pixels[:,:,0].std(),1.)
+            view['synthetic'] = True
+            run()
+            with Image.open(Path(tmp)/'side_left.png') as im:
+                self.assertLess(np.asarray(im)[:,:,3].max(),50)
+            skin[:] = False
+            self.assertEqual(run(),0)
+
+    def test_mirrored_retry_preserves_original_pixels(self):
+        class Parser:
+            def predict(self, rgb):
+                labels = np.ones(rgb.shape[:2], np.uint8)
+                if rgb[0,0,0] > rgb[0,-1,0]:
+                    labels[24:80,8:32] = 7
+                return labels, np.ones_like(labels)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rgb = np.tile(np.arange(128,dtype=np.uint8)[None,:,None],(128,1,3))
+            Image.fromarray(rgb).save(Path(tmp)/'a.png')
+            view = observe(dict(image='a.png',yaw=-80,kind='photo'),Parser(),Path(tmp))
+            self.assertTrue(view['mirrored_parse'])
+            np.testing.assert_allclose(view['rgb'],rgb[24:80,96:120]/255)
 
     def test_bad_mask(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -13,22 +13,7 @@ from ..reconstruction.observations import sha256
 from ..rig.common import vertex_normals
 
 
-def observe(row, parser, folder):
-    path = folder/row['image']
-    rgb = np.asarray(Image.open(path).convert('RGB'))
-    if row.get('sha256', sha256(path)) != sha256(path):
-        raise ValueError('view hash mismatch')
-    if row.get('mask'):
-        mask = np.asarray(Image.open(folder/row['mask']).convert('L')) > 127
-        if mask.shape != rgb.shape[:2]:
-            raise ValueError('mask dimensions')
-    else:
-        labels, conf = parser.predict(rgb)
-        mask = np.isin(labels, [7, 8]) & (conf > .5)
-        face = np.isin(labels, [1, 10])
-        nose = labels == 10
-        if nose.sum() > 50 and face.sum() and (np.where(nose)[1].mean()-np.where(face)[1].mean())*row['yaw'] > 0:
-            raise ValueError('profile direction mismatch')
+def ear_bounds(mask):
     labels, count = nd.label(nd.binary_closing(mask, iterations=2))
     if not count:
         raise ValueError('no ear')
@@ -40,13 +25,48 @@ def observe(row, parser, folder):
     w, h = np.ptp(x)+1, np.ptp(y)+1
     if not .22 < w/h < 1.45 or h < 32:
         raise ValueError('implausible ear bounds')
+    return mask, x, y, h
+
+
+def observe(row, parser, folder):
+    path = folder/row['image']
+    rgb = np.asarray(Image.open(path).convert('RGB'))
+    if row.get('sha256', sha256(path)) != sha256(path):
+        raise ValueError('view hash mismatch')
+    extra = {}
+    if row.get('mask'):
+        mask = np.asarray(Image.open(folder/row['mask']).convert('L')) > 127
+        if mask.shape != rgb.shape[:2]:
+            raise ValueError('mask dimensions')
+        mask, x, y, h = ear_bounds(mask)
+    else:
+        labels, conf = parser.predict(rgb)
+        try:
+            mask, x, y, h = ear_bounds(np.isin(labels,[7,8]) & (conf > .5))
+        except ValueError:
+            # Retry dark profiles. Restore original coordinates before pose checks.
+            gain = 215/np.maximum(np.percentile(rgb[::8,::8],98,axis=(0,1)),40)
+            adjusted = np.clip(rgb[:,::-1]*gain.astype('f'),0,255).astype('uint8')
+            labels, conf = parser.predict(adjusted)
+            labels, conf = labels[:,::-1], conf[:,::-1]
+            mask, x, y, h = ear_bounds(np.isin(labels,[7,8]) & (conf > .5))
+            extra['mirrored_parse'] = True
+        skin = (labels == 1) & (conf > .6)
+        face = np.isin(labels, [1, 10])
+        nose = labels == 10
+        if nose.sum() > 50 and face.sum() and (np.where(nose)[1].mean()-np.where(face)[1].mean())*row['yaw'] > 0:
+            raise ValueError('profile direction mismatch')
     crop = np.s_[y.min():y.max()+1, x.min():x.max()+1]
-    return dict(rgb=rgb[crop].astype(np.float32)/255, mask=mask[crop], yaw=float(row['yaw']),
+    if not row.get('mask'):
+        x0, y0 = max(0,x.min()-h), max(0,y.min()-h)
+        region = np.s_[y0:y.max()+h+1, x0:x.max()+h+1]
+        extra['context'] = (rgb[region].copy(), skin[region].copy(), [x.min()-x0,y.min()-y0])
+    return dict(**extra, rgb=rgb[crop].astype(np.float32)/255, mask=mask[crop], yaw=float(row['yaw']),
                 pitch=float(row.get('pitch', 0)), synthetic=row['kind']=='generated',
                 image=str(path), sha256=sha256(path))
 
 
-def project(p, normals, row):
+def projection_frame(p, row):
     yaw, pitch = np.deg2rad([row['yaw'], row['pitch']])
     right = np.array([np.cos(yaw), 0, -np.sin(yaw)])
     axis = np.array([np.sin(yaw)*np.cos(pitch), np.sin(pitch), np.cos(yaw)*np.cos(pitch)])
@@ -54,9 +74,15 @@ def project(p, normals, row):
     local = p@rotation
     low = local[:, :2].min(0)
     extent = np.maximum(np.ptp(local[:, :2], axis=0), 1e-6)
+    return rotation, low, extent
+
+
+def project(p, normals, row):
+    rotation, low, extent = projection_frame(p, row)
+    local = p@rotation
     uv = (local[:, :2]-low)/extent
     depth = local[:, 2]
-    facing = np.clip(normals@axis, 0, 1)
+    facing = np.clip(normals@rotation[:,2], 0, 1)
     # Suppress the posterior sheet even when the pinna curls back towards the camera.
     near = cKDTree(uv).query(uv, k=min(12, len(p)))[1]
     visible = depth >= depth[near].max(1)-.0018
@@ -276,6 +302,74 @@ def bake(data, ids, selected, local_tri, maps, state, out, side, res, base):
     return int((alpha > .05).sum())
 
 
+def bake_side(data, ids, maps, state, out, side, res):
+    """Transfer masked log reflectance detail in the fitted ear camera frame."""
+    from ..rig.bake import rasterize_uv
+    if not any('context' in view for view, *_ in maps):
+        return 0
+    p, t = data['skin_positions'], data['skin_triangles']
+    distance = cKDTree(p[ids]).query(p)[0]
+    region = (distance[t].min(1) < .045) & ~data['auricle_mask'][t].all(1)
+    if not region.any():
+        return 0
+    original = data['skin_uvs'][region]
+    uv = (original-original.min((0,1)))/np.maximum(np.ptp(original,axis=(0,1)),1e-6)*.96+.02
+    tid, bary = rasterize_uv(uv.reshape(-1,2), np.arange(uv.size//2).reshape(-1,3), res)
+    valid = tid >= 0
+    faces = t[region][tid[valid]]
+    if not len(faces):
+        return 0
+
+    def interpolate(values):
+        return (values[faces]*bary[valid,:,None]).sum(1)
+
+    points = interpolate(p)
+    vertex_n = vertex_normals(p,t)
+    normals = interpolate(vertex_n)
+    fade = em.smoothstep((.045-interpolate(distance[:,None])[:,0])/.018)
+    fade *= em.smoothstep((abs(normals[:,0])-.35)/.45)
+    best = np.zeros(len(points))
+    detail = np.zeros_like(points)
+    for k, (view, *_) in enumerate(maps):
+        if 'context' not in view:
+            continue
+        rgb, skin, origin = view['context']
+        rot, low, extent = projection_frame(p[ids], view)
+        xy = ((points@rot)[:,:2]-low)/extent
+        offset = state['camera'][k]
+        xy += (xy-.5)@offset[:,:2].T+offset[:,2]
+        pixels = xy*(np.array(view['mask'].shape[::-1])-1)+origin
+        # Normalize only over skin so hair and the pinna cannot darken the blur.
+        mask = skin.astype(np.float32)
+        log = np.log(np.maximum(rgb.astype(np.float32)/255, .04))
+        sigma = max(2., len(view['mask'])*.055)
+        smooth = cv2.GaussianBlur(np.dstack((log*mask[:,:,None],mask)), (0,0), sigma)
+        residual = log-smooth[:,:,:3]/np.maximum(smooth[:,:,3:],1e-5)
+        coords = pixels[:,::-1].T
+        margin = nd.map_coordinates(cv2.distanceTransform(mask.astype('uint8'),cv2.DIST_L2,5),coords,order=1)
+        score = np.clip(normals@rot[:,2],0,1)**2 * em.smoothstep((margin-2)/sigma)
+        score *= .18 if view['synthetic'] else 1.
+        take = score > best
+        if take.any():
+            detail[take] = np.stack([nd.map_coordinates(ch,coords[:,take],order=1)
+                                     for ch in residual.transpose(2,0,1)],1)
+            best[take] = score[take]
+    alpha = best*fade
+    count = int((alpha>.05).sum())
+    if not count:
+        return 0
+    # Linear RGB multiplier encoded around 0.5, decoded in Cycles.
+    img = np.full((res,res,4),128,np.uint8)
+    img[:,:,3] = 0
+    img[valid,:3] = np.rint(128*np.exp(2.2*np.clip(detail,-.16,.16))).astype(np.uint8)
+    img[valid,3] = np.rint(255*np.clip(alpha,0,1)).astype(np.uint8)
+    Image.fromarray(img).save(out/f'side_{side}.png')
+    channel = np.zeros_like(data['skin_uvs'])
+    channel[region] = uv
+    data[f'side_uv_{side}'] = channel
+    return count
+
+
 def fuse_depth(points, normals, height_mm, maps):
     """Sparse TSDF columns on the original mesh. Accept supported zero crossings only."""
     offsets = np.linspace(-1.4,1.4,17)
@@ -349,7 +443,8 @@ def fit(root, manifest, out, *, res=1024, steps=32, mode='splat'):
             if any(other['sha256'] == view['sha256'] for other in parsed):
                 raise ValueError('duplicate image')
             parsed.append(view)
-            report['inputs'].append(dict(row, sha256=view['sha256'], accepted=True))
+            report['inputs'].append(dict(row, sha256=view['sha256'], accepted=True,
+                                         mirrored_parse=view.get('mirrored_parse', False)))
         except ValueError as error:
             report['inputs'].append(dict(row, accepted=False, reason=str(error)))
     source = root/'auricle'
@@ -385,6 +480,7 @@ def fit(root, manifest, out, *, res=1024, steps=32, mode='splat'):
         except ValueError as error:
             report['ears'][side] = dict(fallback=str(error))
             continue
+        stats['side_texels'] = bake_side(data, ids, maps, state, out, side, res)
         fused, trusted = fuse_depth(initial, normal, state['height_mm'], maps)
         stats['supported_vertices'] = int(trusted.sum())
         delta = normal*fused[:,None]*.001*lock[:,None]

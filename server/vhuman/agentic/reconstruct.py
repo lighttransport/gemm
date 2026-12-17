@@ -162,7 +162,7 @@ def execute(a, root, config):
                 else:
                     print('No generated views available. Using anatomical ear fallback.', flush=True)
             if manifest:
-                key = f'fusion_{a.ear_method}_{a.ear_resolution}_{fingerprint(manifest)}'
+                key = f'fusion_v2_{a.ear_method}_{a.ear_resolution}_{fingerprint(manifest)}'
                 stage(key, lambda out: fit(root, manifest, out, res=a.ear_resolution, mode=a.ear_method))
                 fusion = root/key
         if a.render:

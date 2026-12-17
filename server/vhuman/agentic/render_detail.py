@@ -41,8 +41,8 @@ def render(root, out, camera, device, budget, preview, *, ear_detail=False, fusi
                            samples=8 if preview else 64, resolution=512 if preview else 1024)
             request['material_overrides'] = json.loads((root/'placement/report.json').read_text())['material_overrides']
             if fusion:
-                for atlas in source.glob('ear_*.png'):
-                    if atlas.stem in ('ear_left','ear_right'):
+                for atlas in source.glob('*.png'):
+                    if atlas.stem in ('ear_left','ear_right','side_left','side_right'):
                         shutil.copyfile(atlas, work/atlas.name)
             if ear_detail or fusion:
                 shutil.copyfile(source/'ear_color.png', work/'ear_color.png')

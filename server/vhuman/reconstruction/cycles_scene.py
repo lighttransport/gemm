@@ -835,17 +835,25 @@ def run(request):
     full=request.get('quality','baseline')=='full';ablate=set(request.get('ablate',[]))
     skin_full=full and '2c' not in ablate and (out/'skin_templates.npz').is_file()
     if skin_full:full_skin_graph(skin,node,bound,out,request)
-    for side in ('left', 'right'):
-        if 'ear_uv_'+side in data:
-            layer=image_node(nodes,out/f'ear_{side}.png')
+    for kind, side in ((k,s) for k in ('side','ear') for s in ('left','right')):
+        if kind+'_uv_'+side in data:
+            layer=image_node(nodes,out/f'{kind}_{side}.png',linear=kind=='side')
             layer.image.alpha_mode='CHANNEL_PACKED'
             layer.extension='CLIP'
-            coords=nodes.new('ShaderNodeUVMap');coords.uv_map='ear_uv_'+side
+            coords=nodes.new('ShaderNodeUVMap');coords.uv_map=kind+'_uv_'+side
             links.new(coords.outputs['UV'],layer.inputs['Vector'])
             mix=nodes.new('ShaderNodeMixRGB')
             links.new(layer.outputs['Alpha'],mix.inputs[0])
             links.new(node.inputs['Base Color'].links[0].from_socket,mix.inputs[1])
-            links.new(layer.outputs['Color'],mix.inputs[2])
+            color_socket=layer.outputs['Color']
+            if kind=='side':
+                mix.blend_type='MULTIPLY'
+                decode=nodes.new('ShaderNodeVectorMath')
+                decode.operation='SCALE'
+                decode.inputs['Scale'].default_value=255/128
+                links.new(color_socket,decode.inputs[0])
+                color_socket=decode.outputs[0]
+            links.new(color_socket,mix.inputs[2])
             links.new(mix.outputs[0],node.inputs['Base Color'])
     if 'auricle_weight' in data:
         # Short-range cavity shading evaluated on the final subdivided surface.
@@ -1204,8 +1212,8 @@ def run(request):
             if name+'_'+key in data:
                 attribute=mesh.attributes.new(key,'FLOAT','POINT');attribute.data.foreach_set('value',data[name+'_'+key].astype(np.float32))
         if name=='skin':
-            for side in ('left', 'right'):
-                key='ear_uv_'+side
+            for kind, side in ((k,s) for k in ('side','ear') for s in ('left','right')):
+                key=kind+'_uv_'+side
                 if key in data:
                     channel=mesh.uv_layers.new(name=key)
                     values=data[key].reshape(-1,2).copy();values[:,1]=1-values[:,1]

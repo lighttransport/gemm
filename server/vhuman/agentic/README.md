@@ -154,3 +154,18 @@ Inspect `fusion_*/report.json`, the fitted arrays and `support_{side}.png`.
 Support codes are 0 for fallback, 1 for photo, 2 for synthetic and 3 for
 mixed. The training residual is in log colour and is not a held-out score.
 The output retains the static-only limitation of the auricle pass.
+
+Automatic parsing retries failed ear detections on an exposure-adjusted
+reflection. The report flags these views with `mirrored_parse`. Inspect
+partial ears near image borders, since the bounding box determines scale.
+Fitting always samples the original photograph.
+
+When a parsed profile includes skin around the ear, the fitter also writes
+`side_left.png` or `side_right.png`. Each is a separate UV layer covering
+up to 45 mm around the ear. RGB encodes a linear colour multiplier with
+128 neutral and alpha controls the blend. Mask-normalized local filtering
+suppresses broad illumination. The most front-facing usable sample supplies
+detail, with generated alpha limited to 18 percent. Hand-supplied ear-only
+masks skip this layer. Check `side_texels` for coverage above 5 percent
+opacity. This layer estimates local variation, including possible stubble
+or residual shadows, and does not measure pore depth.
