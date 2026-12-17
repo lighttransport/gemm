@@ -121,3 +121,9 @@ class DelightTest(unittest.TestCase):
         self.assertGreater(proj(lo, np.sin(2*np.pi*(x+y)/4)), .07)       # fine detail kept (was .1)
         ratio = out/out.sum(1, keepdims=True)
         self.assertTrue(np.allclose(ratio, chroma/chroma.sum(), atol=1e-6))
+
+
+class PriorOnlyArgsTest(unittest.TestCase):
+    def test_prior_excludes_side_inputs(self):
+        CalibratedArgsTest().check('--ear-prior', '--ear-calibrated', 'f.json')
+        CalibratedArgsTest().check('--ear-prior', '--ear-views', 'v.json')

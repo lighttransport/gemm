@@ -222,6 +222,11 @@ edges) all changed held-out numbers by ~1 px/1 deg: the fitted ear is almost nev
 72-95% of the SAM 3 mask, which includes pre-tragus/sideburn skin, so the remaining left-ear gap is mostly mask
 definition and image-border clipping at 400018 rather than fit freedom.
 
+`--ear-prior` (single portrait, no calibrated views) replaces the GNM ear with the prior-mean dense ear on the same
+12 mm moving band (`ear_place.prior_only`, the bv2 recipe with all fitted parameters at zero). Renders show clean
+helix/antihelix/concha/lobe instead of the template's muddled folds; on Multiface held-out views the silhouette IoU is
+slightly lower than the GNM ear (0.32/0.59 vs 0.38/0.64) because nothing places it against a photo. Opt-in only.
+
 Known limits: the left ear stays oversized/posterior; folds come from the smoothed prior and are shallow; the bake copies
 photo fold shading onto prior folds (double folds on the left) and keeps the source green cast. Rejected experiments:
 prior mean relief (`--relief`, crumpled folds) and multi-view photo-consistency fold fits (`ear_mvs.py`; held-out colour

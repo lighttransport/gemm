@@ -830,3 +830,40 @@ def calibrated(root, fixture_path, out, *, masks_dir=None, normals_dir=None, bak
                 mask_source=str(masks_dir) if masks_dir else 'parser',
                 normal_source=str(normals_dir) if normals_dir else None, registration=reg, fits=fits,
                 heldout=scores, scene=scene, bake=baked, static_only=True)
+
+
+IDENTITY = dict(scale=1., rotation=np.eye(3).tolist(), translation=[0., 0., 0.])
+
+
+def prior_positions(h, prior, name, modes=0):
+    """Dense ear for one side with the prior mean shape and no fitted motion (the bv2 recipe at zero parameters)."""
+    st = side_setup(h, prior, name)
+    local = st['mean'] if modes == 0 else st['mean']
+    prior_pos = st['s0']*local@st['r0'].T+st['t0']
+    d = st['prior_w'][:, None]*(prior_pos-st['base'])
+    free = st['base']+(st['lowpass']@d if st['lowpass'] is not None else d)
+    return st['k'], st['base']+st['motion_w'][:, None]*(free-st['base'])
+
+
+def prior_only(root, out, *, settings=BV2, prior_path=None, log=print):
+    """Stage entry for single-portrait runs: replace the GNM ear by the MetaHuman-prior dense ear in the reconstruction
+    frame (no calibrated views). Geometry only; the ear keeps the auricle colour map."""
+    root, out = Path(root), Path(out)
+    geometry = root/'geometry/reconstruction/front/geometry.npz'
+    h = build_head(geometry, IDENTITY, settings['band'])
+    h.update(feather_m=settings['feather'], prior_feather_m=settings['prior_feather'], smooth_alpha=settings['smooth'])
+    prior = load_prior(prior_path or PRIOR)
+    pos0 = h['topo']['base'].copy(); pos = pos0.copy()
+    for name in ('left', 'right'):
+        k, p = prior_positions(h, prior, name)
+        pos[k] = p
+    tri = h['topo']['triangles']; nat = h['topo']['native_count']
+    allb = np.r_[h['full'], pos0]; allp = np.r_[h['full'], pos]
+    mesh = dict(stretch_p99=float(np.percentile(em.edge_ratio(allb, allp, tri), 99)),
+                flipped=int((em.oriented_area_ratio(allb, allp, tri) < 0).sum()),
+                max_shift_mm=float(np.linalg.norm(pos-pos0, axis=1).max()*1e3))
+    np.savez_compressed(out/'ear_place.npz', positions=pos, base=pos0, band_m=h['band_m'])
+    scene = apply_dense(root, out/'ear_place.npz', IDENTITY, out)
+    log('prior ear', mesh)
+    return dict(method='prior_only_v1', settings=settings, prior=str(prior_path or PRIOR), mesh=mesh, scene=scene,
+                static_only=True)

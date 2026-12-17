@@ -79,12 +79,16 @@ def main(argv=None):
     p.add_argument('--ear-calibrated', type=Path, help='calibrated view fixture (ear_fixture.py format): fit ear placement '
                    'and shape with the MetaHuman-derived prior through the real cameras')
     p.add_argument('--ear-masks', type=Path, help='SAM 3 ear mask cache from sam3_ears.py (default: face parser)')
+    p.add_argument('--ear-prior', action='store_true', help='single-portrait: replace the GNM ear by the MetaHuman-prior '
+                   'dense ear (no calibrated views; clean anatomy, uncalibrated placement)')
     p.add_argument('--ear-normals', type=Path, help='Sapiens ear normal cache from sapiens_normals.py (adds a normal-map term)')
     p.add_argument('--ear-bake', action='store_true', help='bake ear colour atlases from the calibrated photos')
     p.add_argument('--device', choices=['cpu', 'hip', 'cuda'], default='cpu')
     p.add_argument('--vram-budget-gib', type=float, default=7.2)
     a = p.parse_args(argv)
-    a.ear_detail = bool(a.ear_detail or a.generate_sides or a.ear_views or a.ear_calibrated)
+    a.ear_detail = bool(a.ear_detail or a.generate_sides or a.ear_views or a.ear_calibrated or a.ear_prior)
+    if a.ear_prior and (a.ear_calibrated or a.ear_views or a.generate_sides):
+        p.error('--ear-prior is the no-side-view path; drop it with --ear-calibrated/--ear-views/--generate-sides')
     if a.ear_calibrated and (a.ear_views or a.generate_sides):
         p.error('--ear-calibrated replaces --ear-views/--generate-sides')
     if (a.ear_masks or a.ear_bake or a.ear_normals) and not a.ear_calibrated:
@@ -174,6 +178,11 @@ def execute(a, root, config):
                 key = f'fusion_v2_{a.ear_method}_{a.ear_resolution}_{fingerprint(manifest)}'
                 stage(key, lambda out: fit(root, manifest, out, res=a.ear_resolution, mode=a.ear_method))
                 fusion = root/key
+        if a.ear_prior:
+            from .ear_place import prior_only
+            key = 'ear_prior_v1'
+            stage(key, lambda out: prior_only(root, out))
+            fusion = root/key
         if a.ear_calibrated:
             from .ear_fusion import fingerprint
             from .ear_place import calibrated
