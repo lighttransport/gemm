@@ -70,10 +70,11 @@ def main(argv=None):
     p.add_argument('--stage', choices=["geometry", "eyes", "skin", "sides", "scene"], default="scene")
     from ..reconstruction.render_cameras import CAMERAS
     p.add_argument('--render', choices=list(CAMERAS), action='append', default=[])
+    p.add_argument('--ear-detail', action='store_true', help='build contour-relative ear folds for static Cycles renders')
     p.add_argument('--device', choices=['cpu', 'hip', 'cuda'], default='cpu')
     p.add_argument('--vram-budget-gib', type=float, default=7.2)
     a = p.parse_args(argv)
-    if not 0 < a.vram_budget_gib <= 8 or (a.render and a.stage != 'scene'):
+    if not 0 < a.vram_budget_gib <= 8 or ((a.render or a.ear_detail) and a.stage != 'scene'):
         p.error('renders require scene stage and a positive budget of at most 8 GiB')
     a.res, a.iterations = (256, 20) if a.quality == 'preview' else (2048, 400)
     if len(a.view) > 15:
@@ -140,12 +141,17 @@ def execute(a, root, config):
         from .portrait_detail import eye_depth
         stage('placement', lambda out: eye_depth(root, out))
         stage('review', lambda out: review(root, candidate, out))
+        if a.ear_detail:
+            from .auricle import build
+            stage('auricle', lambda out: build(root, out))
         if a.render:
             from .render_detail import render
             for camera in a.render:
                 name = f'render_{camera}_{a.device}_{a.vram_budget_gib:g}'
+                if a.ear_detail:
+                    name += '_auricle'
                 stage(name, lambda out: render(root, out, camera, a.device, a.vram_budget_gib,
-                                               a.quality == 'preview'))
+                                               a.quality == 'preview', ear_detail=a.ear_detail))
             render_gallery(root)
 
 

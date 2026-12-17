@@ -787,7 +787,9 @@ def run(request):
     skin,node=material('skin',(.5,.3,.2),config['material']['roughness']['value'],ior=
         (1+math.sqrt(config['material']['f0']['value']))/(1-math.sqrt(config['material']['f0']['value'])))
     nodes,links=skin.node_tree.nodes,skin.node_tree.links
-    color=image_node(nodes,candidate/'skin_basecolor.png');links.new(color.outputs['Color'],node.inputs['Base Color'])
+    if config.get('static_ear_detail') and request.get('motion'):
+        raise ValueError('refined ear scene has no native animation bindings')
+    color=image_node(nodes,out/'ear_color.png' if request.get('ear_color') else candidate/'skin_basecolor.png');links.new(color.outputs['Color'],node.inputs['Base Color'])
     if (out/'expression_appearance.npz').is_file():
         appearance=np.load(out/'expression_appearance.npz',allow_pickle=False)
         current_color=color.outputs['Color']
@@ -833,6 +835,20 @@ def run(request):
     full=request.get('quality','baseline')=='full';ablate=set(request.get('ablate',[]))
     skin_full=full and '2c' not in ablate and (out/'skin_templates.npz').is_file()
     if skin_full:full_skin_graph(skin,node,bound,out,request)
+    if 'auricle_weight' in data:
+        # Short-range cavity shading evaluated on the final subdivided surface.
+        attr=nodes.new('ShaderNodeAttribute');attr.attribute_name='auricle_weight'
+        cavity=nodes.new('ShaderNodeAmbientOcclusion')
+        cavity.inputs['Distance'].default_value=.009
+        cavity.samples=8
+        amount=nodes.new('ShaderNodeMath');amount.operation='MULTIPLY'
+        amount.inputs[1].default_value=.64
+        links.new(attr.outputs['Fac'],amount.inputs[0])
+        mix=nodes.new('ShaderNodeMixRGB');mix.blend_type='MULTIPLY'
+        links.new(amount.outputs[0],mix.inputs[0])
+        links.new(node.inputs['Base Color'].links[0].from_socket,mix.inputs[1])
+        links.new(cavity.outputs['Color'],mix.inputs[2])
+        links.new(mix.outputs[0],node.inputs['Base Color'])
     # eye material overrides (metahuman.compare_render EYE_SWEEP): sclera/iris/cornea roughness, cornea IOR, cornea
     # Specular IOR Level, iris_/sclera_gain (texture x gain), iris_/sclera_sat (HSV saturation), cornea_shadow, iris_specular (Specular IOR Level), eye_offset_<side>_m, iris_emit / iris_emission_strength / cornea_camera (diagnostics); absent = the authored values.
     eye_mo=dict(request.get('material_overrides') or {})
@@ -1175,6 +1191,9 @@ def run(request):
         for key in ('enamel_tip','tongue_axis'):
             if name+'_'+key in data:
                 attribute=mesh.attributes.new(key,'FLOAT','POINT');attribute.data.foreach_set('value',data[name+'_'+key].astype(np.float32))
+        if name=='skin' and 'auricle_weight' in data:
+            field=mesh.attributes.new('auricle_weight','FLOAT','POINT')
+            field.data.foreach_set('value',data['auricle_weight'])
         if name=='skin' and 'skin_profile_weight' in data:
             field=mesh.attributes.new('skin_profile_weight','FLOAT','POINT')
             field.data.foreach_set('value',data['skin_profile_weight'])

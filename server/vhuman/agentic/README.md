@@ -76,3 +76,26 @@ TMPDIR="$PWD/tmp" OPENBLAS_NUM_THREADS=1 tmp/vhuman-cpu-venv/bin/python -m unitt
     server.vhuman.test_agentic_ear server.vhuman.test_agentic_face_texture \
     server.vhuman.test_agentic_lighting
 ```
+
+## Contour-relative ear detail
+
+Add `--ear-detail --render ear_left --render ear_right` to a scene run.
+Use `--resume` with the same inputs to compare with a previous standard
+render. The gallery keeps the new renders under an `_auricle` suffix.
+
+The static Cycles variant in `auricle/` splits ear edges twice, preserving
+per-corner UVs and the head attachment. It measures the posterior contour
+by elevation in each ear's own frame. A branching antihelix, scapha,
+conchal bowl, tragus and lobule transition follow this contour. Surface
+normals and distance from the root limit deformation to the outward sheet.
+The solver attenuates excessive stretches locally before smoothing and
+rechecking signed triangle area. These tests do not guarantee absence of
+self-intersection.
+
+The separate colour overlay uses the subject's cheek chromaticity to
+correct abnormally cool ear regions. It can change the rendered appearance
+of photographed pixels, including real cool lighting or jewellery. Check
+`auricle/correction.png` and `auricle/report.json` for the affected area.
+The original candidate, confidence maps and rig stay unchanged. Short-range
+ambient occlusion is confined to the ear and evaluated in Cycles. The
+folds and tint are anatomical priors. This variant has no motion bindings.
