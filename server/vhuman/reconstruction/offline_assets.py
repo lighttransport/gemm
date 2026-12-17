@@ -195,6 +195,26 @@ def enamel_tip(positions, triangles, *, upper):
     return factor
 
 
+EYE_JOINTS=(2,3)
+EYE_SOCKET_RADIUS=.025
+
+
+def follow_eye_sockets(joints,full_neutral,full_captured,radius=EYE_SOCKET_RADIUS):
+    """Move the eye joints with the skin around each socket.
+
+    GNM joints are evaluated from the identity only, while full_captured adds the fitted expression
+    offset, which can carry a rigid shift of several centimetres. Eyes placed on the neutral joints
+    then float in front of (or sink behind) the fitted lids. Returns (joints, shift_m per eye joint)."""
+    joints=np.array(joints,np.float64,copy=True);neutral=np.asarray(full_neutral,np.float64)
+    neutral=neutral[0] if neutral.ndim==3 else neutral
+    delta=np.asarray(full_captured,np.float64)-neutral;shift={}
+    for j in EYE_JOINTS:
+        near=np.linalg.norm(neutral-joints[j],axis=1)<radius
+        if near.sum()<20:continue
+        shift[j]=np.median(delta[near],axis=0);joints[j]+=shift[j]
+    return joints,{int(k):v.tolist() for k,v in shift.items()}
+
+
 def prepare(candidate, out, *, accessories='keep', detail_preset='mature',head_fit=None,parsing_model=None,
             include_hair=True,fit_eyes=False,eyes=None,material_overrides=None):
     """eyes: optional eye_personalize output directory (eyes.json [+ iris_plate.npz]); its eye_param_overrides are
@@ -215,6 +235,8 @@ def prepare(candidate, out, *, accessories='keep', detail_preset='mature',head_f
         if 'full_captured' not in z:raise ValueError('offline rendering needs complete GNM anatomy; rebuild candidate')
         full=z['full_captured'][0];tri=z['full_triangles'];uv=z['full_triangle_uvs']
         joints=z['gnm_joint_positions'];component=z['full_component_ids'];names=z['component_names']
+        if 'full_neutral' in z:joints,eye_socket_shift=follow_eye_sockets(joints,z['full_neutral'],full)
+        else:eye_socket_shift=None
         # Optional refined ears: surface-bound vertices replacing native ear faces.
         bound_keys=('dense_captured','dense_triangles','dense_triangle_uvs','bind_ids','bind_weights','bind_offsets','removed_triangles')
         ear=({k:z['ear_'+k] for k in bound_keys} if 'ear_dense_triangles' in z else None)
@@ -576,7 +598,7 @@ def prepare(candidate, out, *, accessories='keep', detail_preset='mature',head_f
         optical_eyes=dict(source='analytic GNM-profile shell, iris annulus and recessed pupil cavity',
             runtime='welded runtime shell (analytic mesh material), coarse iris and pupil, head-bound occlusion cap',
             runtime_reports=runtime_eye_reports,eye_params='eye_params.json',
-            fitting=ocular_reports,head_fit_source=str(fit_path.resolve()),head_fit_sha256=sha256(fit_path),
+            fitting=ocular_reports,eye_socket_shift_m=eye_socket_shift,head_fit_source=str(fit_path.resolve()),head_fit_sha256=sha256(fit_path),
             personalization=None if eye_personalization is None else dict(source=str(eyes.resolve()),status=eye_personalization.get('status'),
                 plate=eye_personalization.get('plate'),plate_sha256=sha256(eyes/eye_personalization['plate']) if eye_personalization.get('plate') else None,
                 sclera=eye_personalization.get('sclera'),overrides=eye_personalization.get('eye_param_overrides')),
