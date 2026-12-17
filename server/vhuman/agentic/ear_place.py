@@ -187,7 +187,7 @@ def _normal_map(path, cam, sigma):
 
 def fit_side(h, prior, name, obs, masks, *, modes=8, steps=150, lam=1., tr_w=.005, pen_w=.05, rot_w=1., q_w=0., relief=0.,
              normals=None, n_w=0., n_sigma=3., init=None, cov_trim=0., root_move=False, root_tr_mm=3., scale_w=1., aniso=False, protrude=False,
-             protrude_max_deg=30., log=print):
+             protrude_max_deg=30., border_aware=False, log=print):
     import torch
     import scipy.ndimage as nd
     st = side_setup(h, prior, name)
@@ -280,6 +280,9 @@ def fit_side(h, prior, name, obs, masks, *, modes=8, steps=150, lam=1., tr_w=.00
         outside = torch.tensor(nd.distance_transform_edt(~mask), dtype=dt)
         m8 = mask.astype(np.uint8)
         edge = np.argwhere(m8-nd.binary_erosion(m8) > 0)[:, ::-1].astype(float)
+        if border_aware:   # the frame edge of a cropped ear is not ear outline
+            Hm, Wm = mask.shape
+            edge = edge[(edge[:, 0] > 3) & (edge[:, 0] < Wm-4) & (edge[:, 1] > 3) & (edge[:, 1] < Hm-4)]
         edge = torch.tensor(edge[np.linspace(0, len(edge)-1, min(600, len(edge))).astype(int)], dtype=dt)
         scale = float(np.sqrt(mask.sum()))
         nmap = None
@@ -367,6 +370,10 @@ def fit_side(h, prior, name, obs, masks, *, modes=8, steps=150, lam=1., tr_w=.00
                 continue
             q = xy[vis]
             H, W = v['out'].shape
+            if border_aware:   # beyond the frame the ear is unobserved, not outside the mask
+                q = q[(q[:, 0] > 2) & (q[:, 0] < W-3) & (q[:, 1] > 2) & (q[:, 1] < H-3)]
+                if len(q) < 20:
+                    continue
             g = torch.stack([q[:, 0]/(W-1)*2-1, q[:, 1]/(H-1)*2-1], -1)[None, None]
             inside = torch.nn.functional.grid_sample(v['out'][None, None], g, align_corners=True)[0, 0, 0]
             d_in = torch.nn.functional.smooth_l1_loss(inside/v['scale'], torch.zeros_like(inside), beta=.02)
@@ -510,6 +517,7 @@ def main():
     ap.add_argument('--lam', type=float, default=1.)
     ap.add_argument('--cov-trim', type=float, default=0.)
     ap.add_argument('--min-yaw', type=float, default=28.)
+    ap.add_argument('--border-aware', action='store_true')
     ap.add_argument('--root-move', action='store_true')
     ap.add_argument('--scale-weight', type=float, default=1.)
     ap.add_argument('--aniso', action='store_true')
@@ -541,7 +549,7 @@ def main():
                               normals=a.normals, n_w=a.normal_weight, n_sigma=a.normal_sigma, rot_w=a.rot_weight,
                               lam=a.lam, init=init, cov_trim=a.cov_trim,
                               root_move=a.root_move, root_tr_mm=a.root_tr_mm, scale_w=a.scale_weight, aniso=a.aniso,
-                              protrude=a.protrude, protrude_max_deg=a.protrude_max)
+                              protrude=a.protrude, protrude_max_deg=a.protrude_max, border_aware=a.border_aware)
             rep[name] = r
             if res is not None:
                 pos[res[0]] = res[1]
@@ -790,19 +798,21 @@ def bake_calibrated(out, fixture, reg, *, res=1024, roles=('train',), min_yaw=28
     return report
 
 
-BV2 = dict(band=.012, smooth=30., quality=10., modes=8, steps=150, feather=.004, prior_feather=.004, delight=1.)
+BV2 = dict(band=.012, smooth=30., quality=10., modes=8, steps=150, feather=.004, prior_feather=.004, delight=1.,
+           border_aware=True)
 P1A = dict(BV2, normal_weight=.5, normal_sigma=3.)   # bv2 + Sapiens normal-map term (used when a normals cache exists)
 
 
 def fit_both(h, prior, fixture, masks, *, modes=8, steps=150, quality=10., normals=None, normal_weight=0.,
-             normal_sigma=3., log=print):
+             normal_sigma=3., border_aware=False, log=print):
     """Fit both ears; returns (positions over all dense vertices, unfitted base, per-side reports)."""
     pos0 = h['topo']['base'].copy(); pos = pos0.copy(); rep = {}
     for name in ('left', 'right'):
         k = h['topo']['sides'][name]['new']
         sign = 1 if h['topo']['base'][k][:, 0].mean() > 0 else -1   # +yaw cameras see subject-left (+x)
         res, r = fit_side(h, prior, name, observations(fixture, sign, masks), masks, modes=modes, steps=steps,
-                          q_w=quality, normals=normals, n_w=normal_weight, n_sigma=normal_sigma, log=log)
+                          q_w=quality, normals=normals, n_w=normal_weight, n_sigma=normal_sigma,
+                          border_aware=border_aware, log=log)
         rep[name] = r
         if res is not None:
             pos[res[0]] = res[1]
@@ -832,7 +842,8 @@ def calibrated(root, fixture_path, out, *, masks_dir=None, normals_dir=None, bak
         pos, pos0, fits = fit_both(h, prior, fixture, masks, modes=settings['modes'], steps=settings['steps'],
                                    quality=settings['quality'], normals=normals_dir,
                                    normal_weight=settings.get('normal_weight', 0.) if normals_dir else 0.,
-                                   normal_sigma=settings.get('normal_sigma', 3.), log=log)
+                                   normal_sigma=settings.get('normal_sigma', 3.),
+                                   border_aware=settings.get('border_aware', False), log=log)
         holdout = [v for v in fixture['views'] if v.get('role') == 'holdout']
         scores = dict(before=score(fixture, h, pos0, masks), after=score(fixture, h, pos, masks)) if holdout else {}
     np.savez_compressed(out/'ear_place.npz', positions=pos, base=pos0, band_m=h['band_m'])
@@ -900,7 +911,8 @@ def prior_only(root, out, *, settings=PRIOR_SINGLE, prior_path=None, masks_dir=N
                 sign = 1 if h['topo']['base'][k][:, 0].mean() > 0 else -1
                 res, r = fit_side(h, prior, name, observations(fixture, sign, masks, min_yaw=0.), masks,
                                   modes=settings['modes'], steps=settings['steps'], q_w=settings['quality'],
-                                  tr_w=settings.get('tr_w', .005), log=log)
+                                  tr_w=settings.get('tr_w', .005), border_aware=settings.get('border_aware', False),
+                                  log=log)
                 if res is not None:
                     pos[res[0]] = res[1]; fits[name] = r
     for name in ('left', 'right'):

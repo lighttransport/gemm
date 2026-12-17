@@ -264,3 +264,13 @@ map, ear colour, ear atlases and cavity shading change together with no seam. Re
 Multiface E057: green axis +0.45 (population p10..p90 -0.31..+0.02) -> -0.15, gain (1.65, 0.79, 1.65).
 Textures on disk are unchanged; regenerate the population target with
 `python -m server.vhuman.agentic.white_balance --mh /mnt/nvme01/data/vhuman-mh/v1/samples`.
+
+## Border-aware silhouettes and a second capture
+
+Most +-29..74 deg Multiface cameras crop the ear at the frame (450-1190 mask pixels on the border). The silhouette loss
+now ignores mask edge points on the frame and vertices projecting beyond it (`border_aware`, default in `BV2`), since
+there the ear is unobserved rather than outside the mask. Held-out IoU: E057 0.551/0.797 -> 0.558/0.802, E061
+(frame 023389, same subject) 0.451/0.710 -> 0.463/0.737. E061 end to end (`tmp/mf-demo2`): existing ears 0.28/0.58 ->
+calibrated 0.45/0.71, white-balance gain 1.64/0.79/1.64 (E057: 1.65/0.79/1.65). The left ear's centre offset stays
+the largest error on both captures (44 and 61 px), so it is systematic and not explained by frame clipping.
+Stage keys: ear_calibrated_v3, ear_prior_v4_sam3.

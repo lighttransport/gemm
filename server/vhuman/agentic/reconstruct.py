@@ -185,13 +185,13 @@ def execute(a, root, config):
                 fusion = root/key
         if a.ear_prior:
             from .ear_place import prior_only
-            key = 'ear_prior_v3_sam3' if a.ear_masks else 'ear_prior_v1'
+            key = 'ear_prior_v4_sam3' if a.ear_masks else 'ear_prior_v1'
             stage(key, lambda out: prior_only(root, out, masks_dir=a.ear_masks))
             fusion = root/key
         if a.ear_calibrated:
             from .ear_fusion import fingerprint
             from .ear_place import calibrated
-            key = f'ear_calibrated_v2_{"bake" if a.ear_bake else "geo"}_{fingerprint(a.ear_calibrated)}'
+            key = f'ear_calibrated_v3_{"bake" if a.ear_bake else "geo"}_{fingerprint(a.ear_calibrated)}'
             if a.ear_masks:
                 key += '_sam3'
             if a.ear_normals:
