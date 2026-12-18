@@ -919,7 +919,7 @@ def prior_only(root, out, *, settings=PRIOR_SINGLE, prior_path=None, masks_dir=N
         if name in fits:
             continue
         other = fits.get('right' if name == 'left' else 'left')
-        if other is not None:
+        if other is not None and 'rot' in other:   # mirror only a real fit, never a prior-mean fallback
             rx, ry, rz = other['rot']; tx, ty, tz = other['tr']
             motion = dict(rot=[rx, -ry, -rz], tr=[-tx, ty, tz], scale=other['scale'])
             k, p = _apply_motion(h, prior, name, motion)

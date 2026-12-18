@@ -293,3 +293,22 @@ the `_delight` bake: without shadows the albedo absorbs crevice shadows (corr wi
 it over-compensates (-0.23, no interreflection). Albedo log-luminance std stays 0.55-0.70 either way: after fitting,
 training views still disagree ~35% in colour at the same surface point. The bottleneck is per-view ear registration
 (ear centres 10-40 px off in held-out views), not the shading model; resume Stage 3 after sub-mm ear alignment.
+
+## 3D ground-truth ear benchmark (`ear_bench.py`, plan Stage A)
+
+`python -m server.vhuman.agentic.ear_bench --ids ...` (env `VHUMAN_MH_MODELS`): MetaHuman subjects held out from the
+ear prior that have studio renders (11 of 49). Fit on front/+-40/ear close-ups, hold out +-90; truth = MH head surface
+within 3 mm of the dense-ear binding. Metrics per ear in mm: acc = ours->truth, comp = truth->ours, normal = median
+angle at the closest truth point, shape_* = after per-ear rigid ICP (placement removed); IoU on the +-90 views; flips
+over the whole head. Renders are synthetic; `mh_000085` fails in the GNM head fit (unsafe deformation) and is excluded.
+
+Baseline, mean over mh_000000/001/002/031/258 and both ears:
+
+| method | acc | acc95 | comp | normal deg | shape acc | shape comp | IoU | flips |
+|---|---|---|---|---|---|---|---|---|
+| GNM ear | 3.45 | 8.78 | 4.53 | 48.0 | 1.52 | 1.98 | 0.566 | 0 |
+| `--ear-prior` (front only) | 2.89 | 7.02 | 4.38 | 41.1 | 0.97 | 1.56 | 0.576 | 1.2 |
+| `--ear-calibrated` | 2.62 | 5.59 | 3.77 | 35.4 | 1.01 | 1.63 | 0.765 | 34.4 |
+
+The calibrated fit wins on placement (acc, normals, IoU) but its shape after ICP is no better than the unfitted prior
+mean: the 8 fitted modes move placement, not ear shape. mh_000002's left ear gets worse (4.19 -> 4.68 mm).
