@@ -312,3 +312,26 @@ Baseline, mean over mh_000000/001/002/031/258 and both ears:
 
 The calibrated fit wins on placement (acc, normals, IoU) but its shape after ICP is no better than the unfitted prior
 mean: the 8 fitted modes move placement, not ear shape. mh_000002's left ear gets worse (4.19 -> 4.68 mm).
+
+## GNM v4 and GMR v4 (2026-12-18)
+
+`google/gnm-v4` (rev `e79c1933`, `/mnt/nvme02/models/vhuman-rig-models/gnm-v4/gnm_head.npz`) is byte-identical to the
+pinned v3 data in every array (template, identity/expression bases, joints, skinning, pose correctives, topology, UVs,
+groups); only `version` changes 3.0 -> 4.0. No version switch or derived-asset rebuild is needed: GMR v4 parameters
+apply to the existing model directly.
+
+`google/gmr-v4` (rev `d035e287`, TFLite ViT-L, `/mnt/nvme01/models/gmr-v4/`) predicts GNM identity/expression/
+rotations/camera translation from one face crop. Runner: `reconstruction/gmr_predict.py` in `tmp/gmr-venv`
+(`google-gnm[predict]` at GitHub `78458582`); ~8 s/image on CPU. Face box from our MediaPipe anchors, intrinsics from
+the calibrated camera (`inference_with_camera_to_image`).
+
+MetaHuman held-out subjects (same 5 as the ear benchmark), shape after similarity alignment to the truth (GMR is
+pre-aligned to the registered reconstruction by vertex correspondence, then ICP on the face), mean mm:
+
+| | face mean | face p95 | whole skin | GNM ears L / R |
+|---|---|---|---|---|
+| current pipeline (Pixal3D + landmark fit) | 1.27 | 3.16 | 3.50 | 2.88 / 2.79 |
+| GMR v4 alone (front image, no fitting) | 0.87 | 1.81 | 4.05 | 1.98 / 1.80 |
+
+GMR is better on the face and ears, worse on the unseen back of the head; its raw camera depth is ~4-5 cm too far
+(single-image scale ambiguity), so it needs registration like the pipeline output. Next: use it to initialise the fit.
