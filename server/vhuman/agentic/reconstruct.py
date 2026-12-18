@@ -66,8 +66,9 @@ def main(argv=None):
     p.add_argument('--profile', choices=['8gb'], default='8gb')
     p.add_argument('--quality', choices=['preview', 'high'], default='high')
     p.add_argument('--mask', choices=['auto', 'strict_skin'], default='auto')
-    p.add_argument('--head-init', choices=['surface', 'gmr'], default='surface',
-                   help='gmr: start the head fit from Google GMR v4 identity/expression (tmp/gmr-venv)')
+    p.add_argument('--head-init', choices=['auto', 'surface', 'gmr'], default='auto',
+                   help='gmr: start the head fit from Google GMR v4 identity/expression (tmp/gmr-venv); '
+                        'auto: gmr unless --ear-calibrated, or when GMR is not installed')
     p.add_argument('--resume', action='store_true')
     p.add_argument('--stage', choices=["geometry", "eyes", "skin", "sides", "scene"], default="scene")
     from ..reconstruction.render_cameras import CAMERAS
@@ -84,13 +85,19 @@ def main(argv=None):
     p.add_argument('--white-balance', choices=['none', 'skin-prior'], default='none',
                    help='skin-prior: remove a green/magenta camera cast with one gain on the skin material '
                         '(MetaHuman skin-albedo population; renders only)')
-    p.add_argument('--ear-prior', action='store_true', help='single-portrait: replace the GNM ear by the MetaHuman-prior '
+    p.add_argument('--ear-prior', action=argparse.BooleanOptionalAction, default=None, help='default on without side views; ' 'single-portrait: replace the GNM ear by the MetaHuman-prior '
                    'dense ear (no calibrated views; clean anatomy, uncalibrated placement)')
     p.add_argument('--ear-normals', type=Path, help='Sapiens ear normal cache from sapiens_normals.py (adds a normal-map term)')
     p.add_argument('--ear-bake', action='store_true', help='bake ear colour atlases from the calibrated photos')
     p.add_argument('--device', choices=['cpu', 'hip', 'cuda'], default='cpu')
     p.add_argument('--vram-budget-gib', type=float, default=7.2)
     a = p.parse_args(argv)
+    side_views = bool(a.ear_calibrated or a.ear_views or a.generate_sides)
+    if a.ear_prior is None:
+        a.ear_prior = not side_views
+    if a.head_init == 'auto':
+        from ..reconstruction.gmr_predict import available
+        a.head_init = 'gmr' if not a.ear_calibrated and available() else 'surface'
     a.ear_detail = bool(a.ear_detail or a.generate_sides or a.ear_views or a.ear_calibrated or a.ear_prior)
     if a.ear_prior and (a.ear_calibrated or a.ear_views or a.generate_sides):
         p.error('--ear-prior is the no-side-view path; drop it with --ear-calibrated/--ear-views/--generate-sides')

@@ -355,5 +355,6 @@ MetaHuman benchmark, same 5 subjects (`ear_bench --head-init gmr`, out `tmp/ear_
 
 Head shape after similarity alignment: face 1.27 -> 0.87 mm (p95 3.16 -> 1.89), whole skin 3.50 -> 3.52 mm.
 Multiface E057 held-out ears (calibrated): IoU 0.558/0.802 -> 0.528/0.823; the GNM ear before placement improves
-0.38/0.64 -> 0.45/0.76. Kept opt-in because the calibrated path does not improve on accuracy; it is the better choice
-for single-portrait (`--ear-prior`) runs.
+0.38/0.64 -> 0.45/0.76. Default (2026-12-18): portrait runs without side views use `--head-init gmr` plus the prior ear (`--ear-prior`
+is now on unless side views are given; `--no-ear-prior` turns it off). `--ear-calibrated` runs keep the surface
+init. Without `tmp/gmr-venv` or the GMR weights, `auto` falls back to the surface init.

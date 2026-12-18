@@ -27,6 +27,11 @@ GNM_FILE = Path(os.environ.get('VHUMAN_GNM_V4', '/mnt/nvme02/models/vhuman-rig-m
 GMR_PYTHON = Path(os.environ.get('VHUMAN_GMR_PYTHON', Path(__file__).resolve().parents[3]/'tmp'/'gmr-venv'/'bin'/'python'))
 
 
+def available():
+    """GMR venv and weights present (the default portrait path falls back to the surface init otherwise)."""
+    return GMR_PYTHON.exists() and (GMR_DIR/'model.tflite').exists() and GNM_FILE.exists()
+
+
 def face_box(view):
     """Tight face box from the observation's MediaPipe anchors (xy pixels)."""
     pts = np.array([a['xy'] for k, a in view.get('anchors', {}).items() if k.startswith('mp_')], float)

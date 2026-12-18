@@ -53,9 +53,27 @@ class CalibratedArgsTest(unittest.TestCase):
                 reconstruct.main(['--front', 'x.png', '--out', d, *extra])
 
     def test_masks_and_bake_need_fixture(self):
-        self.check('--ear-masks', 'm')
+        self.check('--ear-masks', 'm', '--no-ear-prior')
         self.check('--ear-bake')
         self.check('--ear-prior', '--ear-bake')
+
+    def parsed(self, *extra, gmr=True):
+        import tempfile
+        from unittest import mock
+        from server.vhuman.agentic import reconstruct
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(reconstruct, 'execute') as ex, \
+                mock.patch('server.vhuman.reconstruction.gmr_predict.available', return_value=gmr), \
+                mock.patch.object(reconstruct.observations, 'sha256', return_value='0'):
+            reconstruct.main(['--front', 'x.png', '--out', d+'/o', *extra])
+        return ex.call_args[0][0]
+
+    def test_portrait_defaults_to_gmr_and_prior_ear(self):
+        a = self.parsed()
+        self.assertEqual((a.head_init, a.ear_prior), ('gmr', True))
+        self.assertEqual(self.parsed(gmr=False).head_init, 'surface')
+        a = self.parsed('--ear-calibrated', 'f.json')
+        self.assertEqual((a.head_init, a.ear_prior), ('surface', False))
+        self.assertFalse(self.parsed('--no-ear-prior').ear_prior)
 
     def test_fixture_excludes_other_ear_inputs(self):
         self.check('--ear-calibrated', 'f.json', '--ear-views', 'v.json')
