@@ -137,7 +137,7 @@ def _run(cmd, log):
                        env=dict(os.environ, PYTHONPATH=str(REPO), TMPDIR=str(REPO/'tmp')))
 
 
-def run_subject(sample_id, root, *, cpu_python, sam3_python, render=False, log=print):
+def run_subject(sample_id, root, *, cpu_python, sam3_python, render=False, log=print, head_init='surface'):
     from . import ear_eval as E, ear_place as EP
     from ..face_parsing import FaceParser
     root = Path(root); root.mkdir(parents=True, exist_ok=True)
@@ -147,7 +147,8 @@ def run_subject(sample_id, root, *, cpu_python, sam3_python, render=False, log=p
         _run([sam3_python, 'server/vhuman/agentic/sam3_ears.py', '--fixture', str(fx_path), '--out', str(root/'sam3')], logf)
     recon = root/'recon'
     cmd = [cpu_python, '-m', 'server.vhuman.agentic.reconstruct', '--front', str(root/'fixture/front.png'),
-           '--out', str(recon), '--quality', 'preview', '--resume', '--ear-calibrated', str(fx_path), '--ear-masks', str(root/'sam3')]
+           '--out', str(recon), '--quality', 'preview', '--resume', '--ear-calibrated', str(fx_path), '--ear-masks', str(root/'sam3'),
+           '--head-init', head_init]
     if render:
         cmd += ['--render', 'ear_left', '--render', 'ear_right']
     _run(cmd, logf)
@@ -209,6 +210,7 @@ def main():
     ap.add_argument('--subjects', type=int, default=5)
     ap.add_argument('--ids', nargs='*')
     ap.add_argument('--render', action='store_true')
+    ap.add_argument('--head-init', choices=['surface', 'gmr'], default='surface')
     ap.add_argument('--cpu-python', default=str(REPO/'tmp/vhuman-cpu-venv/bin/python'))
     ap.add_argument('--sam3-python', default=str(REPO/'tmp/sam3-venv/bin/python'))
     a = ap.parse_args()
@@ -216,7 +218,7 @@ def main():
     results, failed = [], []
     for sid in ids:
         try:
-            results.append(run_subject(sid, a.out/sid, cpu_python=a.cpu_python, sam3_python=a.sam3_python, render=a.render))
+            results.append(run_subject(sid, a.out/sid, cpu_python=a.cpu_python, sam3_python=a.sam3_python, render=a.render, head_init=a.head_init))
         except Exception as e:   # keep going; the table reports what finished
             import traceback
             traceback.print_exc()

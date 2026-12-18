@@ -24,6 +24,44 @@ GMR_DIR = Path(os.environ.get('VHUMAN_GMR_DIR', '/mnt/nvme01/models/gmr-v4/v4_0/
 GNM_FILE = Path(os.environ.get('VHUMAN_GNM_V4', '/mnt/nvme02/models/vhuman-rig-models/gnm-v4/gnm_head.npz'))
 
 
+GMR_PYTHON = Path(os.environ.get('VHUMAN_GMR_PYTHON', Path(__file__).resolve().parents[3]/'tmp'/'gmr-venv'/'bin'/'python'))
+
+
+def face_box(view):
+    """Tight face box from the observation's MediaPipe anchors (xy pixels)."""
+    pts = np.array([a['xy'] for k, a in view.get('anchors', {}).items() if k.startswith('mp_')], float)
+    if len(pts) < 30: raise ValueError('GMR needs MediaPipe face anchors')
+    return [*pts.min(0), *pts.max(0)]
+
+
+def intrinsics(camera):
+    """OpenCV K from a vhuman Camera dict (same pixel convention: x right, y down)."""
+    fy = camera.get('focal_y') or camera['focal']
+    return [[camera['focal'], camera.get('skew') or 0., camera['cx']], [0., fy, camera['cy']], [0., 0., 1.]]
+
+
+def head_prior(view, image, out):
+    """Run GMR in its own venv and return {'identity', 'expression', ...} (cached in out/gmr.json)."""
+    import subprocess
+    out = Path(out)
+    if not (out/'gmr.json').exists():
+        cmd = [str(GMR_PYTHON), str(Path(__file__).resolve()), '--image', str(image), '--out', str(out),
+               '--box', *map(str, face_box(view)), '--K', json.dumps(intrinsics(view['camera']))]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode: raise RuntimeError(f'GMR failed: {r.stderr[-2000:]}')
+    return load_prior(out/'gmr.json')
+
+
+def load_prior(path):
+    doc = json.loads(Path(path).read_text())
+    if doc.get('schema') != 'vhuman.gmr.v1': raise ValueError('not a GMR prediction')
+    identity, expression = np.asarray(doc['identity'], np.float32), np.asarray(doc['expression'], np.float32)
+    if identity.shape != (253,) or expression.shape != (383,) or not (np.isfinite(identity).all() and np.isfinite(expression).all()):
+        raise ValueError('GMR prediction has the wrong GNM dimensions')
+    return dict(identity=np.clip(identity, -3, 3), expression=np.clip(expression, -3, 3), source=str(path),
+                model_sha256=doc['model']['sha256'])
+
+
 def sha256(path):
     with open(path, 'rb') as f:
         return hashlib.file_digest(f, 'sha256').hexdigest()

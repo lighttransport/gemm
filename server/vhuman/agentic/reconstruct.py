@@ -19,7 +19,7 @@ from ..rig.common import load_subject
 def geometry(a, out):
     pipeline.direct_seed(Path(a.front), out, 'gnm_v3')
     options = dict(res=256, texture_res=a.res, iterations=a.iterations,
-                   threads=4, occlusion_mode=a.mask, protect_front=False)
+                   threads=4, occlusion_mode=a.mask, protect_front=False, head_init=a.head_init)
     pipeline.run(out, run_id='front', **options)
     records = []
     if a.view:
@@ -66,6 +66,8 @@ def main(argv=None):
     p.add_argument('--profile', choices=['8gb'], default='8gb')
     p.add_argument('--quality', choices=['preview', 'high'], default='high')
     p.add_argument('--mask', choices=['auto', 'strict_skin'], default='auto')
+    p.add_argument('--head-init', choices=['surface', 'gmr'], default='surface',
+                   help='gmr: start the head fit from Google GMR v4 identity/expression (tmp/gmr-venv)')
     p.add_argument('--resume', action='store_true')
     p.add_argument('--stage', choices=["geometry", "eyes", "skin", "sides", "scene"], default="scene")
     from ..reconstruction.render_cameras import CAMERAS
@@ -104,6 +106,7 @@ def main(argv=None):
     if len(a.view) > 15:
         p.error('at most 15 additional views')
     config = dict(schema=3, mask=a.mask, quality=a.quality, backend='cpu',
+                  **({'head_init': 'gmr'} if a.head_init == 'gmr' else {}),
                   inputs=[(str(Path(f).resolve()), observations.sha256(f))
                           for f in [a.front, *a.view, *a.eye_closeup]], views=len(a.view),
                   weights=dict(gnm=[GNM_REVISION, GNM_SHA256, 'Apache-2.0'],

@@ -335,3 +335,25 @@ pre-aligned to the registered reconstruction by vertex correspondence, then ICP 
 
 GMR is better on the face and ears, worse on the unseen back of the head; its raw camera depth is ~4-5 cm too far
 (single-image scale ambiguity), so it needs registration like the pipeline output. Next: use it to initialise the fit.
+
+### GMR as the head-fit initialiser (`--head-init gmr`)
+
+`pipeline.run(head_init='gmr')` runs GMR on the front view (MediaPipe box, observation camera intrinsics; cached in
+`reconstruction/<run>/gmr/`) and `fitting.fit_staged` starts the full GNM solve from GMR identity/expression instead
+of the linear surface fit's; pose still comes from the linear fit and every quality gate is unchanged. Opt-in.
+
+MetaHuman benchmark, same 5 subjects (`ear_bench --head-init gmr`, out `tmp/ear_bench_gmr`):
+
+| ear method | head init | acc | acc95 | comp | normal | shape acc/comp | IoU | flips |
+|---|---|---|---|---|---|---|---|---|
+| GNM ear | surface | 3.45 | 8.78 | 4.53 | 48.0 | 1.52/1.98 | 0.566 | 0 |
+| GNM ear | gmr | 2.55 | 5.64 | 3.62 | 36.1 | 1.36/1.93 | 0.756 | 0 |
+| prior ear | surface | 2.89 | 7.02 | 4.38 | 41.1 | 0.97/1.56 | 0.576 | 1.2 |
+| prior ear | gmr | **2.47** | 5.68 | **3.00** | 37.8 | **0.76/0.97** | 0.763 | 0 |
+| calibrated | surface | 2.62 | 5.59 | 3.77 | 35.4 | 1.01/1.63 | 0.765 | 34.4 |
+| calibrated | gmr | 2.74 | 5.94 | 3.39 | 36.2 | 1.07/1.41 | **0.841** | 11.2 |
+
+Head shape after similarity alignment: face 1.27 -> 0.87 mm (p95 3.16 -> 1.89), whole skin 3.50 -> 3.52 mm.
+Multiface E057 held-out ears (calibrated): IoU 0.558/0.802 -> 0.528/0.823; the GNM ear before placement improves
+0.38/0.64 -> 0.45/0.76. Kept opt-in because the calibrated path does not improve on accuracy; it is the better choice
+for single-portrait (`--ear-prior`) runs.

@@ -90,7 +90,7 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
         res=512, iterations=400, build_rig=False, rig_iters=80, depth_installation=None,
         gaussian_count=0, run_id=None, roughness=.55, f0=.028, detail_um=0., spatial_materials=False, auto_exclusions=False,
         occlusion_mode='manual', texture_res=None, input_provenance=None, fit_seed=None,
-        fixed_pose_views=(), protect_front=False, front_gate=None, threads=16, texture_images=None):
+        fixed_pose_views=(), protect_front=False, front_gate=None, threads=16, texture_images=None, head_init='surface'):
     """texture_images: optional {requested_yaw_deg(str): image path} of delit copies used ONLY for texture baking;
     landmarks, cameras and geometry keep the original photographs (stage 2a of the quality study)."""
     folder = Path(folder)
@@ -127,6 +127,13 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
                     raise ValueError('additional views require calibrated H-frame cameras')
                 v['camera'] = pixal_camera(subject).as_dict()
             cams.append(Camera.from_dict(v['camera']))
+        head_prior = None
+        if head_init == 'gmr':
+            from .gmr_predict import head_prior as gmr_prior
+            view = doc['views'][0]
+            head_prior = gmr_prior(view, Path(view['image_path']).resolve(), staging/'gmr')
+        elif head_init != 'surface':
+            raise ValueError('head_init must be surface or gmr')
         parsing_reports = []
         if occlusion_mode in ('auto','strict_skin'):
             from ..face_parsing import FaceParser
@@ -138,7 +145,7 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
         report = dict(status='geometry held at surface initialization')
         if profile in ('geometry','full'):
             neutral,captured,cams,report = fitting.fit_staged(src,initial,doc['views'],scale=scale,rotation=rotation,iterations=iterations,threads=threads,
-                surface_prior=(subject.positions,subject.normals), seed=fit_seed, fixed_pose_views=fixed_pose_views)
+                surface_prior=(subject.positions,subject.normals), seed=fit_seed, fixed_pose_views=fixed_pose_views, head_prior=head_prior)
         if front_gate:
             from .multiview import check_front
             report['front_consistency'] = check_front(captured[0], cams[0], doc['views'][0], front_gate)

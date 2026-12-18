@@ -306,6 +306,9 @@ def fit_staged_linear(source, initial, views, **kwargs):
 def fit_staged(source, initial, views, **kwargs):
     """Keep the frozen linear baseline unless full GNM improves held-out anatomy."""
     threads=kwargs.pop('threads',16)
+    head_prior=kwargs.pop('head_prior',None)
+    if head_prior is not None and getattr(source, 'name', None) != 'gnm_v3':
+        raise ValueError('a GMR head prior needs the GNM face model')
     if getattr(source, 'name', None) != 'gnm_v3':
         return fit_staged_linear(source, initial, views, **kwargs)
     if sum(sum(name.startswith('mp_') for name in view.get('anchors',{})) for view in views)<30:
@@ -333,6 +336,10 @@ def fit_staged(source, initial, views, **kwargs):
     beta[:len(coefficients)] = coefficients
     expression = np.zeros((len(views), model.expression_dim), np.float32)
     expression[:, old.get('expression_modes', [])] = old.get('expression_coefficients', [])
+    if head_prior is not None:
+        # Learned regressor (GMR) identity/expression replace the linear fit's; the linear fit keeps the pose.
+        beta = np.asarray(head_prior['identity'], np.float32).copy()
+        expression[:] = np.asarray(head_prior['expression'], np.float32)
     alignment = np.asarray(kwargs.get('rotation', np.eye(3)))
     scale = kwargs.get('scale', 1.)
     offset = initial[0]-scale*(source.vertices[0]@alignment.T)
