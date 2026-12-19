@@ -3560,6 +3560,382 @@ int hip_qimg_set_mod_vectors(hip_qimg_runner *r, const float *img, const float *
     return 0;
 }
 
+int hip_qimg_dit_step_pair(hip_qimg_runner *r,
+                           const float *img_tokens_a, int n_img,
+                           const float *txt_tokens_a, int n_txt_a,
+                           const float *img_tokens_b, const float *txt_tokens_b, int n_txt_b,
+                           float timestep, float *out_a, float *out_b) {
+    if (!r || !img_tokens_a || !txt_tokens_a || !img_tokens_b || !txt_tokens_b || !out_a || !out_b) return -1;
+    if (!r->use_bf16w) { fprintf(stderr, "hip_qimg: paired CFG needs the streamed BF16/GGUF DiT\n"); return -1; }
+    if (r->skip_mod_load && !r->host_mod) { fprintf(stderr, "hip_qimg: QIMG_HOST_MOD set but no modulation vectors\n"); return -1; }
+    r->step_error = 0;
+    const float *img_in[2] = { img_tokens_a, img_tokens_b };
+    const float *txt_in[2] = { txt_tokens_a, txt_tokens_b };
+    float *outs[2] = { out_a, out_b };
+    int dim = r->dim;
+    int nh = r->n_heads, hd = r->head_dim;
+    int in_ch = r->in_ch, txt_dim = r->txt_dim, mlp_h = r->mlp_h;
+    int txt_sizes[2] = { n_txt_a, n_txt_b };
+    int max_txt = n_txt_a > n_txt_b ? n_txt_a : n_txt_b;
+    int max_total = n_img + max_txt;
+
+    void *d_img[2] = {NULL, NULL}, *d_txt[2] = {NULL, NULL};
+    void *d_scratch1[2] = {NULL, NULL}, *d_scratch2[2] = {NULL, NULL}, *d_scratch3[2] = {NULL, NULL};
+    void *d_q[2] = {NULL, NULL}, *d_k[2] = {NULL, NULL}, *d_v[2] = {NULL, NULL}, *d_attn_out[2] = {NULL, NULL};
+
+    void *d_t_emb = qimg_time_embed(r, timestep);
+    void *d_t_emb0 = r->edit_zero_cond ? qimg_time_embed(r, 0.0f) : NULL;
+
+    size_t max_scratch = (size_t)max_total * dim * sizeof(float);
+    int mlp_chunk = 4096;
+    { const char *e = getenv("QIMG_MLP_CHUNK"); if (e && atoi(e) > 0) mlp_chunk = atoi(e); }
+    int ffn_rows = n_img < mlp_chunk ? n_img : mlp_chunk;
+    if (max_txt > ffn_rows) ffn_rows = max_txt;
+    size_t ffn_scratch = (size_t)ffn_rows * mlp_h * sizeof(float);
+    {
+        size_t need = 0;
+        for (int st = 0; st < 2; st++) {
+            int nt = n_img + txt_sizes[st];
+            need += ((size_t)n_img + (size_t)txt_sizes[st]) * (size_t)dim * sizeof(float);
+            need += 2 * (size_t)nt * (size_t)dim * sizeof(float);
+            need += ffn_scratch + 4 * (size_t)nt * (size_t)dim * sizeof(float);
+        }
+        need += ((size_t)2 + 13) * (size_t)dim * sizeof(float) + (256ULL << 20);
+        size_t free_b = 0, total_b = 0; hipMemGetInfo(&free_b, &total_b);
+        if (free_b < need) {
+            fprintf(stderr, "hip_qimg: paired CFG needs %.0f MB free for the second activation state, only %.0f MB available\n",
+                    need / 1048576.0, free_b / 1048576.0);
+            return -2;
+        }
+    }
+
+    if ((r->use_int4 || r->use_bf16w) && r->use_tiled) {
+        int mt = n_img > max_txt ? n_img : max_txt;
+        size_t xmax = (size_t)ffn_rows * mlp_h; if ((size_t)mt * dim > xmax) xmax = (size_t)mt * dim;
+        if (qimg_tl_reserve(r, xmax, (size_t)128 * mt, 0) != 0) r->step_error = 1;
+    } else if (r->use_int4) {
+        int mt = n_img > max_txt ? n_img : max_txt;
+        if (!r->i4_ldf) { hipMalloc(&r->i4_ldf,(size_t)128*12288*4); hipMalloc(&r->i4_luf,(size_t)18432*128*4); }
+        size_t need_dt=(size_t)128*mt, need_dly=(size_t)mlp_h*mt;
+        if (need_dt > r->i4_dt_cap)  { hipFree(r->i4_dt);  hipMalloc(&r->i4_dt,  need_dt*4);  r->i4_dt_cap=need_dt; }
+        if (need_dly> r->i4_dly_cap) { hipFree(r->i4_dly); hipMalloc(&r->i4_dly, need_dly*4); r->i4_dly_cap=need_dly; }
+    }
+
+    int n_cond = (r->edit_n_seg > 0 && r->edit_zero_cond) ? r->edit_n_cond : n_img;
+    int hp_rope = (int)sqrtf((float)n_img);
+    int wp_rope = n_img / hp_rope;
+    float rope_theta = 10000.0f;
+    int t_dim_rope = 16, h_dim_rope = 56, w_dim_rope = 56;
+
+    for (int st = 0; st < 2; st++) {
+        int n_txt = txt_sizes[st], n_total = n_img + n_txt;
+        hipMalloc(&d_img[st], (size_t)n_img * dim * sizeof(float));
+        hipMalloc(&d_txt[st], (size_t)n_txt * dim * sizeof(float));
+        void *d_img_in = NULL, *d_txt_in = NULL;
+        hipMalloc(&d_img_in, (size_t)n_img * in_ch * sizeof(float));
+        hipMemcpy(d_img_in, img_in[st], (size_t)n_img * in_ch * sizeof(float), hipMemcpyHostToDevice);
+        hipMalloc(&d_txt_in, (size_t)n_txt * txt_dim * sizeof(float));
+        hipMemcpy(d_txt_in, txt_in[st], (size_t)n_txt * txt_dim * sizeof(float), hipMemcpyHostToDevice);
+        op_bf16_trunc(r, d_img_in, n_img * in_ch);
+        op_bf16_trunc(r, d_txt_in, n_txt * txt_dim);
+        if (r->d_txt_norm_w) op_rmsnorm_weighted(r, d_txt_in, r->d_txt_norm_w, n_txt, txt_dim);
+        qimg_set_gemm_context(r, -1, "txt_in");
+        op_wgemm_bf16_auto(r, r->is_fp8_txt_in, d_txt[st], r->d_txt_in_w, d_txt_in, r->d_txt_in_b, dim, txt_dim, n_txt);
+        hipFree(d_txt_in);
+        qimg_set_gemm_context(r, -1, "img_in");
+        op_wgemm_bf16_auto(r, r->is_fp8_img_in, d_img[st], r->d_img_in_w, d_img_in, r->d_img_in_b, dim, in_ch, n_img);
+        hipFree(d_img_in);
+        op_bf16_trunc(r, d_img[st], n_img * dim);
+        op_bf16_trunc(r, d_txt[st], n_txt * dim);
+
+        hipMalloc(&d_scratch1[st], max_scratch);
+        hipMalloc(&d_scratch2[st], max_scratch);
+        hipMalloc(&d_scratch3[st], ffn_scratch);
+        hipMalloc(&d_q[st], (size_t)n_total * dim * sizeof(float));
+        hipMalloc(&d_k[st], (size_t)n_total * dim * sizeof(float));
+        hipMalloc(&d_v[st], (size_t)n_total * dim * sizeof(float));
+        hipMalloc(&d_attn_out[st], (size_t)n_total * dim * sizeof(float));
+    }
+    op_bf16_trunc(r, d_t_emb, dim);
+
+    void *d_t_silu = NULL, *d_img_mod = NULL, *d_txt_mod = NULL;
+    hipMalloc(&d_t_silu, (size_t)dim * sizeof(float));
+    hipMalloc(&d_img_mod, (size_t)6 * dim * sizeof(float));
+    hipMalloc(&d_txt_mod, (size_t)6 * dim * sizeof(float));
+    void *d_img_mod0 = NULL, *d_t_silu0 = NULL;
+    if (n_cond < n_img) { hipMalloc(&d_img_mod0, (size_t)6 * dim * sizeof(float)); hipMalloc(&d_t_silu0, (size_t)dim * sizeof(float)); }
+
+    int qimg_stats = 0;
+    { const char *e = getenv("QIMG_STEP_STATS"); qimg_stats = (e && atoi(e) && r->use_bf16w); }
+    hipEvent_t qimg_e0 = NULL, qimg_e1 = NULL, *qimg_w0 = NULL, *qimg_w1 = NULL;
+    int qimg_nw = 0; float qimg_copy_wait_ms = 0;
+    if (qimg_stats) {
+        hipEventCreateWithFlags(&qimg_e0, 0); hipEventCreate(&qimg_e1);
+        qimg_w0 = (hipEvent_t *)calloc((size_t)r->n_blocks, sizeof(hipEvent_t));
+        qimg_w1 = (hipEvent_t *)calloc((size_t)r->n_blocks, sizeof(hipEvent_t));
+        for (int b = 0; b < r->n_blocks - r->n_preloaded; b++) { hipEventCreate(&qimg_w0[b]); hipEventCreate(&qimg_w1[b]); }
+        hipEventRecord(qimg_e0, NULL);
+    }
+    /* 4. Process all blocks */
+    for (int L = 0; L < r->n_blocks; L++) {
+        if (r->verbose && (L % 10 == 0 || L == r->n_blocks - 1))
+            fprintf(stderr, "\r  hip_qimg: block %d/%d", L + 1, r->n_blocks);
+
+        /* Use preloaded block if available, otherwise stream on-demand. Streamed
+         * blocks reuse a persistent buffer (no per-step malloc/free) and copy
+         * async on the default stream so the host queues ahead instead of
+         * blocking — the dominant denoise overhead (see attention profile note). */
+        qimg_block_gpu blk;
+        int need_free = 0;
+        if (r->use_bf16w) {
+            blk = r->gpu_blocks[L];   /* biases + norms */
+            if (L == 0) qimg_bf16_prefetch(r, r->n_preloaded);
+            if (L < r->n_preloaded) qimg_bf16_bind(r, &blk, r->bf16_res[L], L);
+            else {
+                int s = (L - r->n_preloaded) & 1;
+                if (r->mem_stats_enabled) {   /* measure copy stalls (host-blocking; diagnostics only) */
+                    struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a); hipEventSynchronize(r->stream_copy_done[s]);
+                    clock_gettime(CLOCK_MONOTONIC, &b); r->bf16_wait_ms += (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) * 1e-6; r->bf16_wait_n++;
+                }
+                if (qimg_stats) hipEventRecord(qimg_w0[L - r->n_preloaded], NULL);
+                hipStreamWaitEvent(NULL, r->stream_copy_done[s], 0);
+                if (qimg_stats) { hipEventRecord(qimg_w1[L - r->n_preloaded], NULL); qimg_nw++; }
+                qimg_bf16_bind(r, &blk, r->bf16_slot[s], L);
+                qimg_bf16_prefetch(r, L + 1);
+            }
+        } else if (r->use_int4) {
+            /* INT4: weights live in int4_linears/int4_mod; gpu_blocks[L] holds only the
+             * per-head norm weights (attn_q_w is intentionally NULL). Use it directly —
+             * never stream (the int4 checkpoint has no fp8/bf16 QKV to stream). */
+            blk = r->gpu_blocks[L];
+        } else if (L < r->n_preloaded && r->gpu_blocks[L].attn_q_w) {
+            blk = r->gpu_blocks[L];
+        } else if (r->use_block_stream_db) {
+            qimg_load_block_s(r, L, &r->stream_blk[0], 0);
+            blk = r->stream_blk[0];
+        } else {
+            memset(&blk, 0, sizeof(blk));
+            qimg_load_block(r, L, &blk);
+            need_free = 1;
+        }
+
+        /* Image modulation: SiLU(t_emb) → Linear → 6×dim */
+        hipMemcpyAsync(d_t_silu, d_t_emb, (size_t)dim * sizeof(float),
+                       hipMemcpyDeviceToDevice, NULL);
+        op_silu(r, d_t_silu, dim);
+
+        /* Calibration: modulation input (d_t_silu, shared by img_mod/txt_mod) per-channel abs-max. */
+        if (r->calib_dump_path && r->fn_calib_amax && L >= 0 && L < 64) {
+            if (!r->calib_tsilu[L] && hipMalloc(&r->calib_tsilu[L], (size_t)dim * 4) == hipSuccess)
+                hipMemset(r->calib_tsilu[L], 0, (size_t)dim * 4);
+            if (r->calib_tsilu[L]) {
+                int one = 1;
+                void *ca[] = {&r->calib_tsilu[L], &d_t_silu, &one, &dim};
+                hipModuleLaunchKernel(r->fn_calib_amax, (unsigned)((dim + 255) / 256), 1, 1, 256, 1, 1, 0, NULL, ca, NULL);
+            }
+        }
+
+        if (r->host_mod) {   /* host-computed modulation vectors for this block */
+            size_t o = (size_t)L * 6 * dim;
+            hipMemcpyAsync(d_img_mod, r->d_hmod_img + o, (size_t)6 * dim * sizeof(float), hipMemcpyDeviceToDevice, NULL);
+            hipMemcpyAsync(d_txt_mod, r->d_hmod_txt + o, (size_t)6 * dim * sizeof(float), hipMemcpyDeviceToDevice, NULL);
+            if (d_img_mod0)
+                hipMemcpyAsync(d_img_mod0, (r->host_mod_img0 ? r->d_hmod_img0 : r->d_hmod_img) + o,
+                               (size_t)6 * dim * sizeof(float), hipMemcpyDeviceToDevice, NULL);
+        } else {
+        qimg_set_gemm_context(r, L, "img_mod");
+        if (r->use_int4) op_int4_linear(r, d_img_mod, d_t_silu, &r->int4_mod[2*L], 1);
+        else if (r->use_int8 && r->i8_ws) op_gemm_int8(r, d_img_mod, blk.img_mod_w,
+            r->i8_ws[(size_t)L*QIMG_I8_PER_BLOCK+12], r->use_int8_smooth ? r->i8_sm[(size_t)L*QIMG_I8_PER_BLOCK+12] : NULL,
+            d_t_silu, blk.img_mod_b, 6 * dim, dim, 1);
+        else op_wgemm_bf16(r, d_img_mod, blk.img_mod_w, d_t_silu, blk.img_mod_b, 6 * dim, dim, 1);
+        if (d_img_mod0) {
+            hipMemcpyAsync(d_t_silu0, d_t_emb0, (size_t)dim * sizeof(float), hipMemcpyDeviceToDevice, NULL);
+            op_silu(r, d_t_silu0, dim);
+            if (r->use_int4) op_int4_linear(r, d_img_mod0, d_t_silu0, &r->int4_mod[2*L], 1);
+            else if (r->use_int8 && r->i8_ws) op_gemm_int8(r, d_img_mod0, blk.img_mod_w,
+                r->i8_ws[(size_t)L*QIMG_I8_PER_BLOCK+12], r->use_int8_smooth ? r->i8_sm[(size_t)L*QIMG_I8_PER_BLOCK+12] : NULL,
+                d_t_silu0, blk.img_mod_b, 6 * dim, dim, 1);
+            else op_wgemm_bf16(r, d_img_mod0, blk.img_mod_w, d_t_silu0, blk.img_mod_b, 6 * dim, dim, 1);
+        }
+        qimg_set_gemm_context(r, L, "txt_mod");
+        if (r->use_int4) op_int4_linear(r, d_txt_mod, d_t_silu, &r->int4_mod[2*L+1], 1);
+        else if (r->use_int8 && r->i8_ws) op_gemm_int8(r, d_txt_mod, blk.txt_mod_w,
+            r->i8_ws[(size_t)L*QIMG_I8_PER_BLOCK+13], r->use_int8_smooth ? r->i8_sm[(size_t)L*QIMG_I8_PER_BLOCK+13] : NULL,
+            d_t_silu, blk.txt_mod_b, 6 * dim, dim, 1);
+        else op_wgemm_bf16(r, d_txt_mod, blk.txt_mod_w, d_t_silu, blk.txt_mod_b, 6 * dim, dim, 1);
+        }
+
+        for (int st = 0; st < 2; st++) {
+        int n_txt = txt_sizes[st], n_total = n_img + n_txt;
+        /* Modulation offsets */
+        #define MOD_OFF(base, idx) ((void *)((char *)(base) + (size_t)(idx) * dim * sizeof(float)))
+
+        void *txt_sh1 = MOD_OFF(d_txt_mod, 0);
+        void *txt_sc1 = MOD_OFF(d_txt_mod, 1);
+        void *txt_g1  = MOD_OFF(d_txt_mod, 2);
+        void *txt_sh2 = MOD_OFF(d_txt_mod, 3);
+        void *txt_sc2 = MOD_OFF(d_txt_mod, 4);
+        void *txt_g2  = MOD_OFF(d_txt_mod, 5);
+        #undef MOD_OFF
+
+        /* adaLN image → d_scratch1[st] */
+        qimg_img_adaln(r, d_scratch1[st], d_img[st], d_img_mod, d_img_mod0, 0, n_img, n_cond, dim);
+        /* adaLN text → d_scratch2[st] */
+        op_adaln(r, d_scratch2[st], d_txt[st], txt_sh1, txt_sc1, n_txt, dim);
+
+        /* Image QKV → offset into joint buffers at [n_txt:] */
+        void *d_img_q = (char *)d_q[st] + (size_t)n_txt * dim * sizeof(float);
+        void *d_img_k = (char *)d_k[st] + (size_t)n_txt * dim * sizeof(float);
+        void *d_img_v = (char *)d_v[st] + (size_t)n_txt * dim * sizeof(float);
+        qimg_set_gemm_context(r, L, "img_q");
+        op_proj(r, d_img_q, blk.attn_q_w, d_scratch1[st], blk.attn_q_b, dim, dim, n_img, L, 0);
+        qimg_set_gemm_context(r, L, "img_k");
+        op_proj(r, d_img_k, blk.attn_k_w, d_scratch1[st], blk.attn_k_b, dim, dim, n_img, L, 1);
+        qimg_set_gemm_context(r, L, "img_v");
+        op_proj(r, d_img_v, blk.attn_v_w, d_scratch1[st], blk.attn_v_b, dim, dim, n_img, L, 2);
+
+        /* Text QKV → offset at [0:n_txt] */
+        void *d_txt_q = d_q[st];
+        void *d_txt_k = d_k[st];
+        void *d_txt_v = d_v[st];
+        qimg_set_gemm_context(r, L, "txt_q");
+        op_proj(r, d_txt_q, blk.attn_add_q_w, d_scratch2[st], blk.attn_add_q_b, dim, dim, n_txt, L, 4);
+        qimg_set_gemm_context(r, L, "txt_k");
+        op_proj(r, d_txt_k, blk.attn_add_k_w, d_scratch2[st], blk.attn_add_k_b, dim, dim, n_txt, L, 5);
+        qimg_set_gemm_context(r, L, "txt_v");
+        op_proj(r, d_txt_v, blk.attn_add_v_w, d_scratch2[st], blk.attn_add_v_b, dim, dim, n_txt, L, 6);
+
+        if (hd == 128 && qimg_fused_qkv_attn(r, d_attn_out[st], d_q[st], d_k[st], d_v[st], n_total, n_txt, nh, &blk,
+                                             t_dim_rope, h_dim_rope, w_dim_rope, rope_theta) == 0) {
+            /* norm + RoPE + pack + attention done in the fused path */
+        } else {
+        /* QK RMSNorm */
+        op_rmsnorm_ph(r, d_img_q, blk.norm_q_w, n_img, nh, hd);
+        op_rmsnorm_ph(r, d_img_k, blk.norm_k_w, n_img, nh, hd);
+        op_rmsnorm_ph(r, d_txt_q, blk.norm_added_q_w, n_txt, nh, hd);
+        op_rmsnorm_ph(r, d_txt_k, blk.norm_added_k_w, n_txt, nh, hd);
+
+        /* RoPE */
+        {
+            void *rope2d_args[] = {&d_img_q, &d_img_k,
+                                   &n_img, &nh, &hd, &hp_rope, &wp_rope,
+                                   &t_dim_rope, &h_dim_rope, &w_dim_rope, &rope_theta};
+            int txt_start = hp_rope > wp_rope ? hp_rope / 2 : wp_rope / 2;
+            if (r->edit_n_seg > 0) {   /* multi-segment (edit) layout: exact diffusers QwenEmbedRope positions */
+                void *pa[] = {&d_img_q, &d_img_k, &n_img, &nh, &hd, &r->d_edit_pos,
+                              &t_dim_rope, &h_dim_rope, &w_dim_rope, &rope_theta};
+                hipModuleLaunchKernel(r->fn_rope_pos, (unsigned)n_img, 1, 1, (unsigned)(hd / 2), 1, 1, 0, NULL, pa, NULL);
+                txt_start = r->edit_txt_start;
+            } else
+            hipModuleLaunchKernel(r->fn_rope_2d, (unsigned)n_img, 1, 1,
+                                  (unsigned)nh, 1, 1, 0, NULL, rope2d_args, NULL);
+
+            void *rope1d_args[] = {&d_txt_q, &d_txt_k,
+                                   &n_txt, &nh, &hd, &txt_start,
+                                   &t_dim_rope, &h_dim_rope, &w_dim_rope, &rope_theta};
+            hipModuleLaunchKernel(r->fn_rope_1d, (unsigned)n_txt, 1, 1,
+                                  (unsigned)nh, 1, 1, 0, NULL, rope1d_args, NULL);
+        }
+
+        /* Joint attention */
+        op_attn(r, d_attn_out[st], d_q[st], d_k[st], d_v[st], n_total, nh, hd);
+        }
+
+        /* Output projections */
+        void *d_img_attn = (char *)d_attn_out[st] + (size_t)n_txt * dim * sizeof(float);
+        void *d_txt_attn = d_attn_out[st];
+        qimg_set_gemm_context(r, L, "img_attn_out");
+        op_proj(r, d_scratch1[st], blk.attn_out_w, d_img_attn, blk.attn_out_b, dim, dim, n_img, L, 3);
+        qimg_set_gemm_context(r, L, "txt_attn_out");
+        op_proj(r, d_scratch2[st], blk.attn_add_out_w, d_txt_attn, blk.attn_add_out_b, dim, dim, n_txt, L, 7);
+
+        /* Gated residual */
+        qimg_img_gated_add(r, d_img[st], d_scratch1[st], d_img_mod, d_img_mod0, 2, n_img, n_cond, dim);
+        op_gated_add(r, d_txt[st], d_scratch2[st], txt_g1, n_txt, dim);
+
+        /* MLP: Image (GELU) */
+        qimg_img_adaln(r, d_scratch1[st], d_img[st], d_img_mod, d_img_mod0, 3, n_img, n_cond, dim);
+        /* Image MLP in token chunks: the fc1 scratch is chunk*mlp_h instead of n_img*mlp_h (multi-reference
+         * edit steps reach 16k+ tokens). fc2 writes back into the chunk's own rows of d_scratch1[st]. */
+        for (int c0 = 0; c0 < n_img; c0 += mlp_chunk) {
+            int cn = n_img - c0 < mlp_chunk ? n_img - c0 : mlp_chunk;
+            void *rows = (char *)d_scratch1[st] + (size_t)c0 * dim * sizeof(float);
+            qimg_set_gemm_context(r, L, "img_mlp_fc1");
+            r->pending_gelu = 1; r->gelu_fused = 0;
+            op_proj(r, d_scratch3[st], blk.img_mlp_fc1_w, rows, blk.img_mlp_fc1_b, mlp_h, dim, cn, L, 8);
+            r->pending_gelu = 0;
+            if (!r->gelu_fused) op_gelu(r, d_scratch3[st], cn * mlp_h);
+            qimg_set_gemm_context(r, L, "img_mlp_fc2");
+            op_proj(r, rows, blk.img_mlp_fc2_w, d_scratch3[st], blk.img_mlp_fc2_b, dim, mlp_h, cn, L, 9);
+        }
+        qimg_img_gated_add(r, d_img[st], d_scratch1[st], d_img_mod, d_img_mod0, 5, n_img, n_cond, dim);
+
+        /* MLP: Text (GELU) */
+        op_adaln(r, d_scratch2[st], d_txt[st], txt_sh2, txt_sc2, n_txt, dim);
+        qimg_set_gemm_context(r, L, "txt_mlp_fc1");
+        r->pending_gelu = 1; r->gelu_fused = 0;
+        op_proj(r, d_scratch3[st], blk.txt_mlp_fc1_w, d_scratch2[st], blk.txt_mlp_fc1_b, mlp_h, dim, n_txt, L, 10);
+        r->pending_gelu = 0;
+        if (!r->gelu_fused) op_gelu(r, d_scratch3[st], n_txt * mlp_h);
+        qimg_set_gemm_context(r, L, "txt_mlp_fc2");
+        op_proj(r, d_scratch2[st], blk.txt_mlp_fc2_w, d_scratch3[st], blk.txt_mlp_fc2_b, dim, mlp_h, n_txt, L, 11);
+        op_gated_add(r, d_txt[st], d_scratch2[st], txt_g2, n_txt, dim);
+
+        /* BF16 truncation (image only — text is tiny, not worth a separate launch) */
+        op_bf16_trunc(r, d_img[st], n_img * dim);
+
+        }
+        if (r->use_bf16w && L >= r->n_preloaded) hipEventRecord(r->stream_use_done[(L - r->n_preloaded) & 1], NULL);
+    }
+
+    hipFree(d_t_silu); hipFree(d_img_mod); hipFree(d_txt_mod);
+    for (int st = 0; st < 2; st++) {
+        void *d_t_silu_f = NULL;
+        hipMalloc(&d_t_silu_f, (size_t)dim * sizeof(float));
+        hipMemcpy(d_t_silu_f, d_t_emb, (size_t)dim * sizeof(float), hipMemcpyDeviceToDevice);
+        op_silu(r, d_t_silu_f, dim);
+        void *d_final_mod = NULL;
+        hipMalloc(&d_final_mod, (size_t)2 * dim * sizeof(float));
+        qimg_set_gemm_context(r, -1, "norm_out_mod");
+        op_wgemm_bf16_auto(r, r->is_fp8_norm_out, d_final_mod,
+                           r->d_norm_out_w, d_t_silu_f, r->d_norm_out_b,
+                           2 * dim, dim, 1);
+        hipFree(d_t_silu_f);
+        void *f_scale = d_final_mod;
+        void *f_shift = (char *)d_final_mod + (size_t)dim * sizeof(float);
+        op_adaln(r, d_scratch1[st], d_img[st], f_shift, f_scale, n_img, dim);
+        hipFree(d_final_mod);
+        void *d_out = NULL;
+        hipMalloc(&d_out, (size_t)n_img * in_ch * sizeof(float));
+        qimg_set_gemm_context(r, -1, "proj_out");
+        op_wgemm_bf16_auto(r, r->is_fp8_proj_out, d_out,
+                           r->d_proj_out_w, d_scratch1[st], r->d_proj_out_b,
+                           in_ch, dim, n_img);
+        hipDeviceSynchronize();
+        hipMemcpy(outs[st], d_out, (size_t)n_img * in_ch * sizeof(float), hipMemcpyDeviceToHost);
+        hipFree(d_out);
+    }
+    if (qimg_stats) {
+        hipEventRecord(qimg_e1, NULL); hipEventSynchronize(qimg_e1);
+        float total_ms = 0; hipEventElapsedTime(&total_ms, qimg_e0, qimg_e1);
+        for (int i = 0; i < qimg_nw; i++) { float ms = 0; hipEventElapsedTime(&ms, qimg_w0[i], qimg_w1[i]); qimg_copy_wait_ms += ms; }
+        fprintf(stderr, "hip_qimg: step %.1f ms, exposed stream-copy wait %.1f ms over %d blocks (no per-block host sync)\n",
+                total_ms, qimg_copy_wait_ms, qimg_nw);
+        hipEventDestroy(qimg_e0); hipEventDestroy(qimg_e1);
+        for (int b = 0; b < r->n_blocks - r->n_preloaded; b++) { hipEventDestroy(qimg_w0[b]); hipEventDestroy(qimg_w1[b]); }
+        free(qimg_w0); free(qimg_w1);
+    }
+    if (r->step_error) fprintf(stderr, "hip_qimg: paired DiT step failed\n");
+    hipFree(d_t_emb); hipFree(d_t_emb0); hipFree(d_img_mod0); hipFree(d_t_silu0);
+    for (int st = 0; st < 2; st++) {
+        hipFree(d_img[st]); hipFree(d_txt[st]);
+        hipFree(d_scratch1[st]); hipFree(d_scratch2[st]); hipFree(d_scratch3[st]);
+        hipFree(d_q[st]); hipFree(d_k[st]); hipFree(d_v[st]); hipFree(d_attn_out[st]);
+    }
+    return r->step_error ? -1 : 0;
+}
+
 int hip_qimg_dit_step(hip_qimg_runner *r,
                       const float *img_tokens, int n_img,
                       const float *txt_tokens, int n_txt,
@@ -3688,6 +4064,17 @@ int hip_qimg_dit_step(hip_qimg_runner *r,
         r->mem_report_printed = 1;
     }
 
+    int qimg_stats = 0;
+    { const char *e = getenv("QIMG_STEP_STATS"); qimg_stats = (e && atoi(e) && r->use_bf16w); }
+    hipEvent_t qimg_e0 = NULL, qimg_e1 = NULL, *qimg_w0 = NULL, *qimg_w1 = NULL;
+    int qimg_nw = 0; float qimg_copy_wait_ms = 0;
+    if (qimg_stats) {
+        hipEventCreateWithFlags(&qimg_e0, 0); hipEventCreate(&qimg_e1);
+        qimg_w0 = (hipEvent_t *)calloc((size_t)r->n_blocks, sizeof(hipEvent_t));
+        qimg_w1 = (hipEvent_t *)calloc((size_t)r->n_blocks, sizeof(hipEvent_t));
+        for (int b = 0; b < r->n_blocks - r->n_preloaded; b++) { hipEventCreate(&qimg_w0[b]); hipEventCreate(&qimg_w1[b]); }
+        hipEventRecord(qimg_e0, NULL);
+    }
     /* 4. Process all blocks */
     for (int L = 0; L < r->n_blocks; L++) {
         if (r->verbose && (L % 10 == 0 || L == r->n_blocks - 1))
@@ -3709,7 +4096,9 @@ int hip_qimg_dit_step(hip_qimg_runner *r,
                     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a); hipEventSynchronize(r->stream_copy_done[s]);
                     clock_gettime(CLOCK_MONOTONIC, &b); r->bf16_wait_ms += (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) * 1e-6; r->bf16_wait_n++;
                 }
+                if (qimg_stats) hipEventRecord(qimg_w0[L - r->n_preloaded], NULL);
                 hipStreamWaitEvent(NULL, r->stream_copy_done[s], 0);
+                if (qimg_stats) { hipEventRecord(qimg_w1[L - r->n_preloaded], NULL); qimg_nw++; }
                 qimg_bf16_bind(r, &blk, r->bf16_slot[s], L);
                 qimg_bf16_prefetch(r, L + 1);
             }
@@ -3942,6 +4331,16 @@ int hip_qimg_dit_step(hip_qimg_runner *r,
         hipFree(d_out);
     }
 
+    if (qimg_stats) {
+        hipEventRecord(qimg_e1, NULL); hipEventSynchronize(qimg_e1);
+        float total_ms = 0; hipEventElapsedTime(&total_ms, qimg_e0, qimg_e1);
+        for (int i = 0; i < qimg_nw; i++) { float ms = 0; hipEventElapsedTime(&ms, qimg_w0[i], qimg_w1[i]); qimg_copy_wait_ms += ms; }
+        fprintf(stderr, "hip_qimg: step %.1f ms, exposed stream-copy wait %.1f ms over %d blocks (no per-block host sync)\n",
+                total_ms, qimg_copy_wait_ms, qimg_nw);
+        hipEventDestroy(qimg_e0); hipEventDestroy(qimg_e1);
+        for (int b = 0; b < r->n_blocks - r->n_preloaded; b++) { hipEventDestroy(qimg_w0[b]); hipEventDestroy(qimg_w1[b]); }
+        free(qimg_w0); free(qimg_w1);
+    }
     /* Cleanup */
     if (r->step_error) fprintf(stderr, "hip_qimg: DiT step failed (tiled int4 scratch out of memory)\n");
     hipFree(d_img); hipFree(d_txt); hipFree(d_t_emb); hipFree(d_t_emb0); hipFree(d_img_mod0); hipFree(d_t_silu0);

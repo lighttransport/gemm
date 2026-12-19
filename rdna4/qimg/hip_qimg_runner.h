@@ -73,6 +73,13 @@ int hip_qimg_dit_step(hip_qimg_runner *r,
                       const float *txt_tokens, int n_txt,
                       float timestep, float *out);
 
+/* Two CFG states (same shapes) in one block-outer pass: each streamed block is fetched once and used for both. */
+int hip_qimg_dit_step_pair(hip_qimg_runner *r,
+                           const float *img_tokens_a, int n_img,
+                           const float *txt_tokens_a, int n_txt_a,
+                           const float *img_tokens_b, const float *txt_tokens_b, int n_txt_b,
+                           float timestep, float *out_a, float *out_b);
+
 /* VAE decode on GPU.
  *   latent: [16, lat_h, lat_w] F32 (CPU)
  *   out_rgb: [3, lat_h*8, lat_w*8] F32 (CPU, pre-allocated)

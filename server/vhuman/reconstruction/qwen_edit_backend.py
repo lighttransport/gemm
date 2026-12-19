@@ -214,7 +214,7 @@ class NativeEditor:
         import os,sys,torch
         os.environ.setdefault('QIMG_MIOPEN_CACHE',str(REPO/'tmp/miopen-cache'))
         sys.path.insert(0,str(REPO/'rdna4/qimg'))
-        from qimg_edit_native import load_pipeline
+        from qimg_edit_native import load_pipeline, paired_denoise
         from .observations import sha256
         self.torch=torch;self.device=torch.device('cuda');self.prompt_cache={}
         model_root=Path(model_root);specs=[parse_lora_spec(s) for s in (loras or [])]
@@ -232,6 +232,8 @@ class NativeEditor:
                 if not Path(mod_source).is_file():raise ValueError('GGUF weights not found: '+mod_source)
             if budget:
                 reserve=int(os.environ.get('VHUMAN_QIMG_TORCH_RESERVE_MIB','1536'))
+                if os.environ.get('QIMG_PAIR_CFG','1')!='0':   # paired CFG keeps a second activation state in the reserved headroom
+                    reserve+=int(os.environ.get('VHUMAN_QIMG_PAIR_RESERVE_MIB','1024'))
                 os.environ['QIMG_DIT_VRAM_MB']=str(max(budget-reserve,512))
             os.environ['QIMG_HOST_MOD']='1'
             pack=dict(file=mod_source,sha256=None,recipe=weights+', block-streamed')
@@ -242,6 +244,7 @@ class NativeEditor:
             mod_source=registry.get('bf16_transformer')
             self.pipe=load_pipeline(str(model_root/'base'),str(model_root/pack['file']),mod_source=mod_source,
                                     mod_loras=[f"{s['path']}:{s['weight']}" for s in specs])
+        self._paired_denoise=paired_denoise if weights in ('bf16','gguf') else None
         self.metadata=dict(backend='native',native_weights=weights,vram_budget_mib=budget,model_root=str(model_root.resolve()),weights=pack['file'],
                            weights_sha256=pack.get('sha256'),pack_recipe=pack.get('recipe'),encoder_device=encoder_device,
                            host_modulation_source=mod_source,host_modulation_cache=str(getattr(self.pipe.host_mod,'disk','')),
@@ -276,12 +279,22 @@ class NativeEditor:
         pos,neg=pos.to(torch.bfloat16),neg.to(torch.bfloat16)
         encode=time.time()-started
         move=lambda t:None if t is None else t.to(self.device)
-        out=self.pipe(image=images,prompt_embeds=move(pos),prompt_embeds_mask=move(pos_mask),
-            negative_prompt_embeds=move(neg),negative_prompt_embeds_mask=move(neg_mask),
-            true_cfg_scale=cfg,height=size,width=size,
-            **(sdedit_args(self.pipe,init_image,strength,steps,size,seed,self.device) if init_image is not None and strength is not None
-               else dict(num_inference_steps=steps)),
-            generator=torch.Generator(device=self.device).manual_seed(seed)).images[0]
+        kwargs=(sdedit_args(self.pipe,init_image,strength,steps,size,seed,self.device) if init_image is not None and strength is not None
+                else dict(num_inference_steps=steps))
+        out=None
+        if self._paired_denoise is not None and cfg>1 and os.environ.get('QIMG_PAIR_CFG','1')!='0':
+            try:
+                out=self._paired_denoise(self.pipe,image=images,prompt_embeds=pos,prompt_embeds_mask=pos_mask,
+                    negative_prompt_embeds=neg,negative_prompt_embeds_mask=neg_mask,true_cfg_scale=cfg,
+                    height=size,width=size,generator=torch.Generator(device=self.device).manual_seed(seed),**kwargs).images[0]
+            except RuntimeError as e:
+                if 'hip_qimg_dit_step_pair failed' not in str(e): raise
+                print('[qwen_edit] paired CFG unavailable in the memory left by resident blocks; retrying sequential',flush=True)
+        if out is None:
+            out=self.pipe(image=images,prompt_embeds=move(pos),prompt_embeds_mask=move(pos_mask),
+                negative_prompt_embeds=move(neg),negative_prompt_embeds_mask=move(neg_mask),
+                true_cfg_scale=cfg,height=size,width=size,**kwargs,
+                generator=torch.Generator(device=self.device).manual_seed(seed)).images[0]
         total=time.time()-started;dit=self.pipe.native.seconds-dit0
         mods=getattr(self.pipe,'host_mod',None)
         if mods is not None:mods.release()   # schedule cached in RAM/disk; drop the 13.6 GB BF16 modulation weights

@@ -66,6 +66,8 @@ class NativeDiT:
         L.hip_qimg_set_edit_layout.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
         fp = ctypes.POINTER(ctypes.c_float)
         L.hip_qimg_dit_step.argtypes = [ctypes.c_void_p, fp, ctypes.c_int, fp, ctypes.c_int, ctypes.c_float, fp]
+        L.hip_qimg_dit_step_pair.argtypes = [ctypes.c_void_p, fp, ctypes.c_int, fp, ctypes.c_int,
+                                             fp, fp, ctypes.c_int, ctypes.c_float, fp, fp]
         L.hip_qimg_free.argtypes = [ctypes.c_void_p]
         L.hip_qimg_set_mod_vectors.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(ctypes.c_float)] * 3
         self.r = L.hip_qimg_init(device, verbose)
@@ -97,6 +99,31 @@ class NativeDiT:
         if rc != 0:
             raise RuntimeError('hip_qimg_dit_step failed')
         return out
+
+    def step_pair(self, tokens_a, txt_a, tokens_b, txt_b, t1000, img_shapes, zero_cond_t):
+        """Two CFG states (same token shapes) through one streamed block pass. Returns (velocity_a, velocity_b)."""
+        if tokens_a.shape != tokens_b.shape:
+            raise ValueError('paired CFG states must have the same image token shape')
+        fhw = tuple(int(v) for s in img_shapes for v in s)
+        if fhw != self.layout:
+            arr = (ctypes.c_int * len(fhw))(*fhw)
+            self.lib.hip_qimg_set_edit_layout(self.r, len(img_shapes), arr, int(zero_cond_t))
+            self.layout = fhw
+        ta = np.ascontiguousarray(tokens_a, np.float32)
+        xa = np.ascontiguousarray(txt_a, np.float32)
+        tb = np.ascontiguousarray(tokens_b, np.float32)
+        xb = np.ascontiguousarray(txt_b, np.float32)
+        oa, ob = np.zeros_like(ta), np.zeros_like(tb)
+        fp = ctypes.POINTER(ctypes.c_float)
+        started = time.time()
+        rc = self.lib.hip_qimg_dit_step_pair(
+            self.r, ta.ctypes.data_as(fp), len(ta), xa.ctypes.data_as(fp), len(xa),
+            tb.ctypes.data_as(fp), xb.ctypes.data_as(fp), len(xb), ctypes.c_float(t1000),
+            oa.ctypes.data_as(fp), ob.ctypes.data_as(fp))
+        self.seconds += time.time() - started
+        if rc != 0:
+            raise RuntimeError('hip_qimg_dit_step_pair failed')
+        return oa, ob
 
     def set_mod_vectors(self, img, txt, img0):
         fp = ctypes.POINTER(ctypes.c_float)
@@ -277,6 +304,104 @@ def build_stream_lora(specs, n_blocks=60, cache_dir=None):
                 bytes=sum(t.numel() * 2 for t in tensors.values()))
     meta.write_text(json.dumps(info, indent=1))
     return out, info
+
+
+def paired_denoise(pipe, *, image, prompt_embeds, prompt_embeds_mask, negative_prompt_embeds,
+                   negative_prompt_embeds_mask, true_cfg_scale, height, width,
+                   num_inference_steps, sigmas=None, latents=None, generator=None):
+    """The Edit-Plus call path with the two CFG views run in one streamed block pass.
+
+    Image preprocessing, the scheduler, true-CFG rescaling and VAE decode follow the installed
+    QwenImageEditPlusPipeline; only the transformer invocation is paired. The prompt encoder is not used:
+    callers pass prompt embeddings. init_image/strength reductions arrive as explicit latents + sigmas.
+    """
+    import numpy as np
+    import torch
+    from diffusers.pipelines.qwenimage.pipeline_qwenimage_edit_plus import (
+        calculate_dimensions, calculate_shift, retrieve_timesteps, VAE_IMAGE_SIZE)
+    from diffusers.pipelines.qwenimage.pipeline_qwenimage_edit_plus import QwenImagePipelineOutput
+
+    if negative_prompt_embeds is None or true_cfg_scale <= 1:
+        raise ValueError('paired denoise needs CFG with a negative prompt embedding')
+    if prompt_embeds.shape[0] != 1 or negative_prompt_embeds.shape[0] != 1:
+        raise ValueError('paired denoise supports batch size 1')
+    multiple_of = pipe.vae_scale_factor * 2
+    height = (height or 1024) // multiple_of * multiple_of
+    width = (width or 1024) // multiple_of * multiple_of
+    device = pipe._execution_device
+
+    images = image if isinstance(image, list) else [image]
+    vae_images, vae_image_sizes = [], []
+    for img in images:
+        image_width, image_height = img.size
+        vae_width, vae_height = calculate_dimensions(VAE_IMAGE_SIZE, image_width / image_height)
+        vae_image_sizes.append((vae_width, vae_height))
+        vae_images.append(pipe.image_processor.preprocess(img, vae_height, vae_width).unsqueeze(2))
+
+    num_channels_latents = pipe.transformer.config.in_channels // 4
+    latents, image_latents = pipe.prepare_latents(
+        vae_images, 1, num_channels_latents, height, width, prompt_embeds.dtype,
+        device, generator, latents)
+    img_shapes = [[
+        (1, height // pipe.vae_scale_factor // 2, width // pipe.vae_scale_factor // 2),
+        *[(1, vae_height // pipe.vae_scale_factor // 2, vae_width // pipe.vae_scale_factor // 2)
+          for vae_width, vae_height in vae_image_sizes],
+    ]]
+
+    if sigmas is None:
+        sigmas = np.linspace(1.0, 1 / num_inference_steps, num_inference_steps)
+    cfg = pipe.scheduler.config
+    mu = calculate_shift(latents.shape[1], cfg.get('base_image_seq_len', 256), cfg.get('max_image_seq_len', 4096),
+                         cfg.get('base_shift', .5), cfg.get('max_shift', 1.15))
+    timesteps, num_inference_steps = retrieve_timesteps(pipe.scheduler, num_inference_steps, device, sigmas=sigmas, mu=mu)
+
+    def text_for(mask, emb):
+        e = emb[0] if emb.ndim == 3 else emb
+        if mask is not None:
+            m = mask[0] if mask.ndim == 2 else mask
+            e = e[m.bool()]
+        return np.ascontiguousarray(e.float().cpu().numpy(), np.float32)
+
+    pos_txt, neg_txt = text_for(prompt_embeds_mask, prompt_embeds), text_for(negative_prompt_embeds_mask, negative_prompt_embeds)
+    mods = getattr(pipe, 'host_mod', None)
+    if mods is not None:
+        mods.prefetch([float(v) / 1000.0 for v in timesteps])
+    native = pipe.native
+    zero_cond_t = bool(getattr(pipe.transformer, 'config', {}).get('zero_cond_t', False))
+    shapes = [tuple(int(v) for v in s) for s in img_shapes[0]]
+    pipe.scheduler.set_begin_index(0)
+    bf16 = torch.bfloat16
+
+    with torch.no_grad():
+        for i, t in enumerate(timesteps):
+            model_input = latents if image_latents is None else torch.cat([latents, image_latents], dim=1)
+            # The pipeline passes timestep/1000 as bf16 to the transformer; match its rounding for mods and RoPE.
+            tm = (t.expand(1).to(latents.dtype) / 1000)[0]
+            if mods is not None:
+                native.set_mod_vectors(*mods(float(tm)))
+            img = model_input[0].float().cpu().numpy()
+            pos_v, neg_v = native.step_pair(img, pos_txt, img, neg_txt, float(tm) * 1000.0, shapes, zero_cond_t)
+            n_img = latents.shape[1]
+            pos = torch.from_numpy(pos_v[:n_img]).to(device=device, dtype=bf16)[None]
+            neg = torch.from_numpy(neg_v[:n_img]).to(device=device, dtype=bf16)[None]
+            comb = neg + true_cfg_scale * (pos - neg)
+            cond_norm = torch.norm(pos, dim=-1, keepdim=True)
+            noise_norm = torch.norm(comb, dim=-1, keepdim=True)
+            pred = comb * (cond_norm / noise_norm)
+            latents_dtype = latents.dtype
+            latents = pipe.scheduler.step(pred, t, latents, return_dict=False)[0]
+            if latents.dtype != latents_dtype and torch.backends.mps.is_available():
+                latents = latents.to(latents_dtype)
+
+        latents = pipe._unpack_latents(latents, height, width, pipe.vae_scale_factor).to(pipe.vae.dtype)
+        latents_mean = (torch.tensor(pipe.vae.config.latents_mean).view(1, pipe.vae.config.z_dim, 1, 1, 1)
+                        .to(latents.device, latents.dtype))
+        latents_std = 1.0 / torch.tensor(pipe.vae.config.latents_std).view(1, pipe.vae.config.z_dim, 1, 1, 1).to(
+            latents.device, latents.dtype)
+        latents = latents / latents_std + latents_mean
+        image = pipe.vae.decode(latents, return_dict=False)[0][:, :, 0]
+        image = pipe.image_processor.postprocess(image, output_type='pil')
+    return QwenImagePipelineOutput(images=image)
 
 
 def load_pipeline(base, int4_path, *, zero_cond_t=None, mod_source=None, mod_loras=(), mode='int4'):

@@ -42,6 +42,15 @@ def native(a):
     out = dit.step(x['tokens'], x['txt'], float(x['t']) * 1000., [tuple(s) for s in x['shapes']], True)
     t0 = time.time(); out2 = dit.step(x['tokens'], x['txt'], float(x['t']) * 1000., [tuple(s) for s in x['shapes']], True)
     print(f'second step {time.time() - t0:.2f}s; repeat max|diff| {np.abs(out - out2).max():.3g}')
+    if a.pair_check:
+        b = inputs(a.seed + 1000, a.hw, a.txt)
+        oa, ob = dit.step_pair(x['tokens'], x['txt'], b['tokens'], b['txt'],
+                               float(x['t']) * 1000., [tuple(s) for s in x['shapes']], True)
+        sa = dit.step(x['tokens'], x['txt'], float(x['t']) * 1000., [tuple(s) for s in x['shapes']], True)
+        sb = dit.step(b['tokens'], b['txt'], float(x['t']) * 1000., [tuple(s) for s in x['shapes']], True)
+        print(f'pair vs sequential: a max|diff| {np.abs(oa - sa).max():.3g}, b max|diff| {np.abs(ob - sb).max():.3g}')
+        if not (np.array_equal(oa, sa) and np.array_equal(ob, sb)):
+            raise SystemExit('paired step differs from sequential calls')
     np.savez(a.out, out=out, **x)
 
 
@@ -94,5 +103,6 @@ if __name__ == '__main__':
     ap.add_argument('--txt', type=int, default=24)
     ap.add_argument('--threads', type=int, default=16)
     ap.add_argument('--lora', action='append', default=[], help='path[:weight], repeatable')
+    ap.add_argument('--pair-check', action='store_true', help='also verify paired CFG step equals two sequential calls')
     a = ap.parse_args()
     dict(native=native, oracle=oracle, compare=compare)[a.cmd](a)

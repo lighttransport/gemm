@@ -215,3 +215,14 @@ Notes:
   and sharing streamed blocks between the two CFG passes, are the remaining speed levers.
 - **Diagnostics.** With `QIMG_MEM_STATS=1`, the runner host-syncs on every streamed block, so its "stall" figure
   also includes the previous block's compute.
+
+**2026-12-19 follow-up: paired CFG and non-blocking copy timing.** `hip_qimg_dit_step_pair` runs the positive and
+negative states through one block-outer stream pass (the block is fetched once and used for both); the two text
+sequences may have different lengths. `qimg_edit_native.paired_denoise` follows the installed Edit-Plus pipeline's
+preprocessing, BF16 timestep rounding, true-CFG norm rescale, scheduler and VAE decode, and `NativeEditor` uses it
+by default (`QIMG_PAIR_CFG=0` restores two transformer calls). On a 256² two-step GGUF run the paired and ordinary
+paths produced identical pixels; tiny BF16 and GGUF parity runs gave 0 difference between paired and sequential
+steps. `QIMG_STEP_STATS=1` now records timing-enabled GPU events around each exposed stream wait and prints the
+sum at step end without a per-block host sync. Paired mode reserves an extra activation workspace
+(`VHUMAN_QIMG_PAIR_RESERVE_MIB`, default 1024 MiB) and falls back to sequential execution when free VRAM cannot
+hold the second state. Timings at 1024² are pending a GPU-idle run.
