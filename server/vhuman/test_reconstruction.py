@@ -526,3 +526,40 @@ class TestTransferVectors(unittest.TestCase):
         ao = transfer_vectors(np.asarray(m.vertices), np.asarray(m.faces))[:, 0]/np.pi
         self.assertGreater(float(np.percentile(ao, 1)), .95)
         self.assertLess(float(np.percentile(ao, 99)), 1.05)
+
+
+class TestEarBand(unittest.TestCase):
+    def _setup(self):
+        import numpy as np
+        rng = np.random.default_rng(1)
+        pts = rng.uniform(-.03, .03, (6000, 3)); pts[:, 2] = 0
+        ear = np.array([[0., 0., 0.]])
+        dist = np.linalg.norm(pts, axis=1)
+        skin = np.array([.45, .25, .18])
+        fused = np.tile(skin, (len(pts), 1))*rng.uniform(.95, 1.05, (len(pts), 1))
+        measured = np.ones(len(pts), bool)
+        weight = np.full(len(pts), .8)
+        grey = dist < .004; fused[grey] = [.35, .35, .35]
+        return pts, ear, dist, fused, measured, weight, grey
+
+    def test_gate_rejects_grey_and_keeps_skin(self):
+        import numpy as np
+        from server.vhuman.reconstruction.materials import gate_ear_band
+        pts, ear, dist, fused, measured, weight, grey = self._setup()
+        out, rep = gate_ear_band(dist, fused, weight, measured)
+        self.assertFalse(out[grey].any())
+        good = (dist < .006) & ~grey
+        self.assertTrue(out[good].all())
+        self.assertTrue(out[dist >= .006].all())
+
+    def test_fill_never_changes_measured(self):
+        import numpy as np
+        from server.vhuman.reconstruction.materials import gate_ear_band, fill_ear_band
+        pts, ear, dist, fused, measured, weight, grey = self._setup()
+        m, _ = gate_ear_band(dist, fused, weight, measured)
+        normals = np.tile([0., 0., 1.], (len(pts), 1))
+        out, rep = fill_ear_band(dist, pts, normals, fused, m, detail=0, ao=np.ones(len(pts)))
+        self.assertTrue(np.array_equal(out[m], fused[m]))
+        self.assertGreater(rep['filled'], 0)
+        sat = (out[grey].max(1)-out[grey].min(1))/out[grey].max(1)
+        self.assertGreater(float(sat.min()), .3)

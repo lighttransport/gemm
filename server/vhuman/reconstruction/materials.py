@@ -166,6 +166,97 @@ def estimate_prt(rgb, transfer, confidence, *, highlight_reject=True, min_illum=
                         highlights_rejected=int(highlight.sum()), max_gain=float((1/illum).max())), highlight
 
 
+def _lab(linear):
+    import cv2
+    srgb = np.clip(linear_to_srgb(np.clip(np.asarray(linear, float), 0, 1)), 0, 1).astype(np.float32)
+    return cv2.cvtColor(srgb[None], cv2.COLOR_RGB2LAB)[0]
+
+
+def ear_distance(points, ear_points):
+    from scipy.spatial import cKDTree
+    return cKDTree(np.asarray(ear_points, float)).query(np.asarray(points, float))[0]
+
+
+def gate_ear_band(distance, fused, weight, measured, *, band=None, ring=.04, min_weight=.35, sat_ratio=.6, max_de=15.,
+                  points=None, island_radius=.015, island_k=32, island_frac=.6):
+    """Reject photographed texels in the ear band (ear + ``band`` m) that look like backdrop, highlight or rim
+    mixing: low confidence (grazing rim), low saturation relative to the face, or far from the surrounding
+    skin tone (median of measured texels ``band``..``ring`` m from the ear). Returns the new measured mask."""
+    band = float(os.environ.get('VHUMAN_EAR_BAND', '.010')) if band is None else band
+    in_band = distance < band
+    cand = in_band & measured
+    ref = measured & (distance >= band) & (distance < ring)
+    if ref.sum() < 256:                                  # front photos see little skin right next to the ear
+        ref = measured & ~in_band
+    if ref.sum() < 32 or not cand.any():
+        return measured, dict(band_texels=int(in_band.sum()), rejected=0, reason='no reference ring')
+    lin = np.clip(fused, 0, 1)
+    sat = (lin.max(1)-lin.min(1))/np.maximum(lin.max(1), 1e-4)
+    sat_face = float(np.median(sat[measured & ~in_band]))
+    lab = _lab(lin[cand]); tone = np.median(_lab(lin[ref]), 0)
+    de = np.linalg.norm(lab-tone, axis=1)
+    # On the ear itself (within 2 mm of ear vertices) the photo only ever sees the rim edge-on: use a tighter
+    # colour limit there; the band around it keeps max_de.
+    on_ear = distance[cand] < .002
+    limit = np.where(on_ear, float(os.environ.get('VHUMAN_EAR_MAX_DE_ON', 5.)), max_de)
+    bad = (weight[cand] < min_weight) | (sat[cand] < sat_ratio*sat_face) | (de > limit)
+    out = measured.copy(); out[np.flatnonzero(cand)[bad]] = False
+    islands = 0
+    if points is not None:
+        # Specks and slivers: photographed texels near the ear whose neighbourhood is mostly unphotographed.
+        from scipy.spatial import cKDTree
+        near = np.flatnonzero(out & (distance < max(island_radius, band)))
+        if len(near):
+            _, j = cKDTree(points).query(points[near], k=island_k)
+            frac = out[j].mean(1)
+            drop = near[frac < island_frac]; out[drop] = False; islands = len(drop)
+    return out, dict(band_m=band, band_texels=int(in_band.sum()), band_measured=int(cand.sum()), rejected=int(bad.sum()), islands_removed=islands,
+                     face_saturation=sat_face, ring_tone_lab=tone.tolist())
+
+
+def fill_ear_band(distance, points, normals, completed, measured, source_log=None, source_points=None, *,
+                  band=None, fade=.003, source_max=.02, k=48, detail=.5, structure=None, ao=None, ao_gamma=None,
+                  lum_clip=.25, chroma_clip=.05):
+    """Replace unmeasured ear-band texels by a smooth tone from reliable skin around the ear (texels
+    ``band``..``source_max`` m away, measured or prior-filled), plus bounded high-pass detail from photographed
+    face skin; cross-fade over ``fade`` m. Measured texels are unchanged."""
+    from scipy.spatial import cKDTree
+    from .ear_texture import exemplar_residual
+    band = float(os.environ.get('VHUMAN_EAR_BAND', '.010')) if band is None else band
+    source_max = max(source_max, band+.014)
+    target = (distance < band+fade) & ~measured
+    source = (distance >= band) & (distance < source_max)
+    if not target.any() or source.sum() < 64:
+        return completed, dict(filled=0)
+    log = np.log(np.maximum(completed, 1e-4))
+    d, j = cKDTree(points[source]).query(points[target], k=min(k, int(source.sum())))
+    w = 1/np.maximum(d, 1e-3)**2
+    tone = (log[source][j]*w[..., None]).sum(1)/w.sum(1, keepdims=True)
+    structure = float(os.environ.get('VHUMAN_EAR_STRUCTURE', '1')) if structure is None else structure
+    ao_gamma = float(os.environ.get('VHUMAN_EAR_AO', '.35')) if ao_gamma is None else ao_gamma
+    if structure:
+        # Keep the completion's own relative pattern (lighter concha, darker rim) but clamp it: luminance to
+        # +-lum_clip, chroma to +-chroma_clip in log space, so grey/backdrop chroma cannot come back.
+        dt, jt = cKDTree(points[target]).query(points[target], k=min(32, int(target.sum())))
+        wt = np.exp(-(dt/.004)**2)
+        local = (log[target][jt]*wt[..., None]).sum(1)/wt.sum(1, keepdims=True)
+        rel = log[target]-local
+        lum = np.clip(rel.mean(1, keepdims=True), -lum_clip, lum_clip)
+        chroma = np.clip(rel-rel.mean(1, keepdims=True), -chroma_clip, chroma_clip)
+        tone = tone + structure*(lum+chroma)
+    if ao is not None and ao_gamma:
+        tone = tone + ao_gamma*np.log(np.clip(ao[target], .2, 1.))[:, None]
+    detail = float(os.environ.get('VHUMAN_EAR_DETAIL', detail))
+    if detail and source_log is not None and len(source_points) >= 256:
+        tone = tone + detail*exemplar_residual(points[target], normals[target], source_points, source_log)
+    t = np.clip((band+fade-distance[target])/fade, 0, 1); t = t*t*(3-2*t)
+    out = completed.copy()
+    out[target] = np.exp(t[:, None]*tone+(1-t[:, None])*log[target])
+    out[measured] = completed[measured]
+    return np.clip(out, 0, 1), dict(filled=int(target.sum()), source_texels=int(source.sum()), detail=detail,
+                                    structure=structure, ao_gamma=ao_gamma if ao is not None else 0.)
+
+
 def estimate(rgb, normals, confidence):
     rgb = srgb_to_linear(np.asarray(rgb)/255.)
     n = np.asarray(normals, float)
@@ -268,7 +359,7 @@ def magnification_weight(pixels, yy, xx, res, cap):
 
 def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=512, roughness=.55, f0=.028, spatial_materials=False,
                   protect_front=False, silhouette_guard_px=0., feather_px=0., gain_match=False, front_blend=False, background_reject=False,
-                  min_facing=0., magnification_cap=0., skin_prior=None, delight='sh1'):
+                  min_facing=0., magnification_cap=0., skin_prior=None, delight='sh1', ear_points=None):
     """Bake the skin basecolor/ORM/specular atlas from the portrait (+ generated) views, fusing per-view delit albedo.
 
     Opt-in multiview cleanup (all off by default; 2026-11-01 Cycles study):
@@ -416,6 +507,14 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
             spatial=dict(regions=reports,accepted_samples=int(accepted.sum()),
                          method='four UV regions; supplied calibration, held-out light improvement gate')
     measured = weight > .1
+    ear_report = None
+    if skin_prior is not None and ear_points is not None and len(ear_points):
+        # Ear band: grazing rim texels carry backdrop/highlight; reject them so the ear fill replaces them.
+        ear_dist = ear_distance(neutral_points, ear_points)
+        fused_now = accum/np.maximum(weight[:,None],1e-9)
+        measured, ear_report = gate_ear_band(ear_dist, fused_now, weight, measured, points=neutral_points)
+        dropped = (weight > .1) & ~measured
+        weight = np.where(dropped, 0., weight); accum[dropped] = 0.
     if not measured.any():
         raise ValueError('no visible skin texels; check camera and winding')
     color = np.zeros((res,res,3), float)
@@ -434,6 +533,14 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     else:
         completed,completion_confidence,completion_report=harmonic_atlas(neutral_points,neutral_normals,
                                   accum/np.maximum(weight[:,None],1e-9),measured,yy,xx,res)
+    if ear_report is not None:
+        face = measured & (ear_dist > .02)
+        tv = transfer_vectors(neutral, triangles)
+        texel_ao = np.clip((tv[triangles[t]]*b[..., None]).sum(1)[:, 0]/np.pi, 0, 1)
+        completed, fill_report = fill_ear_band(ear_dist, neutral_points, neutral_normals, completed, measured,
+                                               np.log(np.maximum(completed[face], 1e-4)), neutral_points[face], ao=texel_ao)
+        ear_report = dict(ear_report, fill=fill_report)
+        completion_report = dict(completion_report, ear_band=ear_report)
     from .texture_completion import feather
     completed,seam_report=feather(neutral_points,neutral_normals,completed,np.clip(weight,0,1))
     color[yy,xx] = completed

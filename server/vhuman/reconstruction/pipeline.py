@@ -258,6 +258,7 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
                 depth_report.update(rejected=str(exc),applied_to_geometry=False)
             (staging/'depth.json').write_text(json.dumps(depth_report,indent=2))
         anatomy = {}
+        ear_points = None
         if face_model == 'gnm_v3':
             from ..rig.gnm_model import GNMModel
             full = GNMModel()
@@ -286,6 +287,7 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
                 component[full.group(name)[full.data['triangles']].all(1)] = i
             if (component<0).any():
                 raise ValueError('GNM anatomy triangles lack material component')
+            ear_points = full_capture[0][full.group('ears')]
             anatomy = dict(full_neutral=full_rest.astype(np.float32),full_captured=full_capture.astype(np.float32),
                 full_triangles=full.data['triangles'],full_triangle_uvs=full.data['triangle_uvs'],
                 full_component_ids=component,component_names=component_names,
@@ -301,7 +303,8 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
                                           protect_front=protect_front,skin_prior=skin_prior,
                                           # With a texture prior, grazing front-view texels (highlight and background bleed) are refilled.
                                           min_facing=SKIN_PRIOR_MIN_FACING if skin_prior else 0.,
-                                          delight='sh9' if skin_prior else 'sh1')
+                                          delight='sh9' if skin_prior else 'sh1',
+                                          ear_points=ear_points if skin_prior else None)
         if texture_sources:
             material['texture_sources']=dict(status='delit copies used for texture baking only; geometry/landmarks from originals',views=texture_sources)
         if detail_um:
