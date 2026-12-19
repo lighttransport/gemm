@@ -7,6 +7,7 @@ hip_qimg_dit_step; per-block modulation is computed exactly from host BF16 weigh
 See EDIT_PORT_PLAN.md for the parity investigation behind this layout.
 """
 import ctypes
+import sys
 import os
 from pathlib import Path
 import time
@@ -225,6 +226,59 @@ class HostModulation:
         return self.cache[key][0], self.cache[key][1], self.cache[0.0][0]
 
 
+STREAM_SUFFIXES = ('attn.to_q', 'attn.to_k', 'attn.to_v', 'attn.to_out.0', 'attn.add_q_proj', 'attn.add_k_proj',
+                   'attn.add_v_proj', 'attn.to_add_out', 'img_mlp.net.0.proj', 'img_mlp.net.2', 'txt_mlp.net.0.proj',
+                   'txt_mlp.net.2')
+
+
+def build_stream_lora(specs, n_blocks=60, cache_dir=None):
+    """LoRA specs ('path[:weight]') -> one BF16 safetensors with per-linear lora_down [r,in] and scale-folded lora_up
+    [out,r] for the 12 streamed linears of each block (several LoRAs concatenated along r, padded to r % 32 == 0),
+    read by the streamed runner via QIMG_STREAM_LORA. Modulation-layer deltas are merged by HostModulation instead.
+    Returns (path, info); the file is cached by the specs' paths, sizes, mtimes and weights."""
+    import hashlib, json
+    ident = []
+    for spec in specs:
+        path, _, weight = spec.partition(':')
+        st = os.stat(path); ident.append([os.path.realpath(path), st.st_size, st.st_mtime, weight or '1.0'])
+    key = hashlib.sha256(json.dumps(ident).encode()).hexdigest()[:16]
+    root = Path(cache_dir) if cache_dir else Path(__file__).resolve().parents[2] / 'tmp/qimg-loracache'
+    out = root / f'{key}.safetensors'; meta = root / f'{key}.json'
+    if out.is_file() and meta.is_file():
+        return out, json.loads(meta.read_text())
+    sys.path.insert(0, str(Path(__file__).resolve().parent / 'tools'))
+    from svdquant_from_bf16 import LoraMerge
+    from safetensors.torch import save_file
+    merge = LoraMerge(specs)
+    tensors = {}; used = set()
+    for b in range(n_blocks):
+        for suf in STREAM_SUFFIXES:
+            name = f'transformer_blocks.{b}.{suf}'
+            parts = merge.by_module.get(name)
+            if not parts:
+                continue
+            down = torch.cat([A for A, _, _ in parts], 0)
+            up = torch.cat([B * sc for _, B, sc in parts], 1)
+            pad = (-down.shape[0]) % 32
+            if pad:
+                down = torch.cat([down, down.new_zeros(pad, down.shape[1])], 0)
+                up = torch.cat([up, up.new_zeros(up.shape[0], pad)], 1)
+            tensors[name + '.lora_down'] = down.to(torch.bfloat16).contiguous()
+            tensors[name + '.lora_up'] = up.to(torch.bfloat16).contiguous()
+            used.add(name)
+    mod_names = {m for m in merge.by_module if m.endswith(('img_mod.1', 'txt_mod.1'))}
+    other = sorted(set(merge.by_module) - used - mod_names)
+    if other:
+        print(f'[lora] WARNING: {len(other)} LoRA modules not applied by the streamed DiT, e.g. {other[:4]}', file=sys.stderr)
+    root.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(f'.{os.getpid()}.tmp')
+    save_file(tensors, str(tmp)); tmp.replace(out)
+    info = dict(specs=list(specs), streamed_linears=len(used), modulation_modules=len(mod_names), unapplied=other,
+                bytes=sum(t.numel() * 2 for t in tensors.values()))
+    meta.write_text(json.dumps(info, indent=1))
+    return out, info
+
+
 def load_pipeline(base, int4_path, *, zero_cond_t=None, mod_source=None, mod_loras=(), mode='int4'):
     """Edit-Plus pipeline (cuda device, tiled cuda VAE, CPU text encoder) whose transformer forward is NativeDiT.
 
@@ -241,6 +295,13 @@ def load_pipeline(base, int4_path, *, zero_cond_t=None, mod_source=None, mod_lor
     host_mod = os.environ.setdefault('QIMG_HOST_MOD', '1') == '1'   # read by hip_qimg_load_dit_int4
     if mode in ('bf16', 'gguf') and not host_mod:
         raise ValueError('the BF16 streamed DiT needs QIMG_HOST_MOD=1')
+    lora_info = None
+    if mode in ('bf16', 'gguf'):
+        if mod_loras:
+            lora_path, lora_info = build_stream_lora(list(mod_loras))
+            os.environ['QIMG_STREAM_LORA'] = str(lora_path)
+        else:
+            os.environ.pop('QIMG_STREAM_LORA', None)
     native = NativeDiT(int4_path, mode=mode)
     mods = HostModulation(base, mod_source, mod_loras) if host_mod else None
     holder = {}
@@ -276,5 +337,6 @@ def load_pipeline(base, int4_path, *, zero_cond_t=None, mod_source=None, mod_lor
     type(pipe)._execution_device = property(lambda self: torch.device('cuda'))
     pipe.native = native
     pipe.host_mod = mods
+    pipe.stream_lora = lora_info
     holder['pipe'] = pipe
     return pipe

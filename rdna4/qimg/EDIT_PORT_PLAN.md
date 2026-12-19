@@ -173,7 +173,12 @@ through two slots on a non-blocking `copy_stream`. Block L+1 is prefetched while
   (`qimg_gguf_dequant.hip`, kernels ported from `rdna4/llm`; Q8_0 uses the native 34-byte block).
 - **Python.** `NativeEditor(weights='bf16'|'gguf', vram_budget_mib=...)`, or `QWEN_EDIT_NATIVE_WEIGHTS` and
   `QIMG_VRAM_BUDGET_MB`. The DiT gets the budget minus `VHUMAN_QIMG_TORCH_RESERVE_MIB` (default 1536).
-  LoRA merge is not implemented for these modes.
+- **LoRAs (unmerged).** `build_stream_lora` (qimg_edit_native.py) writes one cached BF16 file
+  (`tmp/qimg-loracache`) with per-linear `lora_down` [r,in] and scale-folded `lora_up` [out,r] for the 12
+  streamed linears. Several LoRAs are concatenated along r and padded to a multiple of 32. The runner reads the
+  file through `QIMG_STREAM_LORA` and appends each block's A/B to its streamed chunk. Each linear computes
+  Y = [X | X·Aᵀ]·[W | s·B]ᵀ + b in one tiled GEMM, with the second K phase as the INT4 path uses.
+  Modulation-layer deltas are still merged in `HostModulation`. Unlike the INT4 packs, no per-LoRA build is needed.
 
 **Parity** (`tools/bf16_stream_parity.py`): one edit-layout DiT call on 2×8×8 latent tokens plus 24 text tokens,
 compared with diffusers BF16 on the CPU, noisy segment only.
@@ -183,6 +188,15 @@ compared with diffusers BF16 on the CPU, noisy segment only.
 | BF16 streamed | 0.999840 | 1.8% |
 | GGUF Q4_K_M streamed (GGUF modulation) | 0.999527 | 3.2% |
 | INT4 int4mix-r128 pack (resident) | 0.999206 | 4.0% |
+
+With the multiple-angles LoRA (`qie2511-multiple-angles`, weight 1.0; all 840 modules applied), against the
+diffusers BF16 reference with the LoRA merged:
+
+| weights | cos | rel_l2 |
+|---|---|---|
+| BF16 streamed + unmerged LoRA | 0.999856 | 1.7% |
+| GGUF Q4_K_M streamed + unmerged LoRA | 0.999651 | 2.7% |
+| GGUF without the LoRA (control) | 0.995904 | 14.4% |
 
 **End to end at 1024² with one reference, 20 steps, `QIMG_VRAM_BUDGET_MB=7168`** (`agentic/hair_m0` on
 mh_000000, GPU not shared):

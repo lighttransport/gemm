@@ -99,7 +99,8 @@ def make_editor(backend=None, model_root=ROOT, offload_blocks=0, *, loras=None, 
         and (REPO/'rdna4/qimg/libhip_qimg.so').is_file()
     if backend=='native' and not native:
         raise ValueError('native Edit-2511 requires ROCm Torch, the HIP library and the mixed INT4 weights')
-    if native and backend in ('native','auto') and loras:
+    streamed=(native_weights or os.environ.get('QWEN_EDIT_NATIVE_WEIGHTS','int4'))!='int4'   # LoRAs applied unmerged
+    if native and backend in ('native','auto') and loras and not streamed:
         try:
             select_native_pack(model_root,[parse_lora_spec(s) for s in loras])
         except ValueError:
@@ -229,13 +230,13 @@ class NativeEditor:
             else:   # the same Q4_K_M GGUF as the diffusers fallback; modulation is dequantized from it on the host
                 mod_source=str(Path(os.environ.get('QWEN_EDIT_GGUF',str(model_root/GGUF.name))))
                 if not Path(mod_source).is_file():raise ValueError('GGUF weights not found: '+mod_source)
-            if specs:raise NotImplementedError('LoRA merge into the streamed native DiT is not implemented yet')
             if budget:
                 reserve=int(os.environ.get('VHUMAN_QIMG_TORCH_RESERVE_MIB','1536'))
                 os.environ['QIMG_DIT_VRAM_MB']=str(max(budget-reserve,512))
             os.environ['QIMG_HOST_MOD']='1'
             pack=dict(file=mod_source,sha256=None,recipe=weights+', block-streamed')
-            self.pipe=load_pipeline(str(model_root/'base'),mod_source,mod_source=mod_source,mode=weights)
+            self.pipe=load_pipeline(str(model_root/'base'),mod_source,mod_source=mod_source,mode=weights,
+                                    mod_loras=[f"{s['path']}:{s['weight']}" for s in specs])
         else:
             pack,registry=select_native_pack(model_root,specs)
             mod_source=registry.get('bf16_transformer')
@@ -245,7 +246,7 @@ class NativeEditor:
                            weights_sha256=pack.get('sha256'),pack_recipe=pack.get('recipe'),encoder_device=encoder_device,
                            host_modulation_source=mod_source,host_modulation_cache=str(getattr(self.pipe.host_mod,'disk','')),
                            loras=[dict(path=str(s['path'].resolve()),sha256=sha256(s['path']),adapter=s['adapter'],weight=s['weight'],
-                                       merged='pack + host modulation') for s in specs])
+                                       merged=('unmerged low-rank in the streamed DiT + host modulation' if weights!='int4' else 'pack + host modulation')) for s in specs])
         encoder=self.pipe.text_encoder
         if encoder_device=='cuda':
             encoder.to(device='cpu',dtype=torch.bfloat16);stream_decoder_layers(encoder,self.device)

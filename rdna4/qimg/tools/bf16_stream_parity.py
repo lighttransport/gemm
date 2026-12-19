@@ -32,10 +32,12 @@ def native(a):
     import os
     os.environ['QIMG_HOST_MOD'] = '1'
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from qimg_edit_native import NativeDiT, HostModulation
+    from qimg_edit_native import NativeDiT, HostModulation, build_stream_lora
     x = inputs(a.seed, a.hw, a.txt)
+    if a.lora:
+        path, info = build_stream_lora(a.lora); os.environ['QIMG_STREAM_LORA'] = str(path); print('lora', info)
     dit = NativeDiT(dict(bf16=BF16, int4=INT4, gguf=GGUF)[a.mode], mode=a.mode)
-    mods = HostModulation(BASE, GGUF if a.mode == 'gguf' else BF16)
+    mods = HostModulation(BASE, GGUF if a.mode == 'gguf' else BF16, a.lora)
     dit.set_mod_vectors(*mods(float(x['t'])))
     out = dit.step(x['tokens'], x['txt'], float(x['t']) * 1000., [tuple(s) for s in x['shapes']], True)
     t0 = time.time(); out2 = dit.step(x['tokens'], x['txt'], float(x['t']) * 1000., [tuple(s) for s in x['shapes']], True)
@@ -49,6 +51,15 @@ def oracle(a):
     x = inputs(a.seed, a.hw, a.txt)
     torch.set_num_threads(a.threads)
     m = QwenImageTransformer2DModel.from_pretrained(BF16, torch_dtype=torch.bfloat16).eval()
+    if a.lora:   # exact merged reference: W += s * B @ A in f32, rounded to BF16
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from svdquant_from_bf16 import LoraMerge
+        merge = LoraMerge(a.lora); mods = dict(m.named_modules()); n = 0
+        with torch.no_grad():
+            for name in merge.by_module:
+                if name in mods and hasattr(mods[name], 'weight'):
+                    w = mods[name].weight; w.copy_(merge.apply(name, w.float()).to(w.dtype)); n += 1
+        print(f'oracle merged {n}/{len(merge.by_module)} LoRA modules')
     t0 = time.time()
     with torch.no_grad():
         out = m(hidden_states=torch.from_numpy(x['tokens'])[None].bfloat16(),
@@ -82,5 +93,6 @@ if __name__ == '__main__':
     ap.add_argument('--hw', type=int, default=8)
     ap.add_argument('--txt', type=int, default=24)
     ap.add_argument('--threads', type=int, default=16)
+    ap.add_argument('--lora', action='append', default=[], help='path[:weight], repeatable')
     a = ap.parse_args()
     dict(native=native, oracle=oracle, compare=compare)[a.cmd](a)

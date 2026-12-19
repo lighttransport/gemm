@@ -253,6 +253,9 @@ struct hip_qimg_runner {
     void **bf16_res;                 /* [n_blocks] resident device chunks (NULL when streamed) */
     void *bf16_slot[2];
     size_t *st_wofs, *st_bytes;      /* [n_blocks*12] weight offsets in a block chunk, [n_blocks] chunk bytes */
+    /* Unmerged LoRA (QIMG_STREAM_LORA=<safetensors>): per-linear BF16 down [rank,n_in] and scaled up [n_out,rank],
+     * appended to the block chunk; Y = X W^T + (X down^T) up^T via the tiled GEMM's second K phase. */
+    size_t *st_ldofs, *st_luofs; int *st_lrank; void *cur_chunk; int n_lora_linears;
     int use_ggw; void *gg_ctx; int *gg_type; unsigned short *gg_wb; size_t gg_wb_cap;  /* GGUF quant streaming */
     hipModule_t mod_gg; hipFunction_t fn_gg[4];   /* Q4_K, Q5_K, Q6_K, Q8_0 -> BF16 */
     double bf16_wait_ms; int bf16_wait_n;
@@ -1329,10 +1332,18 @@ static void *qimg_gg_dequant(hip_qimg_runner *r, void *W, int type, int n_out, i
 
 /* Dense BF16 weight [n_out, n_in] (streamed or resident) through the tiled WMMA GEMM; X is F32. The output
  * is BF16-rounded like the diffusers BF16 module; fc1 takes the fused GELU epilogue (pending_gelu). */
-static void qimg_bf16_linear(hip_qimg_runner *r, void *Y, void *W, void *X, void *bias, int n_out, int n_in, int n_tok) {
+static void qimg_bf16_linear(hip_qimg_runner *r, void *Y, void *W, void *X, void *bias, int n_out, int n_in, int n_tok,
+                             void *lora_down, void *lora_up, int rank) {
     long nx = (long)n_tok * n_in; int act = r->pending_gelu ? 2 : 0;
-    if (!W || qimg_tl_reserve(r, (size_t)nx, 1, 0) != 0) { r->step_error = 1; return; }
+    if (!W || qimg_tl_reserve(r, (size_t)nx, (size_t)(rank > 0 ? rank : 1) * n_tok, 0) != 0) { r->step_error = 1; return; }
     qimg_tl_cast(r, r->tl_xs, X, NULL, n_in, nx);
+    if (rank > 0) {   /* dt = X down^T (split-K), then Y = [X | dt] [W | up]^T + bias in one GEMM */
+        int splits = n_in >= 2048 ? QIMG_LORA_SPLITS : 1; long nd = (long)n_tok * rank;
+        qimg_tl_gemm_split(r, 0, r->i4_dt, lora_down, NULL, r->tl_xs, NULL, rank, n_in, n_tok, 0, splits);
+        void *ra[] = {&r->tl_dtb, &r->i4_dt, &splits, &nd};
+        hipModuleLaunchKernel(r->fn_splitk_bf16, (unsigned)((nd + 255) / 256), 1, 1, 256, 1, 1, 0, NULL, ra, NULL);
+        qimg_tl_gemm_full(r, 0, Y, W, NULL, r->tl_xs, bias, n_out, n_in, n_tok, act, 1, r->tl_dtb, lora_up, rank);
+    } else
     qimg_tl_gemm(r, 0, Y, W, NULL, r->tl_xs, bias, n_out, n_in, n_tok, act);
     op_bf16_trunc(r, Y, n_out * n_tok);
     if (act) r->gelu_fused = 1;
@@ -1423,7 +1434,11 @@ static void op_proj(hip_qimg_runner *r, void *Y, void *W, void *X, void *bias,
     }
     if (r->use_int4 && r->int4_linears) { op_int4_linear(r, Y, X, &r->int4_linears[(size_t)blk*12 + slot], n_tok); return; }
     if (r->use_ggw) { W = qimg_gg_dequant(r, W, r->gg_type[(size_t)blk * 12 + slot], n_out, n_in); if (!W) { r->step_error = 1; return; } }
-    if (r->use_bf16w) { qimg_bf16_linear(r, Y, W, X, bias, n_out, n_in, n_tok); return; }
+    if (r->use_bf16w) {
+        int rk = r->st_lrank ? r->st_lrank[(size_t)blk * 12 + slot] : 0;
+        void *ld = rk ? (char *)r->cur_chunk + r->st_ldofs[(size_t)blk * 12 + slot] : NULL;
+        void *lu = rk ? (char *)r->cur_chunk + r->st_luofs[(size_t)blk * 12 + slot] : NULL;
+        qimg_bf16_linear(r, Y, W, X, bias, n_out, n_in, n_tok, ld, lu, rk); return; }
     if (r->use_int8 && r->i8_ws) {   /* W is the streamed int8 weight; scales resident at [blk,slot] */
         size_t ix = (size_t)blk * QIMG_I8_PER_BLOCK + slot;
         op_gemm_int8(r, Y, W, r->i8_ws[ix], r->use_int8_smooth ? r->i8_sm[ix] : NULL, X, bias, n_out, n_in, n_tok);
@@ -2595,6 +2610,7 @@ static void *qimg_bf16_up_auto(hip_qimg_runner *r, const char *name, int *is_fp8
 
 /* Point blk's 12 weight fields into block b's chunk (resident or a stream slot). */
 static void qimg_bf16_bind(hip_qimg_runner *r, qimg_block_gpu *blk, void *chunk, int b) {
+    r->cur_chunk = chunk;
     for (int j = 0; j < 12; j++) *(void **)((char *)blk + qimg_bf16_wfield[j]) = (char *)chunk + r->st_wofs[(size_t)b * 12 + j];
 }
 /* Queue the H2D copy of streamed block b into its slot once the slot's previous user has finished. */
@@ -2616,10 +2632,54 @@ static void qimg_bf16_release(hip_qimg_runner *r) {
     r->bf16_nst = 0;
     if (r->gg_ctx) { gguf_close((gguf_context *)r->gg_ctx); r->gg_ctx = NULL; }
     if (r->gg_wb) { hipFree(r->gg_wb); r->gg_wb = NULL; r->gg_wb_cap = 0; }
+    free(r->st_ldofs); free(r->st_luofs); free(r->st_lrank); r->st_ldofs = r->st_luofs = NULL; r->st_lrank = NULL;
     free(r->st_wofs); r->st_wofs = NULL; free(r->st_bytes); r->st_bytes = NULL; free(r->gg_type); r->gg_type = NULL;
     /* gpu_blocks hold only biases/norms here, for every block (not just n_preloaded) */
     if (r->gpu_blocks) { for (int b = 0; b < r->n_blocks; b++) qimg_free_block(&r->gpu_blocks[b]); free(r->gpu_blocks); r->gpu_blocks = NULL; }
     r->n_preloaded = 0; r->use_bf16w = 0; r->use_ggw = 0;
+}
+
+/* Optional LoRA file (logical names transformer_blocks.<b>.<suffix>.lora_down / .lora_up, BF16, rank % 32 == 0).
+ * Called per block after the weight layout: extends the chunk and records offsets; fill copies the bytes. */
+static st_context *qimg_stream_lora_open(hip_qimg_runner *r) {
+    const char *p = getenv("QIMG_STREAM_LORA");
+    if (!p || !*p) return NULL;
+    st_context *st = safetensors_open(p);
+    if (!st) { fprintf(stderr, "hip_qimg: cannot open LoRA %s\n", p); return NULL; }
+    r->st_ldofs = (size_t *)calloc((size_t)r->n_blocks * 12, sizeof(size_t));
+    r->st_luofs = (size_t *)calloc((size_t)r->n_blocks * 12, sizeof(size_t));
+    r->st_lrank = (int *)calloc((size_t)r->n_blocks * 12, sizeof(int));
+    return st;
+}
+static int qimg_stream_lora_layout(hip_qimg_runner *r, st_context *ls, int b, size_t *off) {
+    if (!ls) return 0;
+    for (int j = 0; j < 12; j++) {
+        char dn[192], un[192]; int kd, ku;
+        snprintf(dn, sizeof dn, "transformer_blocks.%d.%s.lora_down", b, qimg_bf16_suffix[j]);
+        snprintf(un, sizeof un, "transformer_blocks.%d.%s.lora_up", b, qimg_bf16_suffix[j]);
+        if ((kd = safetensors_find(ls, dn)) < 0 || (ku = safetensors_find(ls, un)) < 0) continue;
+        const uint64_t *sd = safetensors_shape(ls, kd);
+        if (strcmp(safetensors_dtype(ls, kd), "BF16") || strcmp(safetensors_dtype(ls, ku), "BF16") || sd[0] % 32) {
+            fprintf(stderr, "hip_qimg: LoRA %s must be BF16 with rank %% 32 == 0\n", dn); return -1; }
+        size_t i = (size_t)b * 12 + j;
+        r->st_lrank[i] = (int)sd[0];
+        r->st_ldofs[i] = *off; *off += (safetensors_nbytes(ls, kd) + 255) & ~(size_t)255;
+        r->st_luofs[i] = *off; *off += (safetensors_nbytes(ls, ku) + 255) & ~(size_t)255;
+        r->n_lora_linears++;
+    }
+    return 0;
+}
+static void qimg_stream_lora_fill(hip_qimg_runner *r, st_context *ls, int b) {
+    if (!ls) return;
+    for (int j = 0; j < 12; j++) {
+        size_t i = (size_t)b * 12 + j; if (!r->st_lrank[i]) continue;
+        char dn[192], un[192];
+        snprintf(dn, sizeof dn, "transformer_blocks.%d.%s.lora_down", b, qimg_bf16_suffix[j]);
+        snprintf(un, sizeof un, "transformer_blocks.%d.%s.lora_up", b, qimg_bf16_suffix[j]);
+        int kd = safetensors_find(ls, dn), ku = safetensors_find(ls, un);
+        memcpy((char *)r->bf16_host[b] + r->st_ldofs[i], safetensors_data(ls, kd), safetensors_nbytes(ls, kd));
+        memcpy((char *)r->bf16_host[b] + r->st_luofs[i], safetensors_data(ls, ku), safetensors_nbytes(ls, ku));
+    }
 }
 
 static int qimg_cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
@@ -2732,6 +2792,8 @@ int hip_qimg_load_dit_bf16(hip_qimg_runner *r, const char *dir) {
     r->gpu_blocks = (qimg_block_gpu *)calloc((size_t)r->n_blocks, sizeof(qimg_block_gpu));
     r->bf16_host = (void **)calloc((size_t)r->n_blocks, sizeof(void *));
     r->bf16_res = (void **)calloc((size_t)r->n_blocks, sizeof(void *));
+    st_context *ls = qimg_stream_lora_open(r);
+    if (getenv("QIMG_STREAM_LORA") && *getenv("QIMG_STREAM_LORA") && !ls) return -1;
     struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int b = 0; b < r->n_blocks; b++) {
         qimg_block_gpu *g = &r->gpu_blocks[b]; char nm[160];
@@ -2747,6 +2809,7 @@ int hip_qimg_load_dit_bf16(hip_qimg_runner *r, const char *dir) {
                 fprintf(stderr, "hip_qimg: %s missing or not 2-D BF16\n", nm); return -1; }
             r->st_wofs[(size_t)b * 12 + j] = off; off += (safetensors_nbytes(sts[j], ks[j]) + 255) & ~(size_t)255;
         }
+        if (qimg_stream_lora_layout(r, ls, b, &off)) return -1;
         r->st_bytes[b] = off;
         if (hipHostMalloc(&r->bf16_host[b], off, hipHostMallocDefault) != hipSuccess) {
             fprintf(stderr, "hip_qimg: pinned host alloc failed at block %d (%.0f MB)\n", b, off / 1048576.0); return -1; }
@@ -2755,7 +2818,9 @@ int hip_qimg_load_dit_bf16(hip_qimg_runner *r, const char *dir) {
             snprintf(nm, sizeof nm, "transformer_blocks.%d.%s.bias", b, qimg_bf16_suffix[j]);
             *(void **)((char *)g + qimg_bf16_bfield[j]) = qimg_bf16_up_f32(r, nm);
         }
+        qimg_stream_lora_fill(r, ls, b);
     }
+    if (ls) { fprintf(stderr, "hip_qimg: LoRA %s: %d linears\n", getenv("QIMG_STREAM_LORA"), r->n_lora_linears); safetensors_close(ls); }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     return qimg_stream_plan(r, free0, (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) * 1e-9, "BF16");
 }
@@ -2836,6 +2901,8 @@ int hip_qimg_load_dit_gguf(hip_qimg_runner *r, const char *path) {
     r->bf16_host = (void **)calloc((size_t)r->n_blocks, sizeof(void *));
     r->bf16_res = (void **)calloc((size_t)r->n_blocks, sizeof(void *));
     size_t max_el = 0;
+    st_context *ls = qimg_stream_lora_open(r);
+    if (getenv("QIMG_STREAM_LORA") && *getenv("QIMG_STREAM_LORA") && !ls) return -1;
     struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int b = 0; b < r->n_blocks; b++) {
         qimg_block_gpu *gb = &r->gpu_blocks[b]; char nm[160]; int ix[12]; size_t off = 0;
@@ -2856,6 +2923,7 @@ int hip_qimg_load_dit_gguf(hip_qimg_runner *r, const char *path) {
             size_t el = (size_t)t->dims[0] * t->dims[1]; if (el > max_el) max_el = el;
             r->st_wofs[(size_t)b * 12 + j] = off; off += (gguf_tensor_size(g, ix[j]) + 255) & ~(size_t)255;
         }
+        if (qimg_stream_lora_layout(r, ls, b, &off)) return -1;
         r->st_bytes[b] = off;
         if (hipHostMalloc(&r->bf16_host[b], off, hipHostMallocDefault) != hipSuccess) {
             fprintf(stderr, "hip_qimg: pinned host alloc failed at block %d\n", b); return -1; }
@@ -2864,7 +2932,9 @@ int hip_qimg_load_dit_gguf(hip_qimg_runner *r, const char *path) {
             snprintf(nm, sizeof nm, "transformer_blocks.%d.%s.bias", b, qimg_bf16_suffix[j]);
             *(void **)((char *)gb + qimg_bf16_bfield[j]) = qimg_gg_up_f32(g, nm);
         }
+        qimg_stream_lora_fill(r, ls, b);
     }
+    if (ls) { fprintf(stderr, "hip_qimg: LoRA %s: %d linears\n", getenv("QIMG_STREAM_LORA"), r->n_lora_linears); safetensors_close(ls); }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     /* dequant target for the largest linear (BF16) */
     if (hipMalloc((void **)&r->gg_wb, max_el * 2) != hipSuccess) { fprintf(stderr, "hip_qimg: GGUF dequant scratch alloc failed\n"); return -1; }
