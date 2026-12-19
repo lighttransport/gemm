@@ -116,3 +116,25 @@ but its delit (lit-control) texture is still far behind.
 
 Time per subject (RX 9070 XT, power-limited): native ~14 min (inpaint 76 s, delight 119 s, albedo 109 s,
 align 535 s); PyTorch with group offload ~105 min (measured while another process shared the GPU).
+
+## Hybrid: uika-flame texture + MARCUS fill (`hybrid.py`)
+
+uika-flame's mesh/UVs are kept; each texel's 3D point (GT frame) takes the registered MARCUS delit texture
+(nearest surface point within 12 mm, else the MARCUS point in the same direction from the head centre),
+gain-matched to uika's colour over the texels both observe, and replaces uika where uika did not observe.
+5 subjects, `tmp/hybrid_appearance`:
+
+| mode | front LPIPS | +-40 LPIPS | +-90 LPIPS | +-90 DISTS | +-90 CIE76 |
+|---|---:|---:|---:|---:|---:|
+| uika-flame | **0.0292** | 0.0869 | 0.1499 | 0.2355 | 19.59 |
+| uika-marcus (fill unobserved texels) | 0.0315 | 0.0879 | 0.1522 | 0.2413 | 18.45 |
+| uika-marcus-smooth (fill low-passed, outward seam) | 0.0296 | 0.0884 | 0.1564 | 0.2359 | 18.48 |
+| uika-marcus-grey-smooth (+ replace grey observed texels) | 0.0332 | 0.0801 | 0.1467 | **0.2350** | **17.90** |
+| uika-greyfix (control: same gate, flat uika mean colour) | 0.0367 | 0.0812 | **0.1442** | 0.2369 | 18.14 |
+
+Filling only uika's unobserved texels does not help: MARCUS's mottled albedo costs more LPIPS than its colour
+gains (CIE76 improves ~1 unit). The one real gain comes from replacing uika texels marked observed in
+`skin_coverage.png` that are grey (saturation < 0.12: 6-18% of observed texels, in front of the ears and on the
+neck; grazing-angle samples of background/clothing). The control shows that this gain does not need MARCUS: a
+flat fill with uika's own mean skin colour does as well (+-90 0.1442 vs 0.1467). Takeaway for vhuman: gate
+`skin_coverage` against such grey/low-confidence texels before completion; MARCUS is not worth adding.
