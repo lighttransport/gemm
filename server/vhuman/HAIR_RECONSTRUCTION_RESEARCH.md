@@ -1,0 +1,206 @@
+# Research: hair reconstruction from one image or several views
+
+Research date: 2026-12-19. Status: proposal only. Nothing in this document has
+been implemented or measured. Licenses were read from the repository LICENSE
+file or model card on that date. Cells marked "unverified" still need a check
+before use. Publisher GPU figures are not measurements on our AMD hardware.
+
+Scope of phase 1:
+- **A.** A Gaussian-splat hair layer: geometry plus view-dependent color.
+- **B.** Strand geometry: guide curves and interpolated strands, geometry only.
+
+Hair BSDF estimation (Marschner/Chiang parameters), physics and rig coupling
+are deferred.
+
+## Recommendation
+
+Build our own pipeline in the style of UniHair. Do not run the UniHair
+checkout itself on the default path. It has four stages:
+
+1. **Separate hair from head with i2i.** Qwen-Image-Edit 2511 produces a bald
+   version of the portrait. GNM/GMR is fitted to that image to give the scalp.
+2. **Generate the missing views.** Qwen with the Multiple-Angles LoRA renders
+   the unseen sides. The agent judge rejects views that change the hairstyle.
+3. **Fit hair Gaussians.** Start from a shell made by TRELLIS.2 or Pixal3D and
+   fit the Gaussians in the volume between that shell and the scalp.
+4. **Trace strands.** Follow a 3D orientation field from scalp roots.
+
+Every default-path component listed below is MIT or Apache-2.0. Non-commercial
+strand priors (DiffLocks, Perm weights, NeuralHaircut, HAAR, MonoHair,
+GaussianHaircut) are opt-in benchmarks and teachers only.
+
+The main gap is the same as for skin: no permissively licensed strand dataset
+or prior exists. The long-term fix is a procedural Blender groom generator. It
+gives us cleared training data and ground truth.
+
+## UniHair as the starting point
+
+[UniHair](https://unihair24.github.io/) (SIGGRAPH Asia 2024) takes one image
+and produces 3D Gaussian hair. It works in three stages:
+
+1. A Zero123-style diffusion model generates multiple views, using the bald
+   head as a 3D proxy.
+2. 3DGS is fitted in three passes: coarse, then refined, then enhanced.
+3. Strand-aligned Gaussians come from orientation supervision.
+
+Its repository ([PAULYZHENG/UniHair](https://github.com/PAULYZHENG/UniHair)) is
+MIT. It vendors Zero123 weights, 3DDFA_V2 and diff-gaussian-rasterization,
+which each carry their own license. diff-gaussian-rasterization from Inria is
+non-commercial. So "UniHair is MIT" is not true end to end.
+
+We reuse the ideas and none of those dependencies:
+
+| UniHair part | Our replacement |
+|---|---|
+| Bald-head proxy from 3DDFA_V2 | GNM/GMR fit to the Qwen "bald" edit (existing `reconstruction/gnm_fit.py` and GMR path) |
+| Zero123 views | Qwen Multiple-Angles LoRA (`reconstruction/mv_qwen.py`, `agentic/stages/gen_angles.py`) |
+| Inria rasterizer | Our own splatter (`agentic/uika_splat.c`), or a permissive rasterizer such as gsplat (Apache-2.0, unverified for ROCm) |
+| Orientation supervision | In-house Gabor orientation maps |
+
+The original UniHair checkout can run as an opt-in A/B reference, as MARCUS
+does for texture.
+
+## Candidates
+
+### Hair methods
+
+| Method | Input → output | License (declared) | Use |
+|---|---|---|---|
+| [UniHair](https://github.com/PAULYZHENG/UniHair) SIGGRAPH Asia 2024 | 1 image → Gaussians | MIT code; its dependencies are not all permissive | Design reference; opt-in A/B |
+| [HairGS](https://github.com/yimin-pan/hair-gs) 2025 | multiview → 3DGS → strands | MIT | Best permissive reference for turning Gaussians into strands (deliverable B). Check its rasterizer dependency |
+| [StrandHead](https://github.com/XiaokunSun/StrandHead) 2025 | text → strand head (SDS) | MIT | Ideas for strand-Gaussian rendering and losses |
+| [Perm](https://github.com/c-he/perm) ICLR 2025 | parametric strand model | MIT code; the weights are trained on USC-HairSalon, and Adobe-trained parts need a separate license | Retrain the architecture on our own grooms; released weights are opt-in |
+| [DiffLocks](https://github.com/Meshcapade/difflocks) CVPR 2025 | 1 image → about 100K strands | Custom license, non-commercial research only (model, data and code) | Opt-in quality ceiling for single-image strands |
+| [MonoHair](https://github.com/KeyuWu-CS/MonoHair) CVPR 2024 | video → strands | CC BY-NC 4.0 | Opt-in; read for its orientation-field lifting design |
+| [GaussianHaircut](https://github.com/eth-ait/GaussianHaircut) ECCV 2024 | video → strand-aligned Gaussians | CC BY-NC-SA 4.0 | Opt-in; closest to our target A+B |
+| [NeuralHaircut](https://github.com/egorzakharov/NeuralHaircut) ICCV 2023 | multiview/video → strands | CC BY-NC 4.0 | Opt-in |
+| [HairStep](https://github.com/GAP-LAB-CUHK-SZ/HairStep) CVPR 2023 | 1 image → strand map + depth → strands | CC BY-NC 4.0; HiSa/HiDa data license unverified | Opt-in; the strand-map representation is worth copying |
+| [HAAR](https://github.com/Vanessik/HAAR) CVPR 2024 | text → strands | CC BY-NC 4.0 | Opt-in |
+
+### Data
+
+| Dataset | License | Note |
+|---|---|---|
+| [DiffLocks set](https://github.com/Meshcapade/difflocks) | Non-commercial | 40K synthetic Blender grooms with renders. Best scale, opt-in only |
+| [CT2Hair](https://github.com/facebookresearch/CT2Hair) | CC BY-NC 4.0 | 10 real scanned grooms; opt-in evaluation |
+| USC-HairSalon | unverified; believed research-only | 343 grooms; Perm weights depend on it |
+| Hair20K, CHUS | not found | Do not plan on them |
+| **In-house procedural grooms** | ours | Proposed: Blender geometry nodes / hair curves on GNM scalps × style parameters. Rendering the grooms on MetaHuman-like heads gives ground truth images, masks, orientation maps and strands |
+| MetaHuman grooms (`metahuman/`) | UE EULA | Usable as internal evaluation ground truth only; do not train a distributable prior on it. Check the EULA before using it beyond that |
+
+No permissively licensed (MIT/Apache/BSD/CC-BY/CC0) strand dataset or
+trained strand prior was found.
+
+### Building blocks
+
+| Block | Candidate | License | Default? |
+|---|---|---|---|
+| i2i: bald edit, multiview, hair completion | [Qwen-Image-Edit-2511](https://huggingface.co/Qwen/Qwen-Image-Edit-2511) + Multiple-Angles LoRA | Apache-2.0 | Yes |
+| Image → 3D shell | [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) | MIT repo; its default pipeline pulls DINOv3 (see `agentic/TEXTURE_SOURCES.md`) | Yes, shape stage only after a dependency audit |
+| Image → 3D shell | Pixal3D (this repo) | in-house | Yes |
+| Image → 3D | [Hunyuan3D-2.1](https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1) | Community license, excludes EU, UK and South Korea | No |
+| Segmentation | [SAM 3](https://github.com/facebookresearch/sam3) (already in `agentic/sam3_ears.py`) | Custom "SAM License" | Review its terms first. Fallback: BiSeNet face parsing (`face_parsing.py`) plus a matte from the difference between the original and the bald image |
+| Normals / depth | [Sapiens](https://github.com/facebookresearch/sapiens) | CC BY-NC 4.0 | Opt-in only |
+| 2D orientation | Gabor filter bank (in-house) | ours | Yes |
+| Splat rasterizer | `agentic/uika_splat.c`, or gsplat | ours / Apache-2.0 (unverified) | Yes |
+
+## Pipeline
+
+All stages are run as agentic stages (`agentic/loop.py`, `propose.py`,
+`judge.py`, `gate.py`, `vlm.py`), as for ears.
+
+**Model flags.** Every stage records which models it used. A run is
+default-safe only if every model it used is permissive. Opt-in models need
+`--allow-nc-hair`.
+
+1. **Hair/head separation.**
+   - Qwen edits the portrait to "same person, bald, same pose and lighting".
+   - The existing GNM/GMR fit runs on the bald image to give the scalp and
+     skull shell.
+   - Hair region = SAM3 or parsing mask of the original image, minus the bald
+     head silhouette, refined by the per-pixel difference between the two
+     images to get a soft alpha for wisps.
+   - Gate: the bald edit keeps identity, measured by the existing identity
+     metric, and the skull does not intersect the face fit.
+2. **View completion.**
+   - With one image, Qwen Multiple-Angles generates ±45°, ±90°, ±135° and 180°
+     views of the original haired portrait.
+   - The VLM judge rejects views that change hair length, part, color or
+     curl class.
+   - Generated views are weak evidence. Real views always get full weight. With
+     multiview input, only the missing angles are generated.
+3. **Coarse volume.** TRELLIS.2 or Pixal3D on the hair-plus-head crop gives an
+   outer shell. Register the shell to the GNM head. The hair volume is the
+   shell minus the scalp, clamped by the visual hull from the masks.
+4. **Gaussian hair (A).**
+   - Seed Gaussians in that volume, elongated along an initial direction:
+     the gravity and scalp-tangent prior.
+   - Optimize position, rotation, anisotropic scale, opacity and low-order
+     spherical-harmonic color against masked photometric L1/SSIM.
+   - Add a 2D orientation loss: the projected major axis against the Gabor
+     orientation.
+   - Add an alpha/mask loss, a scalp-penetration penalty and a low weight on
+     generated views.
+   - The face and skin layer stays fixed. Hair Gaussians composite over the
+     existing head render.
+   - Export a `.ply` / `.npz` in the uika format.
+5. **Strands (B).**
+   - Build a 3D orientation field from the Gaussian major axes, fused with the
+     multiview 2D orientations (MonoHair-style lifting, reimplemented).
+   - Sample roots on the scalp region of the GNM UV.
+   - Trace guide strands with RK4 through the field, constrained to stay inside
+     the volume.
+   - Smooth with a strand prior. Phase 1 uses curvature and length
+     regularization. Later, a Perm-style PCA/VAE retrained on in-house grooms.
+     DiffLocks or Perm weights are an opt-in initialization.
+   - Interpolate guides to a dense groom.
+   - Export USD `BasisCurves` (a new exporter is needed: no strand exporter
+     exists in rig/USD today) and a glTF line set for preview.
+6. **Agentic loop.**
+   - The proposer adjusts strengths, prompts and view sets.
+   - The gates check mask IoU and orientation error on real views, held-out
+     real-view LPIPS when multiview input exists, and penetration.
+   - The VLM judge compares hairstyle descriptors between input and render.
+7. **Deferred.** Hair BSDF fitting (Chiang model in Cycles/LightRT, see
+   diffrt), physics, and rig attachment and skinning of strands.
+
+## Milestones
+
+| ID | Goal | Exit criterion |
+|---|---|---|
+| M0 | Bald-edit + hair-matte spike on 5 MH subjects plus 5 real portraits | The scalp fit on bald images stays within the existing head-fit error. Mask IoU against the MH groom render is reported |
+| M1 | Gaussian hair from one image (A) | Renders at ±90° and 180° pass the VLM judge. Reports mask IoU, orientation error and LPIPS against the MH ground-truth groom render |
+| M2 | Strands (B) | Strand-to-groom Chamfer and orientation error against MH groom curves. USD BasisCurves loads in usdview/Blender |
+| M3 | Agent loop + multiview input | Real-view held-out LPIPS improves over M1. The automatic run needs no hand tuning |
+| M4 | Procedural groom generator + retrained permissive strand prior | Prior trained only on in-house data. Benchmarked against opt-in DiffLocks |
+| later | Hair BSDF | – |
+
+## Evaluation
+
+Primary ground truth comes from MetaHuman subjects rendered with their grooms
+(`metahuman/` generation, used internally only). From each subject we get:
+- images from known cameras
+- groom masks
+- strand curves, for orientation and Chamfer metrics
+
+The secondary set is real portraits. They have no 3D ground truth, so they are
+scored by VLM judgment and a human review contact sheet. CT2Hair is opt-in.
+Report results per hair class: short, long straight, wavy, curly or coily,
+and updo.
+
+## Risks
+
+- **Invented backs of the head.** With one image the back is generated.
+  Only real-view metrics are trustworthy. Label outputs accordingly.
+- **Curly and coily hair.** Gabor orientation and RK4 tracing break down.
+  Expect Gaussians to be acceptable while strands fail. This is where an
+  opt-in learned prior helps most.
+- **Bald edit.** It may shift identity or skull shape. Gate it against the
+  haired fit in the visible face region.
+- **Inconsistent generated views.** Keep them at low weight and filter them
+  with the judge.
+- **Memory on RDNA4/ROCm.** Qwen edit and TRELLIS.2 must run sequentially with
+  offload (`agentic/vram.py`). Hair splats need far more Gaussians than a face,
+  so budget for 200K–500K.
+- **License drift.** Recheck the licenses and transitive dependencies
+  (rasterizer, DINOv3, SAM 3 terms) before any distribution.
