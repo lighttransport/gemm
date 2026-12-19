@@ -1,0 +1,252 @@
+"""Compare registered base-color projections and canonical UIKA against reference skin."""
+import argparse
+import csv
+import json
+import os
+import pickle
+from pathlib import Path
+
+os.environ.setdefault('OPENCV_IO_ENABLE_OPENEXR', '1')   # before cv2: base-colour reference renders are EXR
+import cv2
+import numpy as np
+import torch
+from PIL import Image, ImageDraw
+from scipy.spatial.transform import Rotation
+
+from . import ear_eval, uika_render
+from .uika_compare import IDS
+from .uika_predict import ROOT
+from ..face_parsing import FaceParser
+from ..reconstruction import ab_metrics as metrics
+from ..reconstruction.reference import Camera
+
+VIEWS = ('yaw_m90', 'yaw_m40', 'front', 'yaw_p40', 'yaw_p90')
+MODES = ('gmr', 'uika', 'uika-flame', 'gmr-uika')
+
+
+def register_avatar(gs, z, reg):
+    """Apply fitted GNM root pose to the canonical FLAME eye frame for evaluation."""
+    with (ROOT/'source/model_zoo/human_parametric_models/FLAME_masks.pkl').open('rb') as f:
+        masks = pickle.load(f, encoding='latin1')
+    template = gs['template']
+    eyes = np.stack([template[masks[k]].mean(0) for k in ('left_eyeball', 'right_eyeball')])
+    joints = z['gnm_joint_positions']
+    basis = z['rotation']
+    root = Rotation.from_rotvec(z['gnm_rotations'][0, 0]).as_matrix()
+    anchor = joints[0]+z['scale']*(basis @ z['gnm_translations'][0])
+    target = anchor + basis @ root @ basis.T @ (joints[2:4].mean(0)-joints[0])
+    scale = np.linalg.norm(joints[2]-joints[3])/np.linalg.norm(eyes[0]-eyes[1])
+    rot = basis @ root
+    xyz = target+scale*(gs['xyz']-eyes.mean(0)) @ rot.T
+    q = Rotation.from_quat(gs['rotation'][:, [1, 2, 3, 0]])
+    q = Rotation.from_matrix(np.array(reg['rotation']) @ rot)*q
+    return dict(xyz=ear_eval.transform(xyz, reg), rotation=q.as_quat()[:, [3, 0, 1, 2]],
+                scaling=gs['scaling']*scale*reg['scale'], opacity=gs['opacity'], shs=gs['shs'])
+
+
+def projections(root, sid, cameras, out, size, device):
+    from ..reconstruction import inverse_texture
+    inverse_texture.DEV = device
+    for mode in MODES:
+        folder = root/f'ear_bench_{mode}'/sid
+        path = folder/'registration.json'
+        if not path.exists():
+            path = next((folder/'recon').glob('ear_calibrated_v*/registration.json'))
+        reg = json.loads(path.read_text())
+        fit = folder/'recon/geometry/reconstruction/front'
+        texture = np.array(Image.open(fit/'skin_basecolor.png').convert('RGB'))
+        with np.load(fit/'geometry.npz') as z:
+            v = ear_eval.transform(z['captured'][0], reg)
+            f, uv = z['triangles'], z['triangle_uvs']
+            if mode == 'uika':
+                with np.load(fit/'uika/avatar.npz') as gs:
+                    avatar = register_avatar(gs, z, reg)
+        for name, camera in cameras.items():
+            field = inverse_texture.raster_view(v, f, uv, camera, (size, size))
+            coords = field['uv'].cpu().numpy()*np.array(texture.shape[:2][::-1], np.float32)-.5
+            rgb = cv2.remap(texture, coords, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            inside = field['mask'].cpu().numpy()
+            Image.fromarray(np.dstack([rgb, inside.astype(np.uint8)*255])).save(out/f'{mode}_{name}_rgba.png')
+            rgb[~inside] = 128
+            Image.fromarray(rgb).save(out/f'{mode}_{name}.png')
+    if 'uika' not in MODES:
+        return
+    for name, camera in cameras.items():
+        gs = uika_render.render(avatar, 0, size, 'cpu', camera=camera)
+        a = gs[:, :, 4:]
+        rgb = a*gs[:, :, :3]*255+(1-a)*128
+        Image.fromarray(rgb.clip(0, 255).astype('uint8')).save(out/f'native_{name}.png')
+
+
+def score(ref, images, mask, box, networks):
+    x, y, right, bottom = box
+    crop = np.s_[y:bottom, x:right]
+    def tensor(image):
+        masked = np.where(mask[:, :, None], image, 128)
+        return metrics._to_tensor(masked[crop], 256, torch)
+    prediction = torch.cat([tensor(image) for image in images])
+    target = tensor(ref).expand_as(prediction)
+    lpips, dists = networks
+    with torch.no_grad():
+        lp = lpips(target*2-1, prediction*2-1).flatten()
+        ds = dists(target, prediction, batch_average=False).flatten()
+    return [dict(lpips=float(lp[i]), dists=float(ds[i]),
+                 delta_e=metrics.lab_delta(ref, image, mask)['mean'], grey=grey_fraction(image, mask))
+            for i, image in enumerate(images)]
+
+
+def grey_fraction(image, mask):
+    """Share of masked pixels that look like backdrop/highlight, not skin: low saturation, or far (CIE76 > 15)
+    from this projection's own median skin colour. Background-grey (unrendered) pixels count as defects too."""
+    img = np.asarray(image, np.float32)[mask]
+    if not len(img):
+        return float('nan')
+    sat = (img.max(1)-img.min(1))/np.maximum(img.max(1), 1)
+    lab = cv2.cvtColor((img/255.)[None].astype(np.float32), cv2.COLOR_RGB2LAB)[0]
+    far = np.linalg.norm(lab-np.median(lab, 0), axis=1) > 15
+    return float(((sat < .12) | far).mean())
+
+
+def albedo_reference(sid, view, size):
+    """Unlit MetaHuman base colour for the same camera, as sRGB uint8, and its exact silhouette."""
+    from .ear_bench import V1
+    from ..metahuman.images import read_exr
+    lin = np.asarray(read_exr(V1/'samples'/sid/'renders'/f'{view}__basecolor.exr'), np.float32)[..., :3]
+    cover = cv2.resize((lin.sum(-1) > 1e-5).astype(np.float32), (size, size), interpolation=cv2.INTER_AREA)
+    lin = cv2.resize(lin, (size, size), interpolation=cv2.INTER_AREA)/np.maximum(cover[..., None], 1e-6)
+    srgb = np.where(lin <= .0031308, 12.92*lin, 1.055*np.power(np.maximum(lin, 0), 1/2.4)-.055)
+    return (np.clip(srgb, 0, 1)*255+.5).astype(np.uint8), cover > .99
+
+
+def _lin(x):
+    x = np.asarray(x, np.float32)/255.
+    return np.where(x <= .04045, x/12.92, ((x+.055)/1.055)**2.4)
+
+
+def _srgb(x):
+    x = np.clip(x, 0, 1)
+    return (np.where(x <= .0031308, 12.92*x, 1.055*x**(1/2.4)-.055)*255+.5).astype(np.uint8)
+
+
+def albedo_gains(parser, fixture, sid, modes, out, size):
+    """Per-mode, per-channel linear gain mapping the front projection onto the front albedo reference
+    (median ratio over front skin). One photo cannot fix absolute exposure, so the albedo target scores
+    shading removal and side-tone consistency under the gain fixed on the front view."""
+    lit = np.array(Image.open(fixture/'front.png').convert('RGB').resize((size, size)))
+    ref, inside = albedo_reference(sid, 'front', size)
+    skin = metrics.drop_specks(metrics.label_mask(parser, lit, ['skin', 'nose'])) & inside
+    gains = {}
+    for mode in modes:
+        image = np.asarray(Image.open(out/f'{mode}_front.png').convert('RGB'))
+        m = skin & (np.abs(image.astype(int)-128).max(-1) > 0)
+        if m.sum() < 64:
+            continue
+        gains[mode] = np.median(_lin(ref)[m], 0)/np.maximum(np.median(_lin(image)[m], 0), 1e-4)
+    return gains
+
+
+def apply_gain(image, gain):
+    grey = (np.abs(image.astype(int)-128).max(-1) == 0)
+    out = _srgb(_lin(image)*gain)
+    out[grey] = 128
+    return out
+
+
+def summarize(rows):
+    lines = ['| Mode | View | N | LPIPS | DISTS | CIE76 | grey |',
+             '|---|---|---:|---:|---:|---:|---:|']
+    for mode in (*MODES, *(('native',) if 'uika' in MODES else ())):
+        for angle in ('front', '40', '90'):
+            selected = [r for r in rows if r['view'].endswith(angle) and r['mode'] == mode]
+            if not selected:
+                continue
+            values = [np.nanmean([float(r.get(k, 'nan')) for r in selected]) for k in ('lpips', 'dists', 'delta_e', 'grey')]
+            lines.append(f'| {mode} | {angle} | {len(selected)} | {values[0]:.4f} | {values[1]:.4f} | {values[2]:.2f} | {values[3]:.3f} |')
+    return '\n'.join(lines)+'\n'
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--root', type=Path, default=Path('tmp'))
+    p.add_argument('--out', type=Path, default=Path('tmp/uika_appearance'))
+    p.add_argument('--ids', nargs='+', default=IDS)
+    p.add_argument('--size', type=int, default=256)
+    p.add_argument('--device', choices=['cpu', 'rocm'], default='cpu')
+    stages = p.add_mutually_exclusive_group()
+    stages.add_argument('--score-only', action='store_true')
+    stages.add_argument('--render-only', action='store_true')
+    p.add_argument('--region', choices=['skin', 'ear'], default='skin', help='ear: score only the reference ear pixels')
+    p.add_argument('--target', choices=['lit', 'albedo'], default='lit',
+                   help='albedo: score against the unlit MetaHuman base-colour render of the same camera')
+    p.add_argument('--modes', nargs='+', help='ear_bench_<mode> runs to score; native UIKA only with uika')
+    a = p.parse_args()
+    global MODES
+    if a.modes:
+        MODES = tuple(a.modes)
+    if not a.render_only:
+        import lpips
+        from DISTS_pytorch import DISTS
+        networks = (lpips.LPIPS(net='alex', verbose=False).eval(), DISTS().eval())
+    rows = []
+    size = a.size
+    modes = (*MODES, *(('native',) if 'uika' in MODES else ()))
+    for sid in a.ids:
+        fixture = a.root/'ear_bench_gmr'/sid/'fixture'
+        data = json.loads((fixture/'fixture.json').read_text())
+        cameras = {v['camera_id']: Camera.from_dict(v['camera']).scaled(size/(2*v['camera']['cx']))
+                   for v in data['views'] if v['camera_id'] in VIEWS}
+        out = a.out/sid
+        out.mkdir(parents=True, exist_ok=True)
+        if not a.score_only:
+            projections(a.root, sid, cameras, out, size, 'cuda' if a.device == 'rocm' else 'cpu')
+        if a.render_only:
+            continue
+        sheet = Image.new('RGB', (size*len(VIEWS), (size+24)*(len(modes)+1)), '#171923')
+        draw = ImageDraw.Draw(sheet)
+        with FaceParser() as parser:
+            gains = albedo_gains(parser, fixture, sid, modes, out, size) if a.target == 'albedo' else {}
+            for col, name in enumerate(VIEWS):
+                ref = np.array(Image.open(fixture/f'{name}.png').convert('RGB').resize((size, size)))
+                region = ['left_ear', 'right_ear'] if a.region == 'ear' else ['skin', 'nose']
+                mask = metrics.label_mask(parser, ref, region)
+                mask = mask if a.region == 'ear' else metrics.drop_specks(mask)
+                if a.region == 'ear' and mask.sum() < 30:
+                    continue                                        # ear not visible in this view
+                if a.target == 'albedo':
+                    ref, inside = albedo_reference(sid, name, size)
+                    mask &= inside
+                _, _, box = metrics.bbox_crop(ref, mask)
+                if a.region == 'ear' and (box is None or mask.sum() < 30):
+                    continue
+                if box is None:
+                    raise ValueError(f'No reference skin in {sid}/{name}')
+                draw.text((col*size+5, 4), name)
+                sheet.paste(Image.fromarray(ref), (col*size, 24))
+                images = []
+                for index, mode in enumerate(modes, 1):
+                    image = Image.open(out/f'{mode}_{name}.png')
+                    if image.size != (size, size):
+                        raise ValueError('Projection size mismatch')
+                    y = index*(size+24)
+                    draw.text((col*size+5, y+4), mode)
+                    sheet.paste(image, (col*size, y+24))
+                    image = np.asarray(image)
+                    if mode in gains:
+                        image = apply_gain(image, gains[mode])
+                    images.append(image)
+                for mode, values in zip(modes, score(ref, images, mask, box, networks)):
+                    rows.append(dict(subject=sid, view=name, mode=mode, pixels=int(mask.sum()), **values))
+                print(sid, name, flush=True)
+        sheet.save(out/'appearance.png')
+    if rows:
+        with (a.out/'scores.csv').open('w', newline='') as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        summary = summarize(rows)
+        (a.out/'summary.md').write_text(summary)
+        print(summary)
+
+
+if __name__ == '__main__':
+    main()
