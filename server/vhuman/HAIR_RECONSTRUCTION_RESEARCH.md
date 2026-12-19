@@ -60,6 +60,20 @@ We reuse the ideas and none of those dependencies:
 The original UniHair checkout can run as an opt-in A/B reference, as MARCUS
 does for texture.
 
+## What the repository already has (checked 2026-12-19)
+
+- `reconstruction/offline_assets.py` already places primitive hair strands. It
+  takes the parsing hair class (label 17), picks roots by rasterizing the
+  visible GNM scalp, and grows up to 5,000 (12,000 for short hair) straight
+  8-point curves, stored as `hair_curves` (N, 8, 3).
+- `reconstruction/cycles_scene.py` renders those curves in Cycles.
+  `mobile/export.py` turns them into hair cards.
+- Deliverable B therefore writes the same `hair_curves` format, with more points
+  per curve. Cycles and mobile keep working without changes.
+- `reconstruction/hair_orient.py` is a quadrature Gabor orientation map with a
+  confidence measure. CPU only, covered by `test_hair_orient.py`. It supplies the
+  orientation losses for M1 and M2.
+
 ## Candidates
 
 ### Hair methods
@@ -86,7 +100,7 @@ does for texture.
 | USC-HairSalon | unverified; believed research-only | 343 grooms; Perm weights depend on it |
 | Hair20K, CHUS | not found | Do not plan on them |
 | **In-house procedural grooms** | ours | Proposed: Blender geometry nodes / hair curves on GNM scalps × style parameters. Rendering the grooms on MetaHuman-like heads gives ground truth images, masks, orientation maps and strands |
-| MetaHuman grooms (`metahuman/`) | UE EULA | Usable as internal evaluation ground truth only; do not train a distributable prior on it. Check the EULA before using it beyond that |
+| MetaHuman grooms (`metahuman/`): 38 hairstyles installed locally under `MetaHumanCharacter/Content/Optional/Grooms/GroomAssets/Hair`, including AfroCurly, Coil, Cornrows, braids, bobs and updos | UE EULA | Usable as internal evaluation ground truth only; do not train a distributable prior on it. Check the EULA before using it beyond that |
 
 No permissively licensed (MIT/Apache/BSD/CC-BY/CC0) strand dataset or
 trained strand prior was found.
@@ -168,7 +182,8 @@ default-safe only if every model it used is permissive. Opt-in models need
 
 | ID | Goal | Exit criterion |
 |---|---|---|
-| M0 | Bald-edit + hair-matte spike on 5 MH subjects plus 5 real portraits | The scalp fit on bald images stays within the existing head-fit error. Mask IoU against the MH groom render is reported |
+| M0 | Bald-edit + hair-matte spike on 5 MH subjects (synthetic: Qwen adds hair to the bald renders, `agentic/hair_m0.py`). Real portraits deferred | The scalp fit on bald images stays within the existing head-fit error. Mask IoU against the MH groom render is reported |
+| M0b | Render the 5 MH subjects with real local grooms through the UE wardrobe, and export the groom strands. The UE groom API is mainly C++/Blueprint; a scriptable strand export still needs a spike | Hair masks and strand ground truth for at least 5 hairstyles |
 | M1 | Gaussian hair from one image (A) | Renders at ±90° and 180° pass the VLM judge. Reports mask IoU, orientation error and LPIPS against the MH ground-truth groom render |
 | M2 | Strands (B) | Strand-to-groom Chamfer and orientation error against MH groom curves. USD BasisCurves loads in usdview/Blender |
 | M3 | Agent loop + multiview input | Real-view held-out LPIPS improves over M1. The automatic run needs no hand tuning |
