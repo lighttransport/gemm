@@ -476,3 +476,53 @@ class ReconstructionTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+class TestSH9Delight(unittest.TestCase):
+    def test_recovers_flat_albedo_under_chromatic_sh_light(self):
+        import numpy as np
+        from server.vhuman.reconstruction.materials import estimate_sh9, sh9_basis
+        rng = np.random.default_rng(0)
+        n = rng.normal(size=(4000, 3)); n /= np.linalg.norm(n, axis=1, keepdims=True); n[:, 2] = abs(n[:, 2])
+        coef = np.zeros((9, 3)); coef[1:4] = [[.2, .15, .1], [.1, .1, .1], [.3, .25, .2]]; coef[4] = [.05, .04, .03]
+        albedo = np.array([.35, .22, .16])
+        lin = albedo*np.exp(sh9_basis(n)[:, 1:]@coef[1:])
+        srgb = np.where(lin <= .0031308, 12.92*lin, 1.055*lin**(1/2.4)-.055)*255
+        out, report, _ = estimate_sh9(srgb, n, np.ones(len(n)), highlight_reject=False)
+        spread = out.std(0)/out.mean(0)
+        self.assertLess(float(spread.max()), .05)
+        self.assertIn('log_direction', report)
+
+
+class TestHarmonicAtlas(unittest.TestCase):
+    def _patch(self, res):
+        import numpy as np
+        yy, xx = np.mgrid[:res, :res]; yy = yy.ravel(); xx = xx.ravel()
+        th = xx/res*np.pi; h = yy/res*.3
+        pts = np.c_[.1*np.cos(th), h, .1*np.sin(th)]; nrm = np.c_[np.cos(th), 0*th, np.sin(th)]
+        col = np.c_[.5+.2*np.sin(3*th), .4+.1*h, .3+0*th]
+        return pts, nrm, col, xx < res*.55, yy, xx
+
+    def test_small_atlas_is_unchanged_and_large_matches_within_one_level(self):
+        import numpy as np
+        from server.vhuman.reconstruction.texture_completion import harmonic, harmonic_atlas
+        pts, nrm, col, meas, yy, xx = self._patch(256)
+        a, _, _ = harmonic_atlas(pts, nrm, col, meas, yy, xx, 256)
+        b, _, _ = harmonic(pts, nrm, col, meas)
+        self.assertTrue(np.array_equal(a, b))
+        pts, nrm, col, meas, yy, xx = self._patch(1024)
+        a, conf, rep = harmonic_atlas(pts, nrm, col, meas, yy, xx, 1024)
+        b, _, _ = harmonic(pts, nrm, col, meas)
+        self.assertTrue(np.array_equal(a[meas], col[meas]))
+        self.assertLess(float(np.abs(a-b)[~meas].max()), 1/255)
+        self.assertEqual(rep['block_texels'], 2)
+
+
+class TestTransferVectors(unittest.TestCase):
+    def test_convex_sphere_is_unoccluded(self):
+        import numpy as np, trimesh
+        from server.vhuman.reconstruction.materials import transfer_vectors
+        m = trimesh.creation.icosphere(4, radius=.1)
+        ao = transfer_vectors(np.asarray(m.vertices), np.asarray(m.faces))[:, 0]/np.pi
+        self.assertGreater(float(np.percentile(ao, 1)), .95)
+        self.assertLess(float(np.percentile(ao, 99)), 1.05)

@@ -82,3 +82,45 @@ def feather(points,normals,colors,confidence,radius=.004):
                     boundary_rms_after=float(np.sqrt(after/max(3*edge_count,1))),
                     normal_dot_min=.7,protected_confidence=.6,filtered_samples=len(uncertain),
                     rms_linear_change=float(np.sqrt(np.mean((out-colors)**2))))
+
+
+def harmonic_atlas(points, normals, colors, measured, yy, xx, res, max_res=512, max_distance=.02):
+    """``harmonic`` on an atlas of ``res``: above ``max_res`` it runs on f x f texel blocks (f = res/max_res)
+    and maps the block solution back. The completion is smooth by construction, so blocks lose nothing
+    visible, and full-quality atlases (millions of texels) take seconds instead of tens of minutes.
+    Measured texels keep their exact values either way."""
+    colors = np.asarray(colors, float); measured = np.asarray(measured, bool)
+    f = 1
+    while res // f > max_res and res % (2*f) == 0:
+        f *= 2
+    if f == 1:
+        return harmonic(points, normals, colors, measured, max_distance)
+    points = np.asarray(points, float); normals = np.asarray(normals, float)
+    key = (np.asarray(yy)//f)*(res//f+1) + np.asarray(xx)//f
+    _, inv = np.unique(key, return_inverse=True)
+    n = inv.max()+1
+    count = np.bincount(inv, minlength=n).astype(float)
+    mcount = np.bincount(inv, measured, n).astype(float)
+    def mean(v, w=None):
+        w = np.ones(len(v)) if w is None else w
+        s = np.stack([np.bincount(inv, v[:, c]*w, n) for c in range(v.shape[1])], 1)
+        return s/np.maximum(np.bincount(inv, w, n), 1e-12)[:, None]
+    bp = mean(points)
+    bn = mean(normals); bn /= np.maximum(np.linalg.norm(bn, axis=1, keepdims=True), 1e-12)
+    bm = mcount > .5*count                                      # block counts as measured when most texels are
+    bc = np.where((mcount > 0)[:, None], mean(colors, measured.astype(float)), mean(colors))
+    out_b, conf_b, report = harmonic(bp, bn, bc, bm, max_distance)
+    out = out_b[inv]; conf = conf_b[inv]
+    # Remove block steps: masked Gaussian (one block wide) over the atlas, applied to unmeasured texels only.
+    from scipy.ndimage import gaussian_filter
+    yy = np.asarray(yy); xx = np.asarray(xx)
+    w = np.zeros((res, res)); w[yy, xx] = 1.
+    den = np.maximum(gaussian_filter(w, f), 1e-9)
+    smooth = np.empty_like(out)
+    for c in range(out.shape[1]):
+        g = np.zeros((res, res)); g[yy, xx] = out[:, c]
+        smooth[:, c] = (gaussian_filter(g, f)/den)[yy, xx]
+    out = np.where(measured[:, None], out, smooth)
+    out[measured] = colors[measured]; conf[measured] = 1.
+    report = dict(report, block_texels=f, blocks=int(n))
+    return out, conf, report

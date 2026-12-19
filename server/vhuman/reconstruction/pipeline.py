@@ -86,11 +86,39 @@ def direct_seed(image, out, model, *, threads=4):
     return obs
 
 
+SKIN_PRIOR_BG_GUARD_PX = 3   # parser background/clothes/hair removal plus this guard band, with a texture prior
+
+
+def background_exclusions(views, out, guard=SKIN_PRIOR_BG_GUARD_PX):
+    """Remove the photo background (face parser) from the skin bake so backdrop pixels at the head's
+    outline are refilled by the texture prior instead of baked in as grey or white patches."""
+    from PIL import Image
+    from scipy.ndimage import binary_dilation
+    from ..face_parsing import FaceParser
+    from .occlusion import skin_bake_mask
+    result = []
+    with FaceParser() as parser:
+        for i, view in enumerate(views):
+            rgb = np.asarray(Image.open(view['image_path']).convert('RGB'))
+            labels, confidence = parser.predict(rgb)
+            excluded = skin_bake_mask(labels, confidence)
+            excluded |= binary_dilation(np.isin(labels, [0, 16, 17, 18]) & (confidence >= .5), iterations=guard)
+            if view.get('exclusion_mask_path'):
+                excluded |= np.asarray(Image.open(view['exclusion_mask_path']).convert('L')) > 0
+            path = Path(out)/f'background_exclusion_{i}.png'
+            Image.fromarray(excluded.astype(np.uint8)*255).save(path)
+            result.append(dict(view, exclusion_mask_path=str(path)))
+    return result
+
+
+SKIN_PRIOR_MIN_FACING = .25   # 2026-12-18: ±90° LPIPS .174 -> .143 on 5 held-out subjects (mh-texsource.md)
+
+
 def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
         res=512, iterations=400, build_rig=False, rig_iters=80, depth_installation=None,
         gaussian_count=0, run_id=None, roughness=.55, f0=.028, detail_um=0., spatial_materials=False, auto_exclusions=False,
         occlusion_mode='manual', texture_res=None, input_provenance=None, fit_seed=None,
-        fixed_pose_views=(), protect_front=False, front_gate=None, threads=16, texture_images=None, head_init='surface'):
+        fixed_pose_views=(), protect_front=False, front_gate=None, threads=16, texture_images=None, head_init='surface', uika_image=None, skin_prior=None):
     """texture_images: optional {requested_yaw_deg(str): image path} of delit copies used ONLY for texture baking;
     landmarks, cameras and geometry keep the original photographs (stage 2a of the quality study)."""
     folder = Path(folder)
@@ -128,12 +156,21 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
                 v['camera'] = pixal_camera(subject).as_dict()
             cams.append(Camera.from_dict(v['camera']))
         head_prior = None
-        if head_init == 'gmr':
+        if head_init in ('gmr', 'gmr-uika', 'uika-gnm'):
             from .gmr_predict import head_prior as gmr_prior
             view = doc['views'][0]
             head_prior = gmr_prior(view, Path(view['image_path']).resolve(), staging/'gmr')
-        elif head_init != 'surface':
-            raise ValueError('head_init must be surface or gmr')
+        if head_init == 'uika-gnm':
+            from .uika_gnm import head_prior as map_prior
+            head_prior = map_prior(Path(view['image_path']).resolve(), staging/'gmr', staging/'uika_gnm', head_prior)
+        elif head_init in ('uika', 'uika-flame', 'gmr-uika'):
+            from .uika_prior import head_prior as uika_prior
+            head_prior = uika_prior(Path(uika_image or doc['views'][0]['image_path']).resolve(), staging/'uika', head_init, head_prior)
+            if head_init != 'gmr-uika':
+                # No learned expression to keep: let the portrait fit choose it.
+                head_prior['expression_anchor'] = 0.
+        elif head_init not in ('surface', 'gmr'):
+            raise ValueError('unknown head_init')
         parsing_reports = []
         if occlusion_mode in ('auto','strict_skin'):
             from ..face_parsing import FaceParser
@@ -258,8 +295,13 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
         np.savez_compressed(staging/'geometry.npz',neutral=neutral,captured=captured,
                             triangles=src.triangles,triangle_uvs=src.triangle_uvs,scale=scale,rotation=rotation,**anatomy)
         bake_views=[dict(v,image_path=v.get('texture_image_path',v['image_path'])) for v in doc['views']]
+        if skin_prior:
+            bake_views=background_exclusions(bake_views,staging)
         material = materials.bake_portrait(captured,src.triangles,src.triangle_uvs,bake_views,cams,staging,res=texture_res,roughness=roughness,f0=f0,spatial_materials=spatial_materials,
-                                          protect_front=protect_front)
+                                          protect_front=protect_front,skin_prior=skin_prior,
+                                          # With a texture prior, grazing front-view texels (highlight and background bleed) are refilled.
+                                          min_facing=SKIN_PRIOR_MIN_FACING if skin_prior else 0.,
+                                          delight='sh9' if skin_prior else 'sh1')
         if texture_sources:
             material['texture_sources']=dict(status='delit copies used for texture baking only; geometry/landmarks from originals',views=texture_sources)
         if detail_um:

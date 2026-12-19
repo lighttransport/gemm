@@ -303,6 +303,16 @@ def fit_staged_linear(source, initial, views, **kwargs):
     return accepted
 
 
+def prior_anchor(head_prior):
+    """Weight that keeps off-face expression displacement near a learned head prior."""
+    if head_prior is None: return 0.
+    import os
+    return float(os.environ.get('VHUMAN_PRIOR_EXPRESSION_ANCHOR', head_prior.get('expression_anchor', PRIOR_EXPRESSION_ANCHOR)))
+
+
+PRIOR_EXPRESSION_ANCHOR = float("inf")  # keep the learned head prior's expression (2026-12-18 benchmark)
+
+
 def fit_staged(source, initial, views, **kwargs):
     """Keep the frozen linear baseline unless full GNM improves held-out anatomy."""
     threads=kwargs.pop('threads',16)
@@ -357,7 +367,8 @@ def fit_staged(source, initial, views, **kwargs):
     fitted = solve(views, identity=beta, expression=expression, rotations=rotations, translation=translations,
                    scale=scale, alignment=alignment, offset=offset, identity_modes=170 if multi else 64,
                    iterations=kwargs.get('iterations',400),threads=threads,groups=kwargs.get('expression_groups'),
-                   freeze_pose=kwargs.get('freeze_pose',False), fixed_pose_views=kwargs.get('fixed_pose_views',()),model=model)
+                   freeze_pose=kwargs.get('freeze_pose',False), fixed_pose_views=kwargs.get('fixed_pose_views',()),model=model,
+                   expression_anchor=prior_anchor(head_prior))
     diagnostics = fitted['report']
     if not diagnostics['quality_gate']:
         old['gnm_refinement'] = diagnostics

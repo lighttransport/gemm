@@ -358,3 +358,107 @@ Multiface E057 held-out ears (calibrated): IoU 0.558/0.802 -> 0.528/0.823; the G
 0.38/0.64 -> 0.45/0.76. Default (2026-12-18): portrait runs without side views use `--head-init gmr` plus the prior ear (`--ear-prior`
 is now on unless side views are given; `--no-ear-prior` turns it off). `--ear-calibrated` runs keep the surface
 init. Without `tmp/gmr-venv` or the GMR weights, `auto` falls back to the surface init.
+
+## 2026-12-18 · UIKA portrait experiment
+
+See [UIKA setup, reproduction commands and HeadEngine follow-up](UIKA.md).
+The five held-out subjects used the same front PNGs and cached SAM 3 masks as
+the GMR benchmark. The UIKA run used the full harness. The FLAME control and
+hybrid used the geometry-only harness. These scores use the prior-only ear,
+without calibrated fitting. No flipped triangles were observed.
+
+| Head initializer | Error mm | Shape mm | Ear IoU | Front mm | Temple mm | Orbital mm |
+|---|---:|---:|---:|---:|---:|---:|
+| GMR | 2.47 | 0.76 | .763 | 2.54 | 4.27 | 1.96 |
+| UIKA | 3.00 | 0.84 | .615 | 3.14 | 4.29 | 2.30 |
+| Shared FLAME control | 2.93 | 0.81 | .644 | 2.78 | 3.77 | 2.23 |
+| GMR + UIKA | 2.73 | 0.80 | .678 | 2.99 | 3.68 | 2.23 |
+
+Front, temple and orbital numbers are mean registered vertex distances against
+the fixed MH binding on the captured GNM skin before ear replacement. Front
+uses the GNM hockey_mask group. Ear error uses the original sampled surface
+metric. Keep GMR as default. The hybrid improved temple distance at a cost to
+frontal fit and ear placement. The control also improved temple distance, so
+this result alone does not establish a benefit from learned offsets.
+
+On the RX 9070 XT the five FP32 predictions took 87.6–126.8 s each inside the
+worker (including model construction and checkpoint loading, excluding imports).
+The first subject used 3.83 GiB peak PyTorch allocation and 133,541 Gaussians.
+CPU took 179.5 s on that subject with eight OMP threads. Mean absolute coordinate
+difference was 0.0031 mm, max 0.429 mm. Opacity differences reached 0.336 on
+individual splats. These are concurrent-workload measurements. The native
+profile previews show floating colour near the lips and rear-head streaks.
+No photometric ranking or animation validation was performed.
+
+### UIKA appearance and motion follow-up
+
+[Commands and scoring conventions](UIKA.md). All 125 projections were
+scored on the same reference-defined skin and nose masks. Input PNG hashes
+matched across all four GNM runs. These are the ten held-out ±90° views
+of the five subjects at 256². Lower is better for all three columns.
+
+| Rendering | LPIPS | DISTS | CIE76 |
+|---|---:|---:|---:|
+| GMR GNM base color | .1720 | .2559 | 21.35 |
+| UIKA GNM base color | .1594 | .2408 | 20.21 |
+| FLAME control GNM base color | .1499 | .2355 | 19.59 |
+| GMR + UIKA GNM base color | .1531 | .2382 | 20.10 |
+| Native UIKA Gaussians | .0889 | .1688 | 11.12 |
+
+Native UIKA improved all three profile scores over GMR on all ten views.
+The native avatar contains baked lighting and a learned appearance model,
+while GNM uses the unlit 256² preview bake. Registration of native UIKA
+uses the UIKA-initialized GNM fit. The table does not establish a better
+mesh, albedo, ear fit or final Cycles result. The shared template control
+beat the learned offset transfer on all three mean profile scores. Leave
+GMR as the geometry default. A useful next experiment is to fill unobserved
+side texels from the native Gaussians while locking observed front texels.
+
+The motion adapter uses upstream FLAME skinning on cached avatar points.
+CPU and ROCm deformation agreed within one RGBA8 level on the first two
+frames of example 0000 using the CPU compositor. The MP4 is a visual
+smoke test. No temporal quality metric was computed.
+
+### UIKA without FLAME at runtime (2026-12-18)
+
+[Setup and dependency boundary](UIKA_GEOMETRY.md) · [Permissive texture sources](TEXTURE_SOURCES.md)
+
+The `uika-gnm` route uses GMR to locate visible skin and maps UIKA's
+predicted offsets to GNM without the original renderer or template. An
+openat trace of a cold ROCm worker on mh_000000 showed the filtered model,
+no full UIKA checkout or original checkpoint, and no FLAME, VGGHead or
+StyleMatte file access. The offline setup and full vhuman application
+were outside this trace. CPU and ROCm accepted 4,084 vertices for the
+first subject. Their mean GNM identity-update vertex difference was
+0.00004 mm (maximum 0.00024 mm). Raw opacity can differ near quantized
+UV boundaries. Peak ROCm allocation was about 3.83 GiB across five subjects.
+
+| Head initializer | GNM ear mm | Prior ear mm | Prior shape mm | Prior IoU | Front mm | Temple mm |
+|---|---:|---:|---:|---:|---:|---:|
+| GMR | 2.55 | 2.47 | .76 | .763 | 2.54 | 4.27 |
+| UIKA → GMR residual | 3.26 | 3.08 | .76 | .721 | 2.69 | 4.90 |
+
+Same five subjects and metrics as above. Both have zero flipped triangles.
+Reject promotion. The estimated offsets have an unknown origin relative
+to GMR and the visible region provides little direct constraint on the
+back of the ears. Retain the mapper as an opt-in experiment. Avoid
+interpreting the UV offset as an absolute displacement from a GMR head.
+
+## 2026-12-18 · Frozen GMR expression (FLAME-free temple fix)
+
+Full report with render sheets: `tmp/flamefree_report/README.md` (local). The diagnosis used raw GNM coefficients aligned on the face:
+- GMR identity with GMR expression: temple 2.22 mm
+- fitted identity with fitted expression: 2.75 mm
+- fitted identity with GMR expression: 2.24 mm
+
+So the portrait fit's expression change, not its identity, bent the temples and ears that the front view can't see. `fitting.prior_anchor` now holds the expression at the learned head prior's value by default: `expression_anchor=inf` freezes it in `gnm_fit.solve`. Override with `VHUMAN_PRIOR_EXPRESSION_ANCHOR`; a finite value applies a soft penalty on off-face (non-`hockey_mask`) expression displacement. `uika` and `uika-flame` have no learned expression, so they keep anchor 0.
+
+Five held-out subjects, prior ear, portrait only (mm, lower is better):
+
+| head start | prior ear | front | temple | ear region | whole skin | face | IoU | ±90° LPIPS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| GMR, before | 2.47 | 2.54 | 4.27 | 6.51 | 3.52 | 0.87 | .763 | .172 |
+| uika-flame control | 2.93 | 2.78 | 3.77 | 7.93 | 3.81 | 1.22 | .644 | .150 |
+| **GMR, frozen expression (default)** | 2.49 | 2.53 | 3.81 | 6.02 | 3.21 | 0.91 | .767 | .174 |
+
+Costs: cheek +0.23 mm and face +0.04 mm. A soft anchor (weights 1–1000 on mh_000000) landed between the unanchored and frozen fits. Profile LPIPS did not move with any geometry change: the uika-flame advantage is the coverage of the side texture, so filling the side texels is the next lever. `VHUMAN_UIKA_MAP=diff` fits edge differences of the UIKA offsets, which cancels their unknown origin. It is safe but small: at gain 1 the update is 0.01 mm, and on one subject gain 300 moved temple 3.83 → 3.76 mm. It is opt-in, and its 5-subject result is pending in `tmp/ear_bench_uika-gnm3`. `uika_compare.py --ref/--ids` and `uika_appearance.py --modes` support this comparison.

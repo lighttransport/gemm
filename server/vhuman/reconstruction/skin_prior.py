@@ -125,12 +125,15 @@ class SkinPrior:
         b = bw @ d.reshape(-1)
         return np.linalg.solve(a, b).astype(np.float32)
 
-    def reconstruct(self, coeffs, res=None):
+    def reconstruct(self, coeffs, res=None, hf_mean_sigma=0.):
         """Log linear RGB (res,res,3) of the prior at the given coefficients (LF everywhere, HF where available)."""
         res = res or coeffs['res']
         lf = (self.lf_mean.reshape(-1, 3) + (coeffs['lf'] @ self.lf_basis).reshape(-1, 3)).reshape(self.lf_res, self.lf_res, 3)
         img = self.upsample(lf, res)
         _, hf_mean, _, _ = self.resampled(res)
+        if hf_mean_sigma:                                               # blur the mean residual: keeps pore-scale tone, drops fixed moles
+            from scipy.ndimage import gaussian_filter
+            hf_mean = np.stack([gaussian_filter(hf_mean[..., c], hf_mean_sigma) for c in range(3)], -1)
         img = img + hf_mean
         if coeffs.get('hf') is not None and res == self.res:
             img = img + (coeffs['hf'] @ self.hf_basis).reshape(res, res, 3)
@@ -143,7 +146,21 @@ class SkinPrior:
         return out
 
 
-def pca_small_n(matrix, rank):
+def gram(xc, device=None, chunk=1 << 20):
+    """X X^T in float64. ``device`` ('cuda' under ROCm) streams column chunks through the GPU;
+    peak device memory is about N*chunk*4*2 bytes plus the N x N result."""
+    if not device or device == 'cpu':
+        return xc @ xc.T
+    import torch
+    n, d = xc.shape
+    g = torch.zeros((n, n), dtype=torch.float64, device=device)
+    for lo in range(0, d, chunk):
+        block = torch.as_tensor(np.ascontiguousarray(xc[:, lo:lo+chunk]), device=device)
+        g += (block @ block.T).double()
+    return g.cpu().numpy()
+
+
+def pca_small_n(matrix, rank, device=None):
     """Centred PCA for N << D via the N x N Gram matrix (no D x D covariance, no native GEMM needed).
 
     Returns mean (D,), basis (rank, D) orthonormal rows, sigma (rank,) std of the training coefficients, explained (rank,).
@@ -151,7 +168,7 @@ def pca_small_n(matrix, rank):
     x = np.asarray(matrix, np.float32)
     mean = x.mean(0)
     xc = x - mean
-    g = xc @ xc.T                                            # (N,N)
+    g = gram(xc, device)                                     # (N,N)
     evals, evecs = np.linalg.eigh(g.astype(np.float64))
     order = np.argsort(evals)[::-1][:rank]
     evals, evecs = np.maximum(evals[order], 1e-12), evecs[:, order]
@@ -162,7 +179,8 @@ def pca_small_n(matrix, rank):
     return mean, np.ascontiguousarray(basis.T, np.float32), sigma.astype(np.float32), explained.astype(np.float32)
 
 
-def complete_with_prior(prior, res, yy, xx, fused, weight, measured, points, normals, *, ridge=1.0, blend_sigma=6.):
+def complete_with_prior(prior, res, yy, xx, fused, weight, measured, points, normals, *, ridge=1.0, blend_sigma=6.,
+                        hf_detail=1.0, hf_mean_sigma=0.):
     """Prior-residual completion for materials.bake_portrait.
 
     fused (N,3) linear albedo at covered texels (yy,xx) of a res x res atlas, weight (N,) confidence, measured (N,) bool.
@@ -175,12 +193,15 @@ def complete_with_prior(prior, res, yy, xx, fused, weight, measured, points, nor
     """
     from scipy.ndimage import gaussian_filter
     from PIL import Image
-    from .texture_completion import harmonic
+    from .texture_completion import harmonic_atlas
     if res % prior.lf_res:
         raise ValueError('atlas resolution must be a multiple of the prior LF resolution')
     log_img = np.zeros((res, res, 3), np.float32); w_img = np.zeros((res, res), np.float32)
     log_img[yy, xx] = np.log(np.maximum(fused, 1e-3)); w_img[yy, xx] = np.clip(weight, 0, 1) * measured
-    if res != prior.res:
+    low = res < prior.res
+    if low and (prior.res % res or res % prior.lf_res):
+        raise ValueError('a low-resolution atlas must divide the prior resolution and be a multiple of its LF resolution')
+    if res != prior.res and not low:
         f = res // prior.res if res > prior.res else None
         if f is None or f * prior.res != res:
             raise ValueError('atlas resolution must be a multiple of the prior resolution')
@@ -189,22 +210,27 @@ def complete_with_prior(prior, res, yy, xx, fused, weight, measured, points, nor
         w_low = w_low / (f * f)
     else:
         l_low, w_low = log_img, w_img
-    coeffs = prior.fit_coefficients(l_low, w_low, ridge=ridge)
-    recon = prior.reconstruct(coeffs)                                   # (prior.res,prior.res,3) log
+    coeffs = prior.fit_coefficients(l_low, w_low, ridge=ridge, hf=hf_detail > 0)
+    if coeffs.get('hf') is not None:
+        coeffs['hf'] = coeffs['hf']*hf_detail                           # <1 damps subject-fitted freckle modes on fill
+    recon = prior.reconstruct(coeffs, hf_mean_sigma=hf_mean_sigma)      # (prior.res,prior.res,3) log
     mask = prior.mask.astype(np.float32)
-    if res != prior.res:
+    if low:                                                             # LF only, already at the atlas resolution
+        mask = prior.resampled(res)[0].astype(np.float32)
+    elif res != prior.res:
         recon = np.stack([np.asarray(Image.fromarray(recon[..., c], 'F').resize((res, res), Image.BILINEAR)) for c in range(3)], -1)
         mask = np.asarray(Image.fromarray(mask, 'F').resize((res, res), Image.BILINEAR))
     prior_rgb = np.exp(recon[yy, xx]).astype(np.float64)
     residual = np.clip(fused - prior_rgb + .5, 0, 1)                     # harmonic() clips to [0,1]: offset the signed residual
-    res_completed, confidence, rep = harmonic(points, normals, residual, measured)
+    res_completed, confidence, rep = harmonic_atlas(points, normals, residual, measured, yy, xx, res)
     with_prior = np.clip(prior_rgb + (res_completed - .5), 0, 1)
     with_prior[measured] = fused[measured]
-    plain, _, _ = harmonic(points, normals, fused, measured)
+    plain, _, _ = harmonic_atlas(points, normals, fused, measured, yy, xx, res)
     soft = gaussian_filter((mask > .5).astype(np.float32), blend_sigma)[yy, xx][:, None]
     completed = soft * with_prior + (1 - soft) * plain
     completed[measured] = fused[measured]
     report = dict(method='metahuman_prior_residual', prior_sha256=prior.sha256, prior_res=prior.res, ridge=ridge,
+                  hf_detail=hf_detail, hf_mean_sigma=hf_mean_sigma,
                   lf_modes=int(prior.lf_basis.shape[0]), hf_modes=int(0 if prior.hf_basis is None else prior.hf_basis.shape[0]),
                   coefficient_norms=prior.coefficient_norms(coeffs), prior_mask_fraction=float((soft > .5).mean()),
                   harmonic=rep, completion_is_observation=False, new_view_evidence=False,

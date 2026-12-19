@@ -36,3 +36,17 @@ class GMRPriorTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestPriorExpressionAnchor(unittest.TestCase):
+    def test_default_freezes_learned_expression(self):
+        import os
+        from unittest.mock import patch
+        from .reconstruction.fitting import prior_anchor
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('VHUMAN_PRIOR_EXPRESSION_ANCHOR', None)
+            self.assertEqual(prior_anchor(None), 0.)
+            self.assertEqual(prior_anchor(dict(identity=[0], expression=[0])), float('inf'))
+            self.assertEqual(prior_anchor(dict(expression_anchor=0.)), 0.)
+            os.environ['VHUMAN_PRIOR_EXPRESSION_ANCHOR'] = '10'
+            self.assertEqual(prior_anchor(dict()), 10.)

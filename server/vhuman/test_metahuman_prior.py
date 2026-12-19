@@ -356,3 +356,44 @@ def test_isolated_eye_zoom_is_opt_in():
     assert fitted['explicit_camera']['focal_px'] == 1100
     with pytest.raises(ValueError):
         view_request({}, cam, [0, 0, 0], 'eye_left', {'material_overrides': {'eye_zoom': 0}}, profile, 1.)
+
+
+def test_grouped_split_drops_shared_texture_presets():
+    from server.vhuman.metahuman.skin_prior_fit import split
+    with tempfile.TemporaryDirectory() as tmp:
+        dirs = []
+        for i, preset in enumerate([1, 2, 1, 3, 4, 2]):
+            d = Path(tmp)/f'mh_{i:06d}'; d.mkdir()
+            (d/'params.json').write_text(json.dumps(dict(face=dict(face_texture_index=preset))))
+            dirs.append(d)
+        held = {'mh_000000', 'mh_000001'}                     # presets 1 and 2
+        train, test = split(dirs, held, grouped=True)
+        assert [d.name for d in test] == ['mh_000000', 'mh_000001']
+        assert [d.name for d in train] == ['mh_000003', 'mh_000004']
+        train_old, _ = split(dirs, held, grouped=False)
+        assert len(train_old) == 4
+
+
+def test_gram_device_matches_cpu():
+    torch = pytest.importorskip('torch')
+    if not torch.cuda.is_available():
+        pytest.skip('no GPU')
+    from server.vhuman.reconstruction.skin_prior import gram
+    x = np.random.default_rng(2).normal(size=(12, 5000)).astype(np.float32)
+    np.testing.assert_allclose(gram(x, 'cuda', chunk=777), x.astype(np.float64) @ x.T.astype(np.float64), rtol=1e-4, atol=1e-2)
+
+
+def test_low_resolution_completion_keeps_measured_texels():
+    from server.vhuman.reconstruction.skin_prior import complete_with_prior
+    with tempfile.TemporaryDirectory() as tmp:
+        path, x = synthetic_prior(tmp)
+        prior = SkinPrior(path)                                # res 64, lf_res 16
+        res = 32
+        yy, xx = [a.ravel() for a in np.mgrid[0:res, 0:res]]
+        truth = np.exp(SkinPrior.downsample(x[5], res))[yy, xx]
+        measured = xx < res // 2
+        points = np.column_stack([xx, yy, np.zeros_like(xx)]).astype(float)*.001
+        normals = np.tile([0., 0., 1.], (len(xx), 1))
+        completed, confidence, report = complete_with_prior(prior, res, yy, xx, truth, np.ones(len(xx)), measured, points, normals)
+        np.testing.assert_array_equal(completed[measured], truth[measured])
+        assert completed.shape == truth.shape and np.isfinite(completed).all()

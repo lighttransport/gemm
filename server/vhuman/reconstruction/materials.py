@@ -1,3 +1,4 @@
+import os
 """Conservative diffuse estimator and camera-visible UV transfer.
 
 Exposure gauge: median diffuse illumination equals one. Roughness/F0 are
@@ -39,6 +40,130 @@ def sample_portrait(image, pixels, exclusion=None):
     color/=np.maximum(coverage[:,None],1e-12)
     inside=(pixels[:,0]>=0)&(pixels[:,0]<w)&(pixels[:,1]>=0)&(pixels[:,1]<h)
     return linear_to_srgb(color)*255,coverage*inside
+
+
+def sh9_basis(n):
+    x, y, z = n[:, 0], n[:, 1], n[:, 2]
+    return np.column_stack((np.ones_like(x), x, y, z, x*y, x*z, y*z, x*x-y*y, 3*z*z-1))
+
+
+def estimate_sh9(rgb, normals, confidence, *, highlight_reject=True):
+    """Second-order, per-channel log-irradiance fit (9 SH terms per channel, ridge on the non-constant
+    terms) with optional specular-highlight rejection. Same gauge as ``estimate``: the median visible
+    irradiance of each channel is 1, so only spatial shading is removed, not the overall colour."""
+    lin = srgb_to_linear(np.asarray(rgb)/255.)
+    n = np.asarray(normals, float)
+    keep = (confidence > .5) & (lin.mean(-1) > .025) & (lin.max(-1) < .9)
+    if highlight_reject and keep.sum() >= 64:
+        lum = lin.mean(-1); sat = (lin.max(-1)-lin.min(-1))/np.maximum(lin.max(-1), 1e-4)
+        highlight = (lum > np.percentile(lum[keep], 97)) & (sat < np.median(sat[keep])*.7)
+        keep &= ~highlight
+    else:
+        highlight = np.zeros(len(lin), bool)
+    basis = sh9_basis(n)
+    coef = np.zeros((9, 3)); coef[0] = 0.
+    if keep.sum() >= 128:
+        a = basis[keep]
+        ridge = np.diag([1e-6, 20, 20, 20, 60, 60, 60, 60, 60])
+        for c in range(3):
+            y = np.log(np.maximum(lin[keep, c], 1e-4)); l = np.zeros(9)
+            for _ in range(4):
+                err = y-a@l
+                w = np.minimum(1., .15/np.maximum(abs(err), 1e-6))
+                l = np.linalg.solve(a.T@(w[:, None]*a)+ridge, a.T@(w*y))
+            coef[:, c] = l
+    log_illum = np.clip(basis[:, 1:]@coef[1:], -.6, .6)
+    illum = np.exp(log_illum)
+    med = np.array([np.median(illum[keep, c]) if keep.any() else 1. for c in range(3)])
+    illum = np.clip(illum/med, .4, 2.5)
+    albedo = np.clip(lin/illum, 0, 1)
+    return albedo, dict(model='sh9 per channel, log space', coefficients=coef[1:].tolist(),
+                        log_direction=coef[1:4].mean(1).tolist(),   # first-order part, for ear_texture consumers
+                        gauge='per-channel median visible irradiance = 1', fitted_pixels=int(keep.sum()),
+                        highlights_rejected=int(highlight.sum()), max_gain=float((1/illum).max()),
+                        irradiance_median=med.tolist()), highlight
+
+
+def sphere_directions(k=128):
+    i = np.arange(k)+.5
+    z = 1-2*i/k; r = np.sqrt(1-z*z); phi = np.pi*(1+5**.5)*i
+    return np.column_stack((r*np.cos(phi), r*np.sin(phi), z))
+
+
+def transfer_vectors(vertices, triangles, k=128, grid=192):
+    """Per-vertex shadowed-diffuse transfer T (V,9): sum_d vis(v,d) max(n.d,0) Y(d) * 4pi/k, with Y the sh9_basis.
+    Visibility comes from point-splatted shadow maps (vertices + triangle centroids, max-filtered), so occlusion
+    under the jaw, in the ear and around the nose is part of the shading model."""
+    from scipy.ndimage import maximum_filter
+    v = np.asarray(vertices, float); tri = np.asarray(triangles)
+    n = vertex_normals(v, tri)
+    occ = np.concatenate([v, v[tri].mean(1)])
+    extent = float(np.ptp(v, 0).max()); px = extent/grid*1.15; centre = (v.max(0)+v.min(0))/2
+    dirs = sphere_directions(k); basis = sh9_basis(dirs)
+    T = np.zeros((len(v), 9))
+    for d, y in zip(dirs, basis):
+        u = np.cross(d, [0., 1., 0.] if abs(d[1]) < .9 else [1., 0., 0.]); u /= np.linalg.norm(u); w = np.cross(d, u)
+        def cell(q):
+            q = q-centre
+            return (np.clip((q@u/px+grid/2).astype(int), 0, grid-1), np.clip((q@w/px+grid/2).astype(int), 0, grid-1))
+        top = np.full((grid, grid), -np.inf)
+        i, j = cell(occ); np.maximum.at(top, (i, j), (occ-centre)@d)
+        top = maximum_filter(top, 3)
+        i, j = cell(v)
+        cos = np.clip(n@d, 1e-3, 1)
+        bias = px*(2+3*np.sqrt(1-cos*cos)/np.maximum(cos, .1))      # slope-scaled: the max filter spans 1.5 px
+        vis = ((v-centre)@d >= top[i, j]-bias)
+        T += (vis*np.maximum(n@d, 0))[:, None]*y
+    T *= 4*np.pi/k
+    # Smooth over the mesh (umbrella iterations): point-splat visibility is noisy per vertex.
+    iters = int(os.environ.get('VHUMAN_PRT_SMOOTH', '0'))
+    if iters:
+        from scipy.sparse import coo_matrix, diags
+        e = np.concatenate([tri[:, [0, 1]], tri[:, [1, 2]], tri[:, [2, 0]]]); e = np.concatenate([e, e[:, ::-1]])
+        a = coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(len(v), len(v))).tocsr(); a.data[:] = 1.
+        a = diags(1/np.maximum(np.asarray(a.sum(1)).ravel(), 1))@a
+        for _ in range(iters):
+            T = .5*T+.5*(a@T)
+    return T
+
+
+def estimate_prt(rgb, transfer, confidence, *, highlight_reject=True, min_illum=None):
+    """Shadowed SH9 delighting: linear rgb ~ T c per channel (robust, ridge), shading = T c normalised to the
+    per-channel median over fitted texels. Same gauge as estimate_sh9."""
+    lin = srgb_to_linear(np.asarray(rgb)/255.)
+    T = np.asarray(transfer, float)
+    keep = (confidence > .5) & (lin.mean(-1) > .025) & (lin.max(-1) < .9) & (T[:, 0] > 1e-3)
+    highlight = np.zeros(len(lin), bool)
+    if highlight_reject and keep.sum() >= 64:
+        lum = lin.mean(-1); sat = (lin.max(-1)-lin.min(-1))/np.maximum(lin.max(-1), 1e-4)
+        highlight = (lum > np.percentile(lum[keep], 97)) & (sat < np.median(sat[keep])*.7)
+        keep &= ~highlight
+    coef = np.zeros((9, 3))
+    if keep.sum() >= 128:
+        a = T[keep]
+        scale = np.sqrt((a**2).mean(0))+1e-9
+        ridge = np.diag([1e-6, .5, .5, .5, 2, 2, 2, 2, 2])
+        for c in range(3):
+            y = lin[keep, c]; l = np.zeros(9); l[0] = y.mean()/max(a[:, 0].mean(), 1e-9)
+            for _ in range(5):
+                pred = np.maximum(a@l, 1e-4)
+                err = np.log(np.maximum(y, 1e-4))-np.log(pred)
+                wt = np.minimum(1., .15/np.maximum(abs(err), 1e-6))/np.maximum(y, 1e-3)**2
+                an = a/scale
+                sol = np.linalg.solve(an.T@(wt[:, None]*an)+ridge*float((wt*(an[:, 0]**2)).mean()), an.T@(wt*y))
+                l = sol/scale
+            coef[:, c] = l
+        shade = np.maximum(T@coef, 1e-4)
+        med = np.array([np.median(shade[keep, c]) for c in range(3)])
+        lo = float(os.environ.get('VHUMAN_PRT_MIN_ILLUM', '.3')) if min_illum is None else min_illum
+        illum = np.clip(shade/med, lo, 2.5)
+    else:
+        med = np.ones(3); illum = np.ones_like(lin)
+    albedo = np.clip(lin/illum, 0, 1)
+    return albedo, dict(model='shadowed sh9 transfer (PRT), linear per channel', coefficients=coef.tolist(),
+                        log_direction=(coef[1:4]/np.maximum(coef[0], 1e-6)).mean(1).tolist(),
+                        gauge='per-channel median visible irradiance = 1', fitted_pixels=int(keep.sum()),
+                        highlights_rejected=int(highlight.sum()), max_gain=float((1/illum).max())), highlight
 
 
 def estimate(rgb, normals, confidence):
@@ -143,7 +268,7 @@ def magnification_weight(pixels, yy, xx, res, cap):
 
 def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=512, roughness=.55, f0=.028, spatial_materials=False,
                   protect_front=False, silhouette_guard_px=0., feather_px=0., gain_match=False, front_blend=False, background_reject=False,
-                  min_facing=0., magnification_cap=0., skin_prior=None):
+                  min_facing=0., magnification_cap=0., skin_prior=None, delight='sh1'):
     """Bake the skin basecolor/ORM/specular atlas from the portrait (+ generated) views, fusing per-view delit albedo.
 
     Opt-in multiview cleanup (all off by default; 2026-11-01 Cycles study):
@@ -237,7 +362,16 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
             cover = np.zeros((res,res)); cover[yy,xx] = 1.
             smooth = gaussian_filter(grid, feather_px)/np.maximum(gaussian_filter(cover, feather_px),1e-6)
             conf = np.minimum(conf, smooth[yy,xx])*(conf > 0)
-        rgb, light = estimate(sampled, n, conf)
+        if delight == 'prt':
+            tv = transfer_vectors(surface, triangles)
+            tt_ = (tv[triangles[t]]*b[..., None]).sum(1)
+            rgb, light, highlight = estimate_prt(sampled, tt_, conf)
+            conf = conf*~highlight
+        elif delight == 'sh9':
+            rgb, light, highlight = estimate_sh9(sampled, n, conf)
+            conf = conf*~highlight          # highlight texels are refilled by completion, not baked
+        else:
+            rgb, light = estimate(sampled, n, conf)
         calibration=view.get("lighting")
         observations.append(srgb_to_linear(sampled/255.) / (calibration.get("exposure",1) if calibration else 1))
         normals.append(n);directions.append(viewdir);confidences.append(conf)
@@ -285,17 +419,21 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     if not measured.any():
         raise ValueError('no visible skin texels; check camera and winding')
     color = np.zeros((res,res,3), float)
-    from .texture_completion import harmonic
+    from .texture_completion import harmonic_atlas
     if skin_prior is not None:
         # opt-in learned prior (server/vhuman/reconstruction/skin_prior.py): unobserved texels get the prior's prediction
         # fitted to the observed ones, plus the harmonically completed residual; observed texels are unchanged.
         from .skin_prior import SkinPrior, complete_with_prior
         prior = skin_prior if isinstance(skin_prior, SkinPrior) else SkinPrior(skin_prior)
+        import os
         completed,completion_confidence,completion_report=complete_with_prior(prior,res,yy,xx,
-                                  accum/np.maximum(weight[:,None],1e-9),np.clip(weight,0,1),measured,neutral_points,neutral_normals)
+                                  accum/np.maximum(weight[:,None],1e-9),np.clip(weight,0,1),measured,neutral_points,neutral_normals,
+                                  ridge=float(os.environ.get('VHUMAN_SKIN_PRIOR_RIDGE','16')),
+                                  hf_detail=float(os.environ.get('VHUMAN_SKIN_PRIOR_HF','1')),
+                                  hf_mean_sigma=float(os.environ.get('VHUMAN_SKIN_PRIOR_HF_MEAN_SIGMA','0')))
     else:
-        completed,completion_confidence,completion_report=harmonic(neutral_points,neutral_normals,
-                                  accum/np.maximum(weight[:,None],1e-9),measured)
+        completed,completion_confidence,completion_report=harmonic_atlas(neutral_points,neutral_normals,
+                                  accum/np.maximum(weight[:,None],1e-9),measured,yy,xx,res)
     from .texture_completion import feather
     completed,seam_report=feather(neutral_points,neutral_normals,completed,np.clip(weight,0,1))
     color[yy,xx] = completed

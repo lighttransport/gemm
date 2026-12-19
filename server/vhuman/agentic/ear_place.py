@@ -885,7 +885,7 @@ def _apply_motion(h, prior, name, motion):
 PRIOR_SINGLE = dict(BV2, tr_w=.5)   # front-view fit: stiff translation (band shear -> comb shading), see README
 
 
-def prior_only(root, out, *, settings=PRIOR_SINGLE, prior_path=None, masks_dir=None, log=print):
+def prior_only(root, out, *, settings=PRIOR_SINGLE, prior_path=None, masks_dir=None, log=print, export_scene=True):
     """Stage entry for single-portrait runs: replace the GNM ear by the MetaHuman-prior dense ear in the reconstruction
     frame. With masks_dir (SAM 3 cache for camera_id 'front'), each ear visible in the front photo is fitted through the
     reconstruction's own front camera (similarity + 8 prior modes, silhouettes only); an ear that cannot be fitted gets
@@ -934,7 +934,7 @@ def prior_only(root, out, *, settings=PRIOR_SINGLE, prior_path=None, masks_dir=N
                 flipped=int((em.oriented_area_ratio(allb, allp, tri) < 0).sum()),
                 max_shift_mm=float(np.linalg.norm(pos-pos0, axis=1).max()*1e3))
     np.savez_compressed(out/'ear_place.npz', positions=pos, base=pos0, band_m=h['band_m'])
-    scene = apply_dense(root, out/'ear_place.npz', IDENTITY, out)
+    scene = apply_dense(root, out/'ear_place.npz', IDENTITY, out) if export_scene else None
     log('prior ear', mesh)
     return dict(method='prior_only_v3' if masks_dir else 'prior_only_v1', settings=settings,
                 prior=str(prior_path or PRIOR), mask_source=str(masks_dir) if masks_dir else None, fits=fits, mesh=mesh,

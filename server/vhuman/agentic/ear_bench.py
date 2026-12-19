@@ -137,7 +137,7 @@ def _run(cmd, log):
                        env=dict(os.environ, PYTHONPATH=str(REPO), TMPDIR=str(REPO/'tmp')))
 
 
-def run_subject(sample_id, root, *, cpu_python, sam3_python, render=False, log=print, head_init='surface'):
+def run_subject(sample_id, root, *, cpu_python, sam3_python, render=False, log=print, head_init='surface', portrait_only=False):
     from . import ear_eval as E, ear_place as EP
     from ..face_parsing import FaceParser
     root = Path(root); root.mkdir(parents=True, exist_ok=True)
@@ -147,20 +147,28 @@ def run_subject(sample_id, root, *, cpu_python, sam3_python, render=False, log=p
         _run([sam3_python, 'server/vhuman/agentic/sam3_ears.py', '--fixture', str(fx_path), '--out', str(root/'sam3')], logf)
     recon = root/'recon'
     cmd = [cpu_python, '-m', 'server.vhuman.agentic.reconstruct', '--front', str(root/'fixture/front.png'),
-           '--out', str(recon), '--quality', 'preview', '--resume', '--ear-calibrated', str(fx_path), '--ear-masks', str(root/'sam3'),
-           '--head-init', head_init]
+           '--out', str(recon), '--quality', 'preview', '--resume', '--head-init', head_init]
+    if portrait_only:
+        cmd += ['--stage', 'geometry', '--no-ear-prior']
+    else:
+        cmd += ['--ear-calibrated', str(fx_path), '--ear-masks', str(root/'sam3')]
     if render:
         cmd += ['--render', 'ear_left', '--render', 'ear_right']
     _run(cmd, logf)
-    cal = sorted(recon.glob('ear_calibrated_v*'))[-1]
-    reg = json.loads((cal/'registration.json').read_text())
-    z = np.load(cal/'ear_place.npz')
     geometry = recon/'geometry/reconstruction/front/geometry.npz'
-    h = EP.build_head(geometry, reg, float(z['band_m']))
+    if portrait_only:
+        reg = E.register(json.loads(fx_path.read_text()), geometry)
+        (root/'registration.json').write_text(json.dumps(reg, indent=1))
+        h = EP.build_head(geometry, reg, EP.BV2['band'])
+    else:
+        cal = sorted(recon.glob('ear_calibrated_v*'))[-1]
+        reg = json.loads((cal/'registration.json').read_text())
+        z = np.load(cal/'ear_place.npz')
+        h = EP.build_head(geometry, reg, float(z['band_m']))
     prior_dir = root/'prior'
-    if not (prior_dir/'ear_place.npz').exists():
+    if portrait_only or not (prior_dir/'ear_place.npz').exists():
         prior_dir.mkdir(parents=True, exist_ok=True)
-        EP.prior_only(recon, prior_dir, log=lambda *a: None)
+        EP.prior_only(recon, prior_dir, log=lambda *a: None, export_scene=not portrait_only)
     zp = np.load(prior_dir/'ear_place.npz')
     # prior_only works in the reconstruction frame, where the metric band gives a different dense topology than the
     # registered (rescaled) calibrated head: score it on its own head moved into the MetaHuman frame.
@@ -169,7 +177,10 @@ def run_subject(sample_id, root, *, cpu_python, sam3_python, render=False, log=p
         raise ValueError('prior output does not match its own head topology')
     hp = dict(hp, full=E.transform(hp['full'], reg), topo=dict(hp['topo'], base=E.transform(hp['topo']['base'], reg)))
     prior_pos = E.transform(zp['positions'], reg)
-    methods = dict(gnm=(h, z['base']), prior=(hp, prior_pos), calibrated=(h, z['positions']))
+    methods = dict(gnm=(h, h['topo']['base']), prior=(hp, prior_pos))
+    if not portrait_only:
+        methods['gnm'] = (h, z['base'])
+        methods['calibrated'] = (h, z['positions'])
     truth = truth_ears(sample_id)
     fx = json.loads(fx_path.read_text())
     masks = E.EarMasks(FaceParser(), root/'sam3')
@@ -210,15 +221,18 @@ def main():
     ap.add_argument('--subjects', type=int, default=5)
     ap.add_argument('--ids', nargs='*')
     ap.add_argument('--render', action='store_true')
-    ap.add_argument('--head-init', choices=['surface', 'gmr'], default='surface')
+    ap.add_argument('--head-init', choices=['surface', 'gmr', 'uika', 'uika-flame', 'gmr-uika', 'uika-gnm'], default='surface')
     ap.add_argument('--cpu-python', default=str(REPO/'tmp/vhuman-cpu-venv/bin/python'))
     ap.add_argument('--sam3-python', default=str(REPO/'tmp/sam3-venv/bin/python'))
+    ap.add_argument('--portrait-only', action='store_true', help='skip calibrated fitting and scene export')
     a = ap.parse_args()
+    if a.portrait_only and a.render:
+        ap.error('--portrait-only cannot render a scene')
     ids = a.ids or held_out_ids()[:a.subjects]
     results, failed = [], []
     for sid in ids:
         try:
-            results.append(run_subject(sid, a.out/sid, cpu_python=a.cpu_python, sam3_python=a.sam3_python, render=a.render, head_init=a.head_init))
+            results.append(run_subject(sid, a.out/sid, cpu_python=a.cpu_python, sam3_python=a.sam3_python, render=a.render, head_init=a.head_init, portrait_only=a.portrait_only))
         except Exception as e:   # keep going; the table reports what finished
             import traceback
             traceback.print_exc()

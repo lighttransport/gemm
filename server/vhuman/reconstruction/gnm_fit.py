@@ -232,7 +232,7 @@ def _observable_basis(evaluate, beta, expression, rotations, translation, ai, aw
 def solve(views, *, identity=None, expression=None, rotations=None, translation=None,
           scale=1., alignment=None, offset=None, bind_residual=None, identity_modes=0,
           modes=64, iterations=400, threads=16, timestamps=None, groups=None,
-          freeze_pose=False, fixed_pose_views=(), cancel=None, model=None):
+          freeze_pose=False, fixed_pose_views=(), cancel=None, model=None, expression_anchor=0.):
     """Fit full GNM using CPU autograd; rejected stages restore the best state.
 
     ``groups`` ties simultaneous calibrated views to one physical pose/expression.
@@ -245,11 +245,11 @@ def solve(views, *, identity=None, expression=None, rotations=None, translation=
     if timestamps is not None and identity_modes: raise ValueError('temporal identity must be frozen')
     with cpu_threads(threads):
         return _solve(views,identity,expression,rotations,translation,scale,alignment,offset,bind_residual,
-                      identity_modes,modes,iterations,timestamps,groups,freeze_pose,fixed_pose_views,cancel,model)
+                      identity_modes,modes,iterations,timestamps,groups,freeze_pose,fixed_pose_views,cancel,model,expression_anchor)
 
 
 def _solve(views,identity,expression,rotations,translation,scale,alignment,offset,bind_residual,
-           identity_modes,modes,iterations,timestamps,groups,freeze_pose,fixed_pose_views,cancel,model):
+           identity_modes,modes,iterations,timestamps,groups,freeze_pose,fixed_pose_views,cancel,model,expression_anchor=0.):
     import torch
     started=time.monotonic();check_cancel(cancel)
     model=model or GNMModel(device='cpu')
@@ -356,6 +356,8 @@ def _solve(views,identity,expression,rotations,translation,scale,alignment,offse
     if bind_residual is not None: guard_template=guard_template+tensor(bind_residual)[guard_ids]
     guard_identity=model.tensors['vertex_identity_basis'][:,guard_ids].reshape(I,-1)
     guard_expression=model.tensors['expression_basis'][:,guard_ids].reshape(E,-1)
+    # Off-face skin (temple, ears, scalp) that a frontal view cannot pin down.
+    off_face=torch.as_tensor(~model.group('hockey_mask')[guard_ids])
     guard_correctives=model.tensors['pose_correctives_regressor'].reshape(36,-1,3)[:,guard_ids].reshape(36,-1)
     guard_rest=guard_template+(tensor(beta0)@guard_identity).reshape(-1,3)
     def normals(p):
@@ -408,7 +410,8 @@ def _solve(views,identity,expression,rotations,translation,scale,alignment,offse
         root=torch.nn.Parameter(tensor(rot_best[first,0]).clone())
         eyes=torch.nn.Parameter(tensor(rot_best[first,2:,:2]).clone())
         trans=torch.nn.Parameter(tensor(trans_best[first]).clone())
-        trainable=[latent]
+        freeze_expression=expression_anchor==float('inf')
+        trainable=[] if freeze_expression else [latent]
         if ni: trainable.append(beta)
         if not freeze_pose: trainable.extend([root,trans])
         if eye_observed: trainable.append(eyes)
@@ -446,6 +449,11 @@ def _solve(views,identity,expression,rotations,translation,scale,alignment,offse
                 # capture as well as the coefficient prior and contact guards.
                 expression_delta=latent[g]@guard_latent
                 loss=loss+.01*(scale*expression_delta/.002).square().mean()
+                if expression_anchor and not freeze_expression:
+                    # A learned head prior supplies the expression; keep the
+                    # unobserved regions where that prior put them.
+                    unseen=expression_delta.reshape(len(g),-1,3)[:,off_face]
+                    loss=loss+expression_anchor*(scale*unseen/.002).square().mean()
                 corrective=(rotation_matrices(r)-torch.eye(3,dtype=model.dtype)).reshape(len(indices),36)@guard_correctives
                 posed=bind[None]+(guard_base[indices]+latent[g]@guard_latent+corrective).reshape(len(indices),-1,3)
                 jac=(normals(posed)*guard_normal).sum(-1)/guard_norm
@@ -470,7 +478,7 @@ def _solve(views,identity,expression,rotations,translation,scale,alignment,offse
                     if lo:
                         loss=loss+.001*(latent[lo:lo+16]-anchor_latent[lo:lo+16]).square().mean()
                 return loss
-            parameter_groups=[{'params':[latent],'lr':.025}]
+            parameter_groups=[] if freeze_expression else [{'params':[latent],'lr':.025}]
             if ni: parameter_groups.append({'params':[beta],'lr':.025})
             if not freeze_pose: parameter_groups.extend([{'params':[root],'lr':.006},{'params':[trans],'lr':.0005}])
             if eye_observed: parameter_groups.append({'params':[eyes],'lr':.006})

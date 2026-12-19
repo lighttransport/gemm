@@ -44,15 +44,67 @@ def masked_downsample(img, mask, lf_res):
     return num / np.maximum(den[..., None], 1e-6), den / (f * f)
 
 
-def load_maps(d, tmap, res):
+def load_maps(d, tmap, res, despeckle=0):
     base = texture(d, 'basecolor')[..., :3].astype(np.float32) / 255.
     cav = texture(d, 'cavity')[..., :3].astype(np.float32) / 255.
     a, ok = resample(srgb_to_linear(base), tmap)
     c, _ = resample(cav, tmap)
-    return np.log(np.maximum(a, LOG_FLOOR)), c, ok
+    la = np.log(np.maximum(a, LOG_FLOOR))
+    if despeckle:
+        la = despeckled(la, ok, despeckle)
+    return la, c, ok
 
 
-def fit(res=1024, lf_res=256, k_lf=80, k_hf=60, out=None, eval_mask=None, limit=0):
+def despeckled(log_albedo, valid, size):
+    """Remove moles and freckles (small dark or red blobs) with a masked median of ``size`` texels; texels
+    whose luminance sits well below the median are replaced, the rest are kept."""
+    from scipy.ndimage import median_filter
+    fill = np.where(valid[..., None], log_albedo, np.median(log_albedo[valid], 0))
+    med = np.stack([median_filter(fill[..., c], size=size, mode='nearest') for c in range(3)], -1)
+    spot = (fill.mean(-1) < med.mean(-1) - .06) | (np.abs(fill - med).max(-1) > .15)
+    out = np.where(spot[..., None], med, log_albedo)
+    out[~valid] = log_albedo[~valid]
+    return out.astype(np.float32)
+
+
+def lowpass(img, mask, sigma):
+    """Masked Gaussian (normalised convolution) per channel."""
+    from scipy.ndimage import gaussian_filter
+    m = mask.astype(np.float32)
+    den = np.maximum(gaussian_filter(m, sigma), 1e-6)
+    return np.stack([gaussian_filter(img[..., c]*m, sigma)/den for c in range(img.shape[-1])], -1).astype(np.float32)
+
+
+def texture_index(d):
+    """The MetaHuman face-texture preset, wherever it sits in params.json."""
+    def find(x):
+        if isinstance(x, dict):
+            if 'face_texture_index' in x:
+                return x['face_texture_index']
+            x = list(x.values())
+        if isinstance(x, list):
+            for v in x:
+                r = find(v)
+                if r is not None:
+                    return r
+    value = find(json.loads((d/'params.json').read_text()))
+    if value is None:
+        raise ValueError(f'{d.name}: no face_texture_index')
+    return value
+
+
+def split(dirs, held, grouped=True):
+    """Held-out IDs are never fitted. ``grouped`` also drops training samples that share a
+    MetaHuman face-texture preset with any held-out sample (all 49 held-out IDs share one)."""
+    test = [d for d in dirs if d.name in held]
+    train = [d for d in dirs if d.name not in held]
+    if grouped:
+        banned = {texture_index(d) for d in test}
+        train = [d for d in train if texture_index(d) not in banned]
+    return train, test
+
+
+def fit(res=1024, lf_res=256, k_lf=80, k_hf=60, out=None, eval_mask=None, limit=0, grouped=True, device=None, despeckle=0, lf_blur=0.):
     t0 = time.time()
     tmap = dict(np.load(BINDING_DIR / f'texel_map_{res}.npz'))
     sampling = json.loads((V1 / 'sampling.json').read_text())
@@ -60,7 +112,7 @@ def fit(res=1024, lf_res=256, k_lf=80, k_hf=60, out=None, eval_mask=None, limit=
     dirs = sample_dirs()
     if limit:
         dirs = dirs[:limit]
-    train = [d for d in dirs if d.name not in held]; test = [d for d in dirs if d.name in held]
+    train, test = split(dirs, held, grouped)
     print(f'{len(train)} train, {len(test)} held-out samples at {res}^2', flush=True)
     mask = tmap['valid'].copy()
     n = len(train)
@@ -68,7 +120,7 @@ def fit(res=1024, lf_res=256, k_lf=80, k_hf=60, out=None, eval_mask=None, limit=
     logs = np.zeros((n, res, res, 3), np.float32)
     cav_sum = np.zeros((res, res, 3), np.float64)
     for i, d in enumerate(train):
-        la, c, ok = load_maps(d, tmap, res)
+        la, c, ok = load_maps(d, tmap, res, despeckle)
         mask &= ok
         logs[i] = la; cav_sum += c
         if i % 50 == 0:
@@ -76,13 +128,15 @@ def fit(res=1024, lf_res=256, k_lf=80, k_hf=60, out=None, eval_mask=None, limit=
     lf_valid = None
     for i in range(n):
         lf[i], cover = masked_downsample(logs[i], mask, lf_res)
+        if lf_blur:
+            lf[i] = lowpass(lf[i], cover > .25, lf_blur)
         lf_valid = cover > .25 if lf_valid is None else lf_valid
-    lf_mean, lf_basis, lf_sigma, lf_expl = pca_small_n(lf.reshape(n, -1), min(k_lf, n - 1))
+    lf_mean, lf_basis, lf_sigma, lf_expl = pca_small_n(lf.reshape(n, -1), min(k_lf, n - 1), device)
     proj = lf_mean + (lf.reshape(n, -1) - lf_mean) @ lf_basis.T @ lf_basis
     up = np.stack([SkinPrior.upsample(p.reshape(lf_res, lf_res, 3), res) for p in proj])
     resid = logs - up
     resid[:, ~mask] = 0
-    hf_mean, hf_basis, hf_sigma, hf_expl = pca_small_n(resid.reshape(n, -1), min(k_hf, n - 1))
+    hf_mean, hf_basis, hf_sigma, hf_expl = pca_small_n(resid.reshape(n, -1), min(k_hf, n - 1), device)
     hf_std = resid.std(0).mean(-1)
     out = Path(out or MODELS_ROOT / 'skin_prior_v1.npz'); out.parent.mkdir(parents=True, exist_ok=True)
     np.savez(out, res=res, lf_res=lf_res, mask=mask, lf_valid=lf_valid, lf_mean=lf_mean.reshape(lf_res, lf_res, 3).astype(np.float32),
@@ -99,7 +153,7 @@ def fit(res=1024, lf_res=256, k_lf=80, k_hf=60, out=None, eval_mask=None, limit=
                        limitations=['albedo is MetaHuman synthesized basecolor (no measured reflectance); 1024 source textures',
                                     'normal prior not fitted yet (tangent-frame conversion pending)',
                                     'texels outside the MetaHuman-supported mask (ear folds, mouth sock) carry no prior'],
-                       extra=dict(res=res, lf_res=lf_res, k_lf=int(lf_basis.shape[0]), k_hf=int(hf_basis.shape[0]), lf_explained=float(lf_expl.sum()),
+                       extra=dict(despeckle=despeckle, lf_blur=lf_blur, grouped_split=grouped, device=device or 'cpu', train_n=n, res=res, lf_res=lf_res, k_lf=int(lf_basis.shape[0]), k_hf=int(hf_basis.shape[0]), lf_explained=float(lf_expl.sum()),
                                   hf_explained=float(hf_expl.sum()), mask_texels=int(mask.sum()), texel_map_sha256=sha256(BINDING_DIR / f'texel_map_{res}.npz'),
                                   evaluation=ev, seconds=time.time() - t0))
     write_json(out.with_name(out.stem + '.report.json'), rep)
@@ -142,9 +196,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--res', type=int, default=1024); ap.add_argument('--lf-res', type=int, default=256)
     ap.add_argument('--k-lf', type=int, default=80); ap.add_argument('--k-hf', type=int, default=60)
+    ap.add_argument('--no-group-split', action='store_true', help='old split: keep training samples sharing a held-out texture preset')
+    ap.add_argument('--device', choices=['cpu', 'rocm'], default='cpu')
+    ap.add_argument('--despeckle', type=int, default=0, help='masked median size (texels at 1024) removing moles/freckles before PCA')
+    ap.add_argument('--lf-blur', type=float, default=0., help='Gaussian sigma (texels at LF resolution) before the LF PCA')
     ap.add_argument('--out', default=None); ap.add_argument('--eval-mask', default=None); ap.add_argument('--limit', type=int, default=0)
     a = ap.parse_args()
-    rep = fit(a.res, a.lf_res, a.k_lf, a.k_hf, a.out, a.eval_mask, a.limit)
+    rep = fit(a.res, a.lf_res, a.k_lf, a.k_hf, a.out, a.eval_mask, a.limit, not a.no_group_split, 'cuda' if a.device == 'rocm' else None, a.despeckle, a.lf_blur)
     print(json.dumps({k: v for k, v in rep.items() if k not in ('sample_ids_used', 'held_out_ids', 'evaluation')}, indent=1)[:2000])
 
 

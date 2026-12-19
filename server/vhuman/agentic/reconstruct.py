@@ -19,7 +19,8 @@ from ..rig.common import load_subject
 def geometry(a, out):
     pipeline.direct_seed(Path(a.front), out, 'gnm_v3')
     options = dict(res=256, texture_res=a.res, iterations=a.iterations,
-                   threads=4, occlusion_mode=a.mask, protect_front=False, head_init=a.head_init)
+                   threads=4, occlusion_mode=a.mask, protect_front=False, head_init=a.head_init, uika_image=a.front,
+                   **({'skin_prior': a.skin_prior} if a.skin_prior else {}))
     pipeline.run(out, run_id='front', **options)
     records = []
     if a.view:
@@ -66,9 +67,9 @@ def main(argv=None):
     p.add_argument('--profile', choices=['8gb'], default='8gb')
     p.add_argument('--quality', choices=['preview', 'high'], default='high')
     p.add_argument('--mask', choices=['auto', 'strict_skin'], default='auto')
-    p.add_argument('--head-init', choices=['auto', 'surface', 'gmr'], default='auto',
+    p.add_argument('--head-init', choices=['auto', 'surface', 'gmr', 'uika', 'uika-flame', 'gmr-uika', 'uika-gnm'], default='auto',
                    help='gmr: start the head fit from Google GMR v4 identity/expression (tmp/gmr-venv); '
-                        'auto: gmr unless --ear-calibrated, or when GMR is not installed')
+                        'uika: Gaussian offset prior, uika-flame: template control, gmr-uika: hybrid, uika-gnm: renderer-free GMR mapper. auto: gmr unless --ear-calibrated, or when GMR is not installed')
     p.add_argument('--resume', action='store_true')
     p.add_argument('--stage', choices=["geometry", "eyes", "skin", "sides", "scene"], default="scene")
     from ..reconstruction.render_cameras import CAMERAS
@@ -85,6 +86,8 @@ def main(argv=None):
     p.add_argument('--white-balance', choices=['none', 'skin-prior'], default='none',
                    help='skin-prior: remove a green/magenta camera cast with one gain on the skin material '
                         '(MetaHuman skin-albedo population; renders only)')
+    p.add_argument('--skin-prior', help='PATH or auto: fill unobserved skin texels from the MetaHuman texture PCA '
+                   '(auto = $VHUMAN_MH_MODELS/skin_prior_v2.npz); observed texels are unchanged')
     p.add_argument('--ear-prior', action=argparse.BooleanOptionalAction, default=None, help='default on without side views; ' 'single-portrait: replace the GNM ear by the MetaHuman-prior '
                    'dense ear (no calibrated views; clean anatomy, uncalibrated placement)')
     p.add_argument('--ear-normals', type=Path, help='Sapiens ear normal cache from sapiens_normals.py (adds a normal-map term)')
@@ -95,6 +98,11 @@ def main(argv=None):
     side_views = bool(a.ear_calibrated or a.ear_views or a.generate_sides)
     if a.ear_prior is None:
         a.ear_prior = not side_views
+    if a.skin_prior == 'auto':
+        from ..metahuman import MODELS_ROOT
+        a.skin_prior = str(MODELS_ROOT/'skin_prior_v2.npz')
+    if a.skin_prior and not Path(a.skin_prior).is_file():
+        p.error(f'skin prior not found: {a.skin_prior}')
     if a.head_init == 'auto':
         from ..reconstruction.gmr_predict import available
         a.head_init = 'gmr' if not a.ear_calibrated and available() else 'surface'
@@ -113,7 +121,8 @@ def main(argv=None):
     if len(a.view) > 15:
         p.error('at most 15 additional views')
     config = dict(schema=3, mask=a.mask, quality=a.quality, backend='cpu',
-                  **({'head_init': 'gmr'} if a.head_init == 'gmr' else {}),
+                  **({'head_init': a.head_init} if a.head_init != 'surface' else {}),
+                  **({'skin_prior': [str(Path(a.skin_prior).resolve()), observations.sha256(a.skin_prior)]} if a.skin_prior else {}),
                   inputs=[(str(Path(f).resolve()), observations.sha256(f))
                           for f in [a.front, *a.view, *a.eye_closeup]], views=len(a.view),
                   weights=dict(gnm=[GNM_REVISION, GNM_SHA256, 'Apache-2.0'],
