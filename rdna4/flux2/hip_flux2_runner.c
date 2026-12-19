@@ -2059,7 +2059,7 @@ static void vae_mid_attn_gpu(hip_flux2_runner *r,
     /* Self-attention kernel */
     void *dO = vae_alloc(sz);
     float scale = 1.0f / sqrtf((float)c);
-    size_t smem = ((size_t)spatial + 256) * sizeof(float);
+    size_t smem = ((size_t)(spatial < 4096 ? spatial : 4096) + 256) * sizeof(float);  /* = VAE_ATTN_TILE in the kernel */
     void *args[] = {&dO, &dQ, &dK, &dV, &spatial, &c, &scale};
     hipModuleLaunchKernel(r->fn_vae_attn, (unsigned)spatial, 1, 1,
                           256, 1, 1, smem, NULL, args, NULL);

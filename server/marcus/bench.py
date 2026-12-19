@@ -116,9 +116,12 @@ def main():
     p.add_argument('--gmr-mode', default='gmr2', help='registered run whose head anchors the alignment')
     p.add_argument('--score', action='store_true', help='then run uika_appearance on the runs')
     p.add_argument('--device', choices=['cpu', 'rocm'], default='cpu')
+    p.add_argument('--prefix', default='marcus', help='mode name prefix (e.g. marcusn for the native RDNA4 port)')
+    p.add_argument('--extra-modes', nargs='*', default=[], help='more existing ear_bench_* modes to score alongside')
+    p.add_argument('--appearance-out', type=Path, help='scorer output dir (default <root>/marcus_appearance)')
     a = p.parse_args()
-    variants = {'marcus': 'albedo_align.png', 'marcus-albedo': 'albedo.png', 'marcus-delight': 'delight.png',
-                'marcus-unwrap': 'unwrap.png'}
+    variants = {a.prefix: 'albedo_align.png', f'{a.prefix}-albedo': 'albedo.png', f'{a.prefix}-delight': 'delight.png',
+                f'{a.prefix}-unwrap': 'unwrap.png'}
     report = {}
     for sid in a.ids:
         mdir = a.marcus/sid
@@ -129,10 +132,10 @@ def main():
         print(f'{sid}: face ICP trimmed RMS {rms*1e3:.2f} mm', '(FLAG > 5 mm)' if rms > .005 else '')
     (a.marcus/'align.json').write_text(json.dumps(report, indent=1))
     if a.score:
-        modes = [a.gmr_mode, 'uika-flame', *[m for m in variants if (a.root/f'ear_bench_{m}').exists()]]
+        modes = [a.gmr_mode, 'uika-flame', *a.extra_modes, *[m for m in variants if (a.root/f'ear_bench_{m}').exists()]]
         import subprocess, sys
         subprocess.run([sys.executable, '-m', 'server.vhuman.agentic.uika_appearance', '--root', str(a.root),
-                        '--out', str(a.root/'marcus_appearance'), '--device', a.device, '--ids', *a.ids,
+                        '--out', str(a.appearance_out or a.root/'marcus_appearance'), '--device', a.device, '--ids', *a.ids,
                         '--modes', *modes], check=True)
 
 

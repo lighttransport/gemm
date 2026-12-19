@@ -527,6 +527,7 @@ flux2_vae_model *flux2_vae_load(const char *path) {
         if (idx >= 0) {
             const uint64_t *sh = safetensors_shape(st, idx);
             m->conv_in_out_ch = (int)sh[0];
+            m->latent_channels = (int)sh[1];  /* 32 for FLUX.2, 16 for FLUX.1-style VAEs */
         } else {
             m->conv_in_out_ch = 512; /* provisional */
         }

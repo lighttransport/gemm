@@ -94,4 +94,25 @@ bench scores only the skin and nose parsing mask of the reference views.
 
 ## Results
 
-_pending_
+5 held-out MH subjects (mh_000000/1/2/31/258), scored by `uika_appearance` against the reference renders.
+MARCUS runs natively on RDNA4 (`rdna4/longcat`, no PyTorch; `server/marcus/run_native_bench.sh`) as modes
+`marcusn*`; at 1024 px it matches the PyTorch pipeline at 33-38 dB per output on mh_000000 (same seed-43 noise).
+Face registration to the gmr2 head: 1.6-2.1 mm trimmed RMS. Sheet: `tmp/marcusn_results.png`.
+
+| mode | front LPIPS | +-40 LPIPS | +-90 LPIPS | +-90 DISTS | +-90 CIE76 |
+|---|---:|---:|---:|---:|---:|
+| gmr2 | 0.0371 | 0.1117 | 0.1744 | 0.2581 | 21.64 |
+| uika-flame | **0.0292** | **0.0869** | **0.1499** | **0.2355** | **19.59** |
+| marcusn (aligned albedo) | 0.1533 | 0.1960 | 0.2301 | 0.3097 | 22.85 |
+| marcusn-albedo | 0.1547 | 0.1948 | 0.2307 | 0.3122 | 22.99 |
+| marcusn-delight | 0.1356 | 0.1788 | 0.2171 | 0.2998 | 23.25 |
+| marcusn-unwrap (observed only) | 0.1367 | 0.1853 | 0.2028 | 0.2841 | 29.65 |
+
+MARCUS is behind both vhuman pipelines at every angle. It does paint the whole head (scalp, ears, neck) where
+gmr2/uika-flame leave flat fill, but its albedo is yellow and mottled, and its delight pass lightens dark skin
+toward a common tone (mh_000001: inpaint mean RGB 116/81/70 -> delight 150/111/86, the same in PyTorch). The
+references and gmr2/uika textures carry lighting while MARCUS's albedo does not, which costs it some front LPIPS,
+but its delit (lit-control) texture is still far behind.
+
+Time per subject (RX 9070 XT, power-limited): native ~14 min (inpaint 76 s, delight 119 s, albedo 109 s,
+align 535 s); PyTorch with group offload ~105 min (measured while another process shared the GPU).
