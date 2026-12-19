@@ -226,3 +226,10 @@ steps. `QIMG_STEP_STATS=1` now records timing-enabled GPU events around each exp
 sum at step end without a per-block host sync. Paired mode reserves an extra activation workspace
 (`VHUMAN_QIMG_PAIR_RESERVE_MIB`, default 1024 MiB) and falls back to sequential execution when free VRAM cannot
 hold the second state. Timings at 1024² are pending a GPU-idle run.
+
+**2026-12-19: 8 GiB run beside another GPU user.** For a process budget <= 8192 MiB the streamed backend now reserves
+5800 MiB for the torch prompt encoder (measured peak), keeps 6/60 GGUF blocks resident, and disables paired CFG by
+default (`QIMG_PAIR_CFG=0`; set `QIMG_PAIR_CFG=1` to override) so the second activation state does not compete with
+the encoder. The VAE uses 192-pixel tiles (`QIMG_VAE_TILE`) because the diffusers decoder returns the wrong size
+at 128; CPU VAE (`QIMG_VAE_CPU=1`) remains an option below 4 GiB. With the miner using ~2.3 GB, a 1024² two-step
+GGUF edit completed in 90 s, peak total GPU use 9.37 GB (baseline ~3.5–4.1 GB), output 1024×1024.

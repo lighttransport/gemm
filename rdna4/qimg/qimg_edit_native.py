@@ -329,6 +329,12 @@ def paired_denoise(pipe, *, image, prompt_embeds, prompt_embeds_mask, negative_p
     height = (height or 1024) // multiple_of * multiple_of
     width = (width or 1024) // multiple_of * multiple_of
     device = pipe._execution_device
+    budget = int(os.environ.get('QIMG_VRAM_BUDGET_MB', '0') or 0)
+    cpu_vae = os.environ.get('QIMG_VAE_CPU', '1' if 0 < budget <= 4096 else '0') != '0'
+    if cpu_vae:
+        # The tiled torch VAE uses ~9 GB at 1024², more than an 8 GiB process budget beside other GPU users.
+        pipe.vae.to('cpu')
+        torch.cuda.empty_cache()
 
     images = image if isinstance(image, list) else [image]
     vae_images, vae_image_sizes = [], []
@@ -339,15 +345,31 @@ def paired_denoise(pipe, *, image, prompt_embeds, prompt_embeds_mask, negative_p
         vae_images.append(pipe.image_processor.preprocess(img, vae_height, vae_width).unsqueeze(2))
 
     num_channels_latents = pipe.transformer.config.in_channels // 4
-    latents, image_latents = pipe.prepare_latents(
-        vae_images, 1, num_channels_latents, height, width, prompt_embeds.dtype,
-        device, generator, latents)
+    if cpu_vae:
+        # prepare_latents moves reference images to the device passed in, which would run VAE encode on the GPU.
+        latents, _ = pipe.prepare_latents(
+            None, 1, num_channels_latents, height, width, prompt_embeds.dtype,
+            device, generator, latents)
+        packed = []
+        with torch.no_grad():
+            for vi in vae_images:
+                vi = vi.to(dtype=pipe.vae.dtype)   # already on the CPU
+                z = pipe._encode_vae_image(vi, generator)
+                c, h, w = z.shape[1], z.shape[3], z.shape[4]
+                packed.append(pipe._pack_latents(z, 1, c, h, w))
+        image_latents = torch.cat(packed, dim=1).to(device=device, dtype=prompt_embeds.dtype)
+    else:
+        latents, image_latents = pipe.prepare_latents(
+            vae_images, 1, num_channels_latents, height, width, prompt_embeds.dtype,
+            device, generator, latents)
     img_shapes = [[
         (1, height // pipe.vae_scale_factor // 2, width // pipe.vae_scale_factor // 2),
         *[(1, vae_height // pipe.vae_scale_factor // 2, vae_width // pipe.vae_scale_factor // 2)
           for vae_width, vae_height in vae_image_sizes],
     ]]
 
+    if budget <= 8192:
+        torch.cuda.empty_cache()   # let the paired block workspace reuse torch's VAE-encode cache
     if sigmas is None:
         sigmas = np.linspace(1.0, 1 / num_inference_steps, num_inference_steps)
     cfg = pipe.scheduler.config
@@ -399,8 +421,17 @@ def paired_denoise(pipe, *, image, prompt_embeds, prompt_embeds_mask, negative_p
         latents_std = 1.0 / torch.tensor(pipe.vae.config.latents_std).view(1, pipe.vae.config.z_dim, 1, 1, 1).to(
             latents.device, latents.dtype)
         latents = latents / latents_std + latents_mean
-        image = pipe.vae.decode(latents, return_dict=False)[0][:, :, 0]
-        image = pipe.image_processor.postprocess(image, output_type='pil')
+        if cpu_vae:
+            # Decode on the host (slower) and put the weights back for the next call's image encode.
+            latents = latents.to('cpu')
+            torch.cuda.empty_cache()
+            image = pipe.vae.decode(latents, return_dict=False)[0][:, :, 0]
+            image = pipe.image_processor.postprocess(image, output_type='pil')
+            pipe.vae.to(device)
+            torch.cuda.empty_cache()
+        else:
+            image = pipe.vae.decode(latents, return_dict=False)[0][:, :, 0]
+            image = pipe.image_processor.postprocess(image, output_type='pil')
     return QwenImagePipelineOutput(images=image)
 
 
@@ -459,6 +490,10 @@ def load_pipeline(base, int4_path, *, zero_cond_t=None, mod_source=None, mod_lor
     shell.forward = forward
     pipe = QwenImageEditPlusPipeline.from_pretrained(str(base), transformer=shell, torch_dtype=torch.bfloat16)
     pipe.vae.to('cuda'); pipe.vae.enable_tiling()
+    budget = int(os.environ.get('QIMG_VRAM_BUDGET_MB', '0') or 0)
+    tile = int(os.environ.get('QIMG_VAE_TILE', '192' if 0 < budget <= 8192 else '0'))
+    if tile:
+        pipe.vae.enable_tiling(tile_sample_min_height=tile, tile_sample_min_width=tile)
     type(pipe)._execution_device = property(lambda self: torch.device('cuda'))
     pipe.native = native
     pipe.host_mod = mods

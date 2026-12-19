@@ -221,6 +221,7 @@ class NativeEditor:
         weights=weights or os.environ.get('QWEN_EDIT_NATIVE_WEIGHTS','int4')
         if weights not in ('int4','bf16','gguf'):raise ValueError('unknown native weights: '+weights)
         budget=vram_budget_mib or (int(os.environ['QIMG_VRAM_BUDGET_MB']) if os.environ.get('QIMG_VRAM_BUDGET_MB') else None)
+        if budget: os.environ.setdefault('QIMG_VRAM_BUDGET_MB',str(budget))
         if weights in ('bf16','gguf'):
             registry_file=model_root/NATIVE_PACKS
             registry=json.loads(registry_file.read_text()) if registry_file.is_file() else {}
@@ -231,10 +232,14 @@ class NativeEditor:
                 mod_source=str(Path(os.environ.get('QWEN_EDIT_GGUF',str(model_root/GGUF.name))))
                 if not Path(mod_source).is_file():raise ValueError('GGUF weights not found: '+mod_source)
             if budget:
-                reserve=int(os.environ.get('VHUMAN_QIMG_TORCH_RESERVE_MIB','1536'))
-                if os.environ.get('QIMG_PAIR_CFG','1')!='0':   # paired CFG keeps a second activation state in the reserved headroom
-                    reserve+=int(os.environ.get('VHUMAN_QIMG_PAIR_RESERVE_MIB','1024'))
-                os.environ['QIMG_DIT_VRAM_MB']=str(max(budget-reserve,512))
+                low=budget<=8192
+                if low: os.environ.setdefault('QIMG_PAIR_CFG','0')   # two CFG states do not fit beside the prompt encoder in 8 GiB
+                # The streamed prompt encoder peaks at ~5.7 GB in torch; below 8 GiB it must fit beside the DiT.
+                reserve=int(os.environ.get('VHUMAN_QIMG_TORCH_RESERVE_MIB','5800' if low else '1536'))
+                if os.environ.get('QIMG_PAIR_CFG','1')!='0':
+                    reserve+=int(os.environ.get('VHUMAN_QIMG_PAIR_RESERVE_MIB','0' if low else '1024'))
+                os.environ['QIMG_DIT_VRAM_MB']=str(max(budget-reserve,256))
+                if low: os.environ.setdefault('QIMG_WORKSPACE_MB','512')
             os.environ['QIMG_HOST_MOD']='1'
             pack=dict(file=mod_source,sha256=None,recipe=weights+', block-streamed')
             self.pipe=load_pipeline(str(model_root/'base'),mod_source,mod_source=mod_source,mode=weights,
