@@ -17,7 +17,7 @@ TEST_SRC = test_hip_qimg.c
 TARGET = test_hip_qimg
 VERIFY_DIT = verify_qimg_dit
 
-COMMON_DEPS = hip_qimg_runner.h hip_qimg_kernels.h qimg_gemm_wmma.inc qimg_fa16.inc \
+COMMON_DEPS = hip_qimg_runner.h hip_qimg_kernels.h qimg_gemm_wmma.inc qimg_fa16.inc qimg_gguf_dequant.inc \
               ../rocew.h ../hip_kernels_common.h ../hip_runner_common.h \
               ../../common/safetensors.h ../../common/ggml_dequant.h \
               ../../common/gguf_loader.h ../../common/bpe_tokenizer.h \

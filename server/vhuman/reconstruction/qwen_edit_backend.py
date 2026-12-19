@@ -12,6 +12,7 @@ condition grid (verified on the right view: 512 zooms, 1024 is pixel-aligned).
 from pathlib import Path
 from server.model_paths import MODELS_ROOT
 import hashlib
+import json
 import re
 import time
 
@@ -83,7 +84,8 @@ def host_peak_rss():
     return None
 
 
-def make_editor(backend=None, model_root=ROOT, offload_blocks=0, *, loras=None, encoder_dtype='bfloat16', encoder_device='cuda'):
+def make_editor(backend=None, model_root=ROOT, offload_blocks=0, *, loras=None, encoder_dtype='bfloat16', encoder_device='cuda',
+                native_weights=None, vram_budget_mib=None):
     """Select explicitly, or use native only with a ROCm Torch runtime and its assets.
 
     loras: optional LoRA specs (see parse_lora_spec); only the GGUF editor can apply them.
@@ -104,7 +106,7 @@ def make_editor(backend=None, model_root=ROOT, offload_blocks=0, *, loras=None, 
             if backend=='native':raise
             native=False   # auto: no pack with these LoRAs -> GGUF + PEFT adapters
     if backend=='native' or (backend=='auto' and native):
-        return NativeEditor(model_root,loras=loras,encoder_device=encoder_device)
+        return NativeEditor(model_root,loras=loras,encoder_device=encoder_device,weights=native_weights,vram_budget_mib=vram_budget_mib)
     return Editor(model_root,offload_blocks=offload_blocks,loras=loras,encoder_dtype=encoder_dtype,encoder_device=encoder_device)
 
 
@@ -203,7 +205,11 @@ class NativeEditor:
     (main linears) and into the host BF16 modulation weights; the prompt encoder streams on the GPU like Editor."""
     generator=NATIVE_GENERATOR
 
-    def __init__(self, model_root=ROOT, *, loras=None, encoder_device='cuda'):
+    def __init__(self, model_root=ROOT, *, loras=None, encoder_device='cuda', weights=None, vram_budget_mib=None):
+        """weights: 'int4' (resident mixed pack, default) or 'bf16' (registry bf16_transformer, streamed per block).
+        vram_budget_mib: total for this process; the BF16 DiT gets it minus VHUMAN_QIMG_TORCH_RESERVE_MIB (default
+        1536, for the streamed prompt encoder, VAE and the torch context). Env QWEN_EDIT_NATIVE_WEIGHTS and
+        QIMG_VRAM_BUDGET_MB set the same defaults."""
         import os,sys,torch
         os.environ.setdefault('QIMG_MIOPEN_CACHE',str(REPO/'tmp/miopen-cache'))
         sys.path.insert(0,str(REPO/'rdna4/qimg'))
@@ -211,11 +217,31 @@ class NativeEditor:
         from .observations import sha256
         self.torch=torch;self.device=torch.device('cuda');self.prompt_cache={}
         model_root=Path(model_root);specs=[parse_lora_spec(s) for s in (loras or [])]
-        pack,registry=select_native_pack(model_root,specs)
-        mod_source=registry.get('bf16_transformer')
-        self.pipe=load_pipeline(str(model_root/'base'),str(model_root/pack['file']),mod_source=mod_source,
-                                mod_loras=[f"{s['path']}:{s['weight']}" for s in specs])
-        self.metadata=dict(backend='native',model_root=str(model_root.resolve()),weights=pack['file'],
+        weights=weights or os.environ.get('QWEN_EDIT_NATIVE_WEIGHTS','int4')
+        if weights not in ('int4','bf16','gguf'):raise ValueError('unknown native weights: '+weights)
+        budget=vram_budget_mib or (int(os.environ['QIMG_VRAM_BUDGET_MB']) if os.environ.get('QIMG_VRAM_BUDGET_MB') else None)
+        if weights in ('bf16','gguf'):
+            registry_file=model_root/NATIVE_PACKS
+            registry=json.loads(registry_file.read_text()) if registry_file.is_file() else {}
+            if weights=='bf16':
+                mod_source=registry.get('bf16_transformer')
+                if not mod_source or not Path(mod_source).is_dir():raise ValueError('bf16 weights need bf16_transformer in '+str(registry_file))
+            else:   # the same Q4_K_M GGUF as the diffusers fallback; modulation is dequantized from it on the host
+                mod_source=str(Path(os.environ.get('QWEN_EDIT_GGUF',str(model_root/GGUF.name))))
+                if not Path(mod_source).is_file():raise ValueError('GGUF weights not found: '+mod_source)
+            if specs:raise NotImplementedError('LoRA merge into the streamed native DiT is not implemented yet')
+            if budget:
+                reserve=int(os.environ.get('VHUMAN_QIMG_TORCH_RESERVE_MIB','1536'))
+                os.environ['QIMG_DIT_VRAM_MB']=str(max(budget-reserve,512))
+            os.environ['QIMG_HOST_MOD']='1'
+            pack=dict(file=mod_source,sha256=None,recipe=weights+', block-streamed')
+            self.pipe=load_pipeline(str(model_root/'base'),mod_source,mod_source=mod_source,mode=weights)
+        else:
+            pack,registry=select_native_pack(model_root,specs)
+            mod_source=registry.get('bf16_transformer')
+            self.pipe=load_pipeline(str(model_root/'base'),str(model_root/pack['file']),mod_source=mod_source,
+                                    mod_loras=[f"{s['path']}:{s['weight']}" for s in specs])
+        self.metadata=dict(backend='native',native_weights=weights,vram_budget_mib=budget,model_root=str(model_root.resolve()),weights=pack['file'],
                            weights_sha256=pack.get('sha256'),pack_recipe=pack.get('recipe'),encoder_device=encoder_device,
                            host_modulation_source=mod_source,host_modulation_cache=str(getattr(self.pipe.host_mod,'disk','')),
                            loras=[dict(path=str(s['path'].resolve()),sha256=sha256(s['path']),adapter=s['adapter'],weight=s['weight'],

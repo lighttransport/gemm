@@ -51,13 +51,17 @@ for _d in ('db', 'kernels'):
 
 
 class NativeDiT:
-    def __init__(self, int4_path, device=0, verbose=1):
+    def __init__(self, int4_path, device=0, verbose=1, mode='int4'):
+        """mode 'int4': logical-INT4 pack file. mode 'bf16': diffusers BF16 transformer/ dir, streamed per block
+        within QIMG_DIT_VRAM_MB (needs QIMG_HOST_MOD=1)."""
         pin_hip_runtime()
         self.lib = ctypes.CDLL(str(LIB))
         L = self.lib
         L.hip_qimg_init.restype = ctypes.c_void_p
         L.hip_qimg_init.argtypes = [ctypes.c_int, ctypes.c_int]
         L.hip_qimg_load_dit_int4.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        L.hip_qimg_load_dit_bf16.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        L.hip_qimg_load_dit_gguf.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         L.hip_qimg_set_edit_layout.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
         fp = ctypes.POINTER(ctypes.c_float)
         L.hip_qimg_dit_step.argtypes = [ctypes.c_void_p, fp, ctypes.c_int, fp, ctypes.c_int, ctypes.c_float, fp]
@@ -66,8 +70,10 @@ class NativeDiT:
         self.r = L.hip_qimg_init(device, verbose)
         if not self.r:
             raise RuntimeError('hip_qimg_init failed')
-        if L.hip_qimg_load_dit_int4(self.r, str(int4_path).encode()) != 0:
-            raise RuntimeError('hip_qimg_load_dit_int4 failed: ' + str(int4_path))
+        load = dict(bf16=L.hip_qimg_load_dit_bf16, gguf=L.hip_qimg_load_dit_gguf).get(mode, L.hip_qimg_load_dit_int4)
+        if load(self.r, str(int4_path).encode()) != 0:
+            raise RuntimeError(f'hip_qimg {mode} DiT load failed: {int4_path}')
+        self.mode = mode
         self.layout = None
         self.seconds = 0.
         self.calls = 0
@@ -127,9 +133,17 @@ class HostModulation:
         import hashlib, json, os
         self.tdir = Path(source) if source else Path(base) / 'transformer'
         self.loras = list(loras)
-        self.where = json.load(open(self.tdir / 'diffusion_pytorch_model.safetensors.index.json'))['weight_map']
+        self.gguf = None
+        if self.tdir.suffix == '.gguf':   # quantized source: dequantize the mod/time-embed tensors on the host
+            from gguf import GGUFReader
+            self.gguf = {t.name: t for t in GGUFReader(str(self.tdir)).tensors}
+            self.where = {k: None for k in self.gguf}
+            stamp = self.tdir
+        else:
+            self.where = json.load(open(self.tdir / 'diffusion_pytorch_model.safetensors.index.json'))['weight_map']
+            stamp = self.tdir / 'diffusion_pytorch_model.safetensors.index.json'
         self.n = 1 + max(int(k.split('.')[1]) for k in self.where if k.startswith('transformer_blocks.'))
-        ident = [str(self.tdir.resolve()), os.path.getmtime(self.tdir / 'diffusion_pytorch_model.safetensors.index.json')]
+        ident = [str(self.tdir.resolve()), os.path.getmtime(stamp)]
         for spec in self.loras:
             path, _, weight = spec.partition(':')
             st = os.stat(path); ident.append([os.path.realpath(path), st.st_size, st.st_mtime, weight or '1.0'])
@@ -141,6 +155,11 @@ class HostModulation:
         self.stats = dict(disk_hits=0, computed=0)
 
     def _get(self, name, files={}):
+        if self.gguf is not None:
+            from gguf import dequantize
+            t = self.gguf[name]
+            a = dequantize(t.data, t.tensor_type).reshape([int(v) for v in reversed(t.shape)])
+            return torch.from_numpy(np.ascontiguousarray(a, np.float32)).to(torch.bfloat16)
         from safetensors import safe_open
         f = self.where[name]
         if f not in files:
@@ -206,7 +225,7 @@ class HostModulation:
         return self.cache[key][0], self.cache[key][1], self.cache[0.0][0]
 
 
-def load_pipeline(base, int4_path, *, zero_cond_t=None, mod_source=None, mod_loras=()):
+def load_pipeline(base, int4_path, *, zero_cond_t=None, mod_source=None, mod_loras=(), mode='int4'):
     """Edit-Plus pipeline (cuda device, tiled cuda VAE, CPU text encoder) whose transformer forward is NativeDiT.
 
     This is the GGUF editor's flow, which preserved identity; an earlier CPU-device flow with VAE/vision
@@ -220,7 +239,9 @@ def load_pipeline(base, int4_path, *, zero_cond_t=None, mod_source=None, mod_lor
         shell = QwenImageTransformer2DModel.from_config(config).to(torch.bfloat16)
     zc = bool(config.get('zero_cond_t', False)) if zero_cond_t is None else zero_cond_t
     host_mod = os.environ.setdefault('QIMG_HOST_MOD', '1') == '1'   # read by hip_qimg_load_dit_int4
-    native = NativeDiT(int4_path)
+    if mode in ('bf16', 'gguf') and not host_mod:
+        raise ValueError('the BF16 streamed DiT needs QIMG_HOST_MOD=1')
+    native = NativeDiT(int4_path, mode=mode)
     mods = HostModulation(base, mod_source, mod_loras) if host_mod else None
     holder = {}
 

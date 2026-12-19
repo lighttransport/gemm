@@ -15,6 +15,7 @@
 
 #include "../../common/safetensors.h"
 #include "../../common/ggml_dequant.h"
+#include "../../common/gguf_loader.h"
 
 #include <stdio.h>
 
@@ -24,6 +25,7 @@
 #include "hip_qimg_kernels.h"
 #include "qimg_gemm_wmma.inc"
 #include "qimg_fa16.inc"
+#include "qimg_gguf_dequant.inc"
 #define HIP_RUNNER_COMMON_IMPLEMENTATION
 #include "../hip_runner_common.h"
 
@@ -33,6 +35,8 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <dirent.h>
+#include <stddef.h>
 
 /* ---- FP8 E4M3 → F32 CPU conversion ---- */
 
@@ -240,6 +244,18 @@ struct hip_qimg_runner {
     int (*blaslt_qgemm)(void *, float *, const void *, const unsigned char *, const unsigned short *, int, int, int, int);
     unsigned short *tl_xs, *tl_xb, *tl_dtb; size_t tl_x_cap, tl_dt_cap;
     int use_int4;                    /* 1 when a logical-int4 DiT was loaded */
+    /* BF16 streamed DiT (hip_qimg_load_dit_bf16): the 12 dense BF16 linears of each block live in a pinned
+     * host arena; blocks < n_preloaded are resident, the rest stream through bf16_slot[2] on copy_stream.
+     * Biases and norms are resident for every block (gpu_blocks), modulation comes from host_mod. */
+    int use_bf16w, bf16_nst;
+    void *bf16_st[16];
+    void **bf16_host;                /* [n_blocks] pinned, block-contiguous BF16 weights */
+    void **bf16_res;                 /* [n_blocks] resident device chunks (NULL when streamed) */
+    void *bf16_slot[2];
+    size_t *st_wofs, *st_bytes;      /* [n_blocks*12] weight offsets in a block chunk, [n_blocks] chunk bytes */
+    int use_ggw; void *gg_ctx; int *gg_type; unsigned short *gg_wb; size_t gg_wb_cap;  /* GGUF quant streaming */
+    hipModule_t mod_gg; hipFunction_t fn_gg[4];   /* Q4_K, Q5_K, Q6_K, Q8_0 -> BF16 */
+    double bf16_wait_ms; int bf16_wait_n;
     /* INT8 SmoothQuant (W8A8) path: int8 weights stream via the fp8 byte path (same 1 B/param);
      * the small per-linear scales stay resident. d_xq_int8/d_x_iscale = per-token quant scratch. */
     int use_int8, use_int8_smooth;
@@ -1301,6 +1317,27 @@ static void qimg_tiled_int4_linear(hip_qimg_runner *r, void *Y, void *X, const q
     if (act) r->gelu_fused = 1;
 }
 
+/* GGUF quant W[n_out, n_in] -> BF16 scratch (reused by every linear; same-stream ordering keeps it safe). */
+static void *qimg_gg_dequant(hip_qimg_runner *r, void *W, int type, int n_out, int n_in) {
+    if (type == 30) return W;   /* GGML_TYPE_BF16 */
+    int k = type == 12 ? 0 : type == 13 ? 1 : type == 14 ? 2 : type == 8 ? 3 : -1;
+    if (k < 0 || !r->gg_wb || (size_t)n_out * n_in > r->gg_wb_cap) return NULL;
+    void *a[] = {&r->gg_wb, &W, &n_out, &n_in};
+    hipModuleLaunchKernel(r->fn_gg[k], (unsigned)n_out, (unsigned)((n_in + 255) / 256), 1, 256, 1, 1, 0, NULL, a, NULL);
+    return r->gg_wb;
+}
+
+/* Dense BF16 weight [n_out, n_in] (streamed or resident) through the tiled WMMA GEMM; X is F32. The output
+ * is BF16-rounded like the diffusers BF16 module; fc1 takes the fused GELU epilogue (pending_gelu). */
+static void qimg_bf16_linear(hip_qimg_runner *r, void *Y, void *W, void *X, void *bias, int n_out, int n_in, int n_tok) {
+    long nx = (long)n_tok * n_in; int act = r->pending_gelu ? 2 : 0;
+    if (!W || qimg_tl_reserve(r, (size_t)nx, 1, 0) != 0) { r->step_error = 1; return; }
+    qimg_tl_cast(r, r->tl_xs, X, NULL, n_in, nx);
+    qimg_tl_gemm(r, 0, Y, W, NULL, r->tl_xs, bias, n_out, n_in, n_tok, act);
+    op_bf16_trunc(r, Y, n_out * n_tok);
+    if (act) r->gelu_fused = 1;
+}
+
 /* In place: lora_down[j,k] *= smooth[k] (bf16 RNE). After this the legacy LoRA path is invalid. */
 static void qimg_fold_smooth_into_lora(qimg_int4_linear *L) {
     if (!L->smooth || !L->lora_down || L->rank <= 0 || L->lora_folded) return;
@@ -1385,6 +1422,8 @@ static void op_proj(hip_qimg_runner *r, void *Y, void *W, void *X, void *bias,
         }
     }
     if (r->use_int4 && r->int4_linears) { op_int4_linear(r, Y, X, &r->int4_linears[(size_t)blk*12 + slot], n_tok); return; }
+    if (r->use_ggw) { W = qimg_gg_dequant(r, W, r->gg_type[(size_t)blk * 12 + slot], n_out, n_in); if (!W) { r->step_error = 1; return; } }
+    if (r->use_bf16w) { qimg_bf16_linear(r, Y, W, X, bias, n_out, n_in, n_tok); return; }
     if (r->use_int8 && r->i8_ws) {   /* W is the streamed int8 weight; scales resident at [blk,slot] */
         size_t ix = (size_t)blk * QIMG_I8_PER_BLOCK + slot;
         op_gemm_int8(r, Y, W, r->i8_ws[ix], r->use_int8_smooth ? r->i8_sm[ix] : NULL, X, bias, n_out, n_in, n_tok);
@@ -2010,6 +2049,10 @@ hip_qimg_runner *hip_qimg_init(int device_id, int verbose) {
           hipModuleGetFunction(&r->fn_qg_i8_64, r->mod_tiled, "qgemm_i8_64x128");
           hipModuleGetFunction(&r->fn_qg_i4_256, r->mod_tiled, "qgemm_i4_128x256");
           hipModuleGetFunction(&r->fn_qg_bf16_w8, r->mod_tiled, "qgemm_bf16_128x128w8");
+          if (hip_compile_kernels(&r->mod_gg, device_id, qimg_gguf_dequant_source, "qimg_gguf_dequant.hip", compile_verbose, "hip_qimg") >= 0) {
+              const char *gn[4] = {"gg_q4_K_bf16", "gg_q5_K_bf16", "gg_q6_K_bf16", "gg_q8_0_bf16"};
+              for (int q = 0; q < 4; q++) if (hipModuleGetFunction(&r->fn_gg[q], r->mod_gg, gn[q]) != hipSuccess) r->fn_gg[q] = NULL;
+          }
           { const char *v = getenv("QIMG_TILED_VARIANT"); r->tl_variant = v ? atoi(v) : 1; }
           { const char *bl = getenv("QIMG_BLASLT");
             if (bl && atoi(bl)) {
@@ -2512,6 +2555,323 @@ int hip_qimg_load_dit_int4(hip_qimg_runner *r, const char *path) {
     return (loaded == r->n_blocks * QIMG_INT4_PER_BLOCK) ? 0 : -1;
 }
 
+/* ---- Streamed DiT: dense BF16 (hip_qimg_load_dit_bf16) or GGUF K/Q8 quants (hip_qimg_load_dit_gguf) ---- */
+static const char *const qimg_bf16_suffix[12] = {
+    "attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0",
+    "attn.add_q_proj", "attn.add_k_proj", "attn.add_v_proj", "attn.to_add_out",
+    "img_mlp.net.0.proj", "img_mlp.net.2", "txt_mlp.net.0.proj", "txt_mlp.net.2",
+};
+static const size_t qimg_bf16_wfield[12] = {
+    offsetof(qimg_block_gpu, attn_q_w), offsetof(qimg_block_gpu, attn_k_w), offsetof(qimg_block_gpu, attn_v_w),
+    offsetof(qimg_block_gpu, attn_out_w), offsetof(qimg_block_gpu, attn_add_q_w), offsetof(qimg_block_gpu, attn_add_k_w),
+    offsetof(qimg_block_gpu, attn_add_v_w), offsetof(qimg_block_gpu, attn_add_out_w),
+    offsetof(qimg_block_gpu, img_mlp_fc1_w), offsetof(qimg_block_gpu, img_mlp_fc2_w),
+    offsetof(qimg_block_gpu, txt_mlp_fc1_w), offsetof(qimg_block_gpu, txt_mlp_fc2_w),
+};
+static const size_t qimg_bf16_bfield[12] = {
+    offsetof(qimg_block_gpu, attn_q_b), offsetof(qimg_block_gpu, attn_k_b), offsetof(qimg_block_gpu, attn_v_b),
+    offsetof(qimg_block_gpu, attn_out_b), offsetof(qimg_block_gpu, attn_add_q_b), offsetof(qimg_block_gpu, attn_add_k_b),
+    offsetof(qimg_block_gpu, attn_add_v_b), offsetof(qimg_block_gpu, attn_add_out_b),
+    offsetof(qimg_block_gpu, img_mlp_fc1_b), offsetof(qimg_block_gpu, img_mlp_fc2_b),
+    offsetof(qimg_block_gpu, txt_mlp_fc1_b), offsetof(qimg_block_gpu, txt_mlp_fc2_b),
+};
+
+static st_context *qimg_bf16_find(hip_qimg_runner *r, const char *name, int *idx) {
+    for (int i = 0; i < r->bf16_nst; i++) {
+        int k = safetensors_find((st_context *)r->bf16_st[i], name);
+        if (k >= 0) { if (idx) *idx = k; return (st_context *)r->bf16_st[i]; }
+    }
+    return NULL;
+}
+static void *qimg_bf16_up_f32(hip_qimg_runner *r, const char *name) {
+    st_context *st = qimg_bf16_find(r, name, NULL);
+    return st ? qimg_st_upload_f32(st, name) : NULL;
+}
+static void *qimg_bf16_up_auto(hip_qimg_runner *r, const char *name, int *is_fp8) {
+    st_context *st = qimg_bf16_find(r, name, NULL);
+    *is_fp8 = 0;
+    return st ? qimg_upload_weight_auto(r, st, name, is_fp8) : NULL;
+}
+
+/* Point blk's 12 weight fields into block b's chunk (resident or a stream slot). */
+static void qimg_bf16_bind(hip_qimg_runner *r, qimg_block_gpu *blk, void *chunk, int b) {
+    for (int j = 0; j < 12; j++) *(void **)((char *)blk + qimg_bf16_wfield[j]) = (char *)chunk + r->st_wofs[(size_t)b * 12 + j];
+}
+/* Queue the H2D copy of streamed block b into its slot once the slot's previous user has finished. */
+static void qimg_bf16_prefetch(hip_qimg_runner *r, int b) {
+    if (b < r->n_preloaded || b >= r->n_blocks) return;
+    int s = (b - r->n_preloaded) & 1;
+    hipStreamWaitEvent(r->copy_stream, r->stream_use_done[s], 0);
+    hipMemcpyAsync(r->bf16_slot[s], r->bf16_host[b], r->st_bytes[b], hipMemcpyHostToDevice, r->copy_stream);
+    hipEventRecord(r->stream_copy_done[s], r->copy_stream);
+}
+
+static void qimg_bf16_release(hip_qimg_runner *r) {
+    if (!r->use_bf16w) return;
+    hipDeviceSynchronize();
+    if (r->bf16_res) { for (int b = 0; b < r->n_blocks; b++) if (r->bf16_res[b]) hipFree(r->bf16_res[b]); free(r->bf16_res); r->bf16_res = NULL; }
+    for (int s = 0; s < 2; s++) if (r->bf16_slot[s]) { hipFree(r->bf16_slot[s]); r->bf16_slot[s] = NULL; }
+    if (r->bf16_host) { for (int b = 0; b < r->n_blocks; b++) if (r->bf16_host[b]) hipHostFree(r->bf16_host[b]); free(r->bf16_host); r->bf16_host = NULL; }
+    for (int i = 0; i < r->bf16_nst; i++) if (r->bf16_st[i] && r->bf16_st[i] != r->dit_st) safetensors_close((st_context *)r->bf16_st[i]);
+    r->bf16_nst = 0;
+    if (r->gg_ctx) { gguf_close((gguf_context *)r->gg_ctx); r->gg_ctx = NULL; }
+    if (r->gg_wb) { hipFree(r->gg_wb); r->gg_wb = NULL; r->gg_wb_cap = 0; }
+    free(r->st_wofs); r->st_wofs = NULL; free(r->st_bytes); r->st_bytes = NULL; free(r->gg_type); r->gg_type = NULL;
+    /* gpu_blocks hold only biases/norms here, for every block (not just n_preloaded) */
+    if (r->gpu_blocks) { for (int b = 0; b < r->n_blocks; b++) qimg_free_block(&r->gpu_blocks[b]); free(r->gpu_blocks); r->gpu_blocks = NULL; }
+    r->n_preloaded = 0; r->use_bf16w = 0; r->use_ggw = 0;
+}
+
+static int qimg_cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+/* Residency plan shared by both loaders: preload what fits in QIMG_DIT_VRAM_MB (default: free VRAM) after the
+ * workspace reserve (QIMG_WORKSPACE_MB, default 1536) and two stream slots of the largest block; stream the rest. */
+static int qimg_stream_plan(hip_qimg_runner *r, size_t free0, double load_s, const char *what) {
+    size_t free1 = 0, tot = 0; hipMemGetInfo(&free1, &tot);
+    size_t used = free0 > free1 ? free0 - free1 : 0;
+    size_t ws = 1536ULL << 20, margin = 256ULL << 20, slot = 0, all = 0;
+    { const char *v = getenv("QIMG_WORKSPACE_MB"); if (v && atol(v) >= 128) ws = (size_t)atol(v) << 20; }
+    size_t budget = free0;
+    { const char *v = getenv("QIMG_DIT_VRAM_MB"); if (v && atol(v) > 0) budget = (size_t)atol(v) << 20; }
+    if (budget > free0) budget = free0;
+    for (int b = 0; b < r->n_blocks; b++) { all += r->st_bytes[b]; if (r->st_bytes[b] > slot) slot = r->st_bytes[b]; }
+    long avail = (long)budget - (long)used - (long)ws - (long)margin;
+    int pre = 0;
+    if (avail >= (long)all) pre = r->n_blocks;
+    else {
+        avail -= 2 * (long)slot;
+        if (avail < 0) {
+            fprintf(stderr, "hip_qimg: budget %.0f MB too small (globals %.0f MB + workspace %.0f MB + 2 stream slots %.0f MB)\n",
+                    budget / 1048576.0, used / 1048576.0, ws / 1048576.0, 2 * slot / 1048576.0);
+            return -1;
+        }
+        while (pre < r->n_blocks && (long)r->st_bytes[pre] <= avail) avail -= (long)r->st_bytes[pre++];
+    }
+    for (int b = 0; b < pre; b++) {
+        if (hipMalloc(&r->bf16_res[b], r->st_bytes[b]) != hipSuccess) { r->bf16_res[b] = NULL; pre = b; break; }
+        hipMemcpy(r->bf16_res[b], r->bf16_host[b], r->st_bytes[b], hipMemcpyHostToDevice);
+    }
+    r->n_preloaded = pre;
+    if (pre < r->n_blocks) {
+        for (int s = 0; s < 2; s++) if (hipMalloc(&r->bf16_slot[s], slot) != hipSuccess) { fprintf(stderr, "hip_qimg: stream slot alloc failed\n"); return -1; }
+        if (!r->copy_stream) hipStreamCreateWithFlags(&r->copy_stream, hipStreamNonBlocking);
+        for (int s = 0; s < 2; s++) {
+            if (!r->stream_copy_done[s]) hipEventCreateWithFlags(&r->stream_copy_done[s], hipEventDisableTiming);
+            if (!r->stream_use_done[s]) hipEventCreateWithFlags(&r->stream_use_done[s], hipEventDisableTiming);
+            hipEventRecord(r->stream_use_done[s], NULL);
+        }
+    }
+    hipDeviceSynchronize();
+    size_t free2 = 0; hipMemGetInfo(&free2, &tot);
+    fprintf(stderr, "hip_qimg: %s DiT: %d blocks (%.0f MB/block avg, slot %.0f MB), %d resident + %d streamed; host arena %.1f GB "
+            "pinned in %.1f s; DiT VRAM %.0f MB (budget %.0f MB incl. %.0f MB workspace reserve); %.0f MB free\n",
+            what, r->n_blocks, all / 1048576.0 / r->n_blocks, slot / 1048576.0, pre, r->n_blocks - pre, all / 1073741824.0,
+            load_s, (free0 - free2) / 1048576.0, budget / 1048576.0, ws / 1048576.0, free2 / 1048576.0);
+    return 0;
+}
+
+static void qimg_stream_common_init(hip_qimg_runner *r) {
+    r->use_bf16w = 1; r->use_int4 = 0; r->skip_mod_load = 1;
+    { const char *a = getenv("QIMG_ATTN"); if (!(a && !strcmp(a, "legacy"))) r->fast_attn = 1;
+      const char *e = getenv("QIMG_EW_LEGACY"); if (!(e && atoi(e))) r->fast_ew = 1; }
+    r->dim = 3072; r->n_heads = 24; r->head_dim = 128; r->in_ch = 64; r->txt_dim = 3584; r->mlp_h = 12288;
+}
+static int qimg_stream_checks(hip_qimg_runner *r) {
+    if (!r->use_tiled || !r->fn_qg_bf16_128 || !r->fn_cast_bf16) { fprintf(stderr, "hip_qimg: streamed DiT needs the tiled WMMA module\n"); return -1; }
+    const char *hm = getenv("QIMG_HOST_MOD");
+    if (!(hm && atoi(hm))) { fprintf(stderr, "hip_qimg: streamed DiT requires QIMG_HOST_MOD=1\n"); return -1; }
+    return 0;
+}
+
+/* dir: a diffusers transformer/ folder with BF16 safetensors shards (Qwen-Image / Qwen-Image-Edit-2511). */
+int hip_qimg_load_dit_bf16(hip_qimg_runner *r, const char *dir) {
+    fprintf(stderr, "hip_qimg: loading BF16 streamed DiT %s\n", dir);
+    if (qimg_stream_checks(r)) return -1;
+    DIR *dp = opendir(dir); if (!dp) { fprintf(stderr, "hip_qimg: cannot open %s\n", dir); return -1; }
+    char *names[16]; int nn = 0; struct dirent *de;
+    while ((de = readdir(dp)) && nn < 16) {
+        size_t l = strlen(de->d_name);
+        if (l > 12 && !strcmp(de->d_name + l - 12, ".safetensors")) names[nn++] = strdup(de->d_name);
+    }
+    closedir(dp);
+    if (!nn) { fprintf(stderr, "hip_qimg: no safetensors in %s\n", dir); return -1; }
+    qsort(names, nn, sizeof(char *), qimg_cmp_str);
+    for (int i = 0; i < nn; i++) {
+        char path[1024]; snprintf(path, sizeof path, "%s/%s", dir, names[i]); free(names[i]);
+        st_context *st = safetensors_open(path);
+        if (!st) { fprintf(stderr, "hip_qimg: failed to open %s\n", path); return -1; }
+        r->bf16_st[r->bf16_nst++] = st;
+    }
+    r->dit_st = r->bf16_st[0];
+    qimg_stream_common_init(r);
+    r->n_blocks = 0;
+    for (int i = 0; i < r->bf16_nst; i++) { st_context *st = (st_context *)r->bf16_st[i];
+        for (int k = 0; k < st->n_tensors; k++) { const char *bp = strstr(safetensors_name(st, k), "transformer_blocks.");
+            if (bp) { int b = atoi(bp + 19); if (b + 1 > r->n_blocks) r->n_blocks = b + 1; } } }
+    if (r->n_blocks <= 0 || r->n_blocks > 64) { fprintf(stderr, "hip_qimg: bad block count %d\n", r->n_blocks); return -1; }
+    size_t free0 = 0, tot = 0; hipMemGetInfo(&free0, &tot);
+    r->st_wofs = (size_t *)calloc((size_t)r->n_blocks * 12, sizeof(size_t));
+    r->st_bytes = (size_t *)calloc((size_t)r->n_blocks, sizeof(size_t));
+
+    r->d_img_in_w = qimg_bf16_up_auto(r, "img_in.weight", &r->is_fp8_img_in);
+    r->d_img_in_b = qimg_bf16_up_f32(r, "img_in.bias");
+    r->d_txt_in_w = qimg_bf16_up_auto(r, "txt_in.weight", &r->is_fp8_txt_in);
+    r->d_txt_in_b = qimg_bf16_up_f32(r, "txt_in.bias");
+    r->d_txt_norm_w = qimg_bf16_up_f32(r, "txt_norm.weight");
+    r->d_t_fc1_w = qimg_bf16_up_auto(r, "time_text_embed.timestep_embedder.linear_1.weight", &r->is_fp8_t_fc1);
+    r->d_t_fc1_b = qimg_bf16_up_f32(r, "time_text_embed.timestep_embedder.linear_1.bias");
+    r->d_t_fc2_w = qimg_bf16_up_auto(r, "time_text_embed.timestep_embedder.linear_2.weight", &r->is_fp8_t_fc2);
+    r->d_t_fc2_b = qimg_bf16_up_f32(r, "time_text_embed.timestep_embedder.linear_2.bias");
+    r->d_norm_out_w = qimg_bf16_up_auto(r, "norm_out.linear.weight", &r->is_fp8_norm_out);
+    r->d_norm_out_b = qimg_bf16_up_f32(r, "norm_out.linear.bias");
+    r->d_proj_out_w = qimg_bf16_up_auto(r, "proj_out.weight", &r->is_fp8_proj_out);
+    r->d_proj_out_b = qimg_bf16_up_f32(r, "proj_out.bias");
+    if (!r->d_img_in_w || !r->d_txt_in_w || !r->d_proj_out_w || !r->d_norm_out_w || !r->d_t_fc1_w) {
+        fprintf(stderr, "hip_qimg: BF16 globals incomplete\n"); return -1; }
+
+    r->gpu_blocks = (qimg_block_gpu *)calloc((size_t)r->n_blocks, sizeof(qimg_block_gpu));
+    r->bf16_host = (void **)calloc((size_t)r->n_blocks, sizeof(void *));
+    r->bf16_res = (void **)calloc((size_t)r->n_blocks, sizeof(void *));
+    struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int b = 0; b < r->n_blocks; b++) {
+        qimg_block_gpu *g = &r->gpu_blocks[b]; char nm[160];
+        #define NW(f, suf) do { snprintf(nm, sizeof nm, "transformer_blocks.%d." suf, b); g->f = qimg_bf16_up_f32(r, nm); } while (0)
+        NW(norm_q_w, "attn.norm_q.weight"); NW(norm_k_w, "attn.norm_k.weight");
+        NW(norm_added_q_w, "attn.norm_added_q.weight"); NW(norm_added_k_w, "attn.norm_added_k.weight");
+        #undef NW
+        st_context *sts[12]; int ks[12]; size_t off = 0;
+        for (int j = 0; j < 12; j++) {
+            snprintf(nm, sizeof nm, "transformer_blocks.%d.%s.weight", b, qimg_bf16_suffix[j]);
+            sts[j] = qimg_bf16_find(r, nm, &ks[j]);
+            if (!sts[j] || strcmp(safetensors_dtype(sts[j], ks[j]), "BF16") || safetensors_ndims(sts[j], ks[j]) != 2) {
+                fprintf(stderr, "hip_qimg: %s missing or not 2-D BF16\n", nm); return -1; }
+            r->st_wofs[(size_t)b * 12 + j] = off; off += (safetensors_nbytes(sts[j], ks[j]) + 255) & ~(size_t)255;
+        }
+        r->st_bytes[b] = off;
+        if (hipHostMalloc(&r->bf16_host[b], off, hipHostMallocDefault) != hipSuccess) {
+            fprintf(stderr, "hip_qimg: pinned host alloc failed at block %d (%.0f MB)\n", b, off / 1048576.0); return -1; }
+        for (int j = 0; j < 12; j++) {
+            memcpy((char *)r->bf16_host[b] + r->st_wofs[(size_t)b * 12 + j], safetensors_data(sts[j], ks[j]), safetensors_nbytes(sts[j], ks[j]));
+            snprintf(nm, sizeof nm, "transformer_blocks.%d.%s.bias", b, qimg_bf16_suffix[j]);
+            *(void **)((char *)g + qimg_bf16_bfield[j]) = qimg_bf16_up_f32(r, nm);
+        }
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    return qimg_stream_plan(r, free0, (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) * 1e-9, "BF16");
+}
+
+/* ---- GGUF (city96-style diffusion GGUF: Q4_K/Q5_K/Q6_K/Q8_0 linears, F32 biases/norms) ---- */
+static const char *qimg_gg_tname(uint32_t t) {
+    switch (t) { case 0: return "F32"; case 1: return "F16"; case 8: return "Q8_0"; case 12: return "Q4_K";
+                 case 13: return "Q5_K"; case 14: return "Q6_K"; case 30: return "BF16"; default: return "other"; }
+}
+static int qimg_gg_find(gguf_context *g, const char *name) {
+    for (uint64_t i = 0; i < g->n_tensors; i++) if (!strcmp(g->tensors[i].name.str, name)) return (int)i;
+    return -1;
+}
+static float *qimg_gg_host_f32(gguf_context *g, int i, size_t *n_out) {
+    const gguf_tensor_info *t = &g->tensors[i];
+    size_t n = 1; for (uint32_t d = 0; d < t->n_dims; d++) n *= t->dims[d];
+    size_t row = t->dims[0], rows = n / row;
+    float *f = (float *)malloc(n * 4); const uint8_t *src = (const uint8_t *)gguf_tensor_data(g, i);
+    if (!f) return NULL;
+    switch (t->type) {
+    case GGML_TYPE_F32: memcpy(f, src, n * 4); break;
+    case GGML_TYPE_BF16: for (size_t k = 0; k < n; k++) { uint32_t u = (uint32_t)((const uint16_t *)src)[k] << 16; memcpy(&f[k], &u, 4); } break;
+    case GGML_TYPE_F16: for (size_t k = 0; k < n; k++) f[k] = ggml_fp16_to_fp32(((const uint16_t *)src)[k]); break;
+    case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: {
+        size_t rb = gguf_tensor_size(g, i) / rows;
+        for (size_t rr = 0; rr < rows; rr++) {
+            const void *s = src + rr * rb; float *d = f + rr * row;
+            if (t->type == GGML_TYPE_Q8_0) dequantize_row_q8_0(s, d, (int)row);
+            else if (t->type == GGML_TYPE_Q4_K) dequantize_row_q4_K(s, d, (int)row);
+            else if (t->type == GGML_TYPE_Q5_K) dequantize_row_q5_K(s, d, (int)row);
+            else dequantize_row_q6_K(s, d, (int)row);
+        }
+        break; }
+    default: fprintf(stderr, "hip_qimg: GGUF type %s unsupported for %s\n", qimg_gg_tname(t->type), t->name.str); free(f); return NULL;
+    }
+    if (n_out) *n_out = n;
+    return f;
+}
+static void *qimg_gg_up_f32(gguf_context *g, const char *name) {
+    int i = qimg_gg_find(g, name); if (i < 0) return NULL;
+    size_t n; float *f = qimg_gg_host_f32(g, i, &n); if (!f) return NULL;
+    void *d = NULL;
+    if (hipMalloc(&d, n * 4) != hipSuccess) { free(f); return NULL; }
+    hipMemcpy(d, f, n * 4, hipMemcpyHostToDevice); free(f);
+    return d;
+}
+
+int hip_qimg_load_dit_gguf(hip_qimg_runner *r, const char *path) {
+    fprintf(stderr, "hip_qimg: loading GGUF streamed DiT %s\n", path);
+    if (qimg_stream_checks(r)) return -1;
+    if (!r->fn_gg[0]) { fprintf(stderr, "hip_qimg: GGUF dequant module missing\n"); return -1; }
+    gguf_context *g = gguf_open(path, 1);
+    if (!g) { fprintf(stderr, "hip_qimg: gguf_open failed: %s\n", path); return -1; }
+    r->gg_ctx = g;
+    qimg_stream_common_init(r); r->use_ggw = 1;
+    r->n_blocks = 0;
+    for (uint64_t i = 0; i < g->n_tensors; i++) { const char *bp = strstr(g->tensors[i].name.str, "transformer_blocks.");
+        if (bp) { int b = atoi(bp + 19); if (b + 1 > r->n_blocks) r->n_blocks = b + 1; } }
+    if (r->n_blocks <= 0 || r->n_blocks > 64) { fprintf(stderr, "hip_qimg: bad block count %d\n", r->n_blocks); return -1; }
+    size_t free0 = 0, tot = 0; hipMemGetInfo(&free0, &tot);
+    r->st_wofs = (size_t *)calloc((size_t)r->n_blocks * 12, sizeof(size_t));
+    r->st_bytes = (size_t *)calloc((size_t)r->n_blocks, sizeof(size_t));
+    r->gg_type = (int *)calloc((size_t)r->n_blocks * 12, sizeof(int));
+    /* globals as F32, like the other loaders (small; the global GEMMs take F32 weights) */
+    r->d_img_in_w = qimg_gg_up_f32(g, "img_in.weight"); r->d_img_in_b = qimg_gg_up_f32(g, "img_in.bias");
+    r->d_txt_in_w = qimg_gg_up_f32(g, "txt_in.weight"); r->d_txt_in_b = qimg_gg_up_f32(g, "txt_in.bias");
+    r->d_txt_norm_w = qimg_gg_up_f32(g, "txt_norm.weight");
+    r->d_t_fc1_w = qimg_gg_up_f32(g, "time_text_embed.timestep_embedder.linear_1.weight");
+    r->d_t_fc1_b = qimg_gg_up_f32(g, "time_text_embed.timestep_embedder.linear_1.bias");
+    r->d_t_fc2_w = qimg_gg_up_f32(g, "time_text_embed.timestep_embedder.linear_2.weight");
+    r->d_t_fc2_b = qimg_gg_up_f32(g, "time_text_embed.timestep_embedder.linear_2.bias");
+    r->d_norm_out_w = qimg_gg_up_f32(g, "norm_out.linear.weight"); r->d_norm_out_b = qimg_gg_up_f32(g, "norm_out.linear.bias");
+    r->d_proj_out_w = qimg_gg_up_f32(g, "proj_out.weight"); r->d_proj_out_b = qimg_gg_up_f32(g, "proj_out.bias");
+    r->is_fp8_img_in = r->is_fp8_txt_in = r->is_fp8_t_fc1 = r->is_fp8_t_fc2 = r->is_fp8_norm_out = r->is_fp8_proj_out = 0;
+    if (!r->d_img_in_w || !r->d_txt_in_w || !r->d_proj_out_w || !r->d_norm_out_w || !r->d_t_fc1_w) {
+        fprintf(stderr, "hip_qimg: GGUF globals incomplete\n"); return -1; }
+    r->gpu_blocks = (qimg_block_gpu *)calloc((size_t)r->n_blocks, sizeof(qimg_block_gpu));
+    r->bf16_host = (void **)calloc((size_t)r->n_blocks, sizeof(void *));
+    r->bf16_res = (void **)calloc((size_t)r->n_blocks, sizeof(void *));
+    size_t max_el = 0;
+    struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int b = 0; b < r->n_blocks; b++) {
+        qimg_block_gpu *gb = &r->gpu_blocks[b]; char nm[160]; int ix[12]; size_t off = 0;
+        #define NW(f, suf) do { snprintf(nm, sizeof nm, "transformer_blocks.%d." suf, b); gb->f = qimg_gg_up_f32(g, nm); } while (0)
+        NW(norm_q_w, "attn.norm_q.weight"); NW(norm_k_w, "attn.norm_k.weight");
+        NW(norm_added_q_w, "attn.norm_added_q.weight"); NW(norm_added_k_w, "attn.norm_added_k.weight");
+        #undef NW
+        for (int j = 0; j < 12; j++) {
+            snprintf(nm, sizeof nm, "transformer_blocks.%d.%s.weight", b, qimg_bf16_suffix[j]);
+            ix[j] = qimg_gg_find(g, nm);
+            if (ix[j] < 0) { fprintf(stderr, "hip_qimg: %s missing\n", nm); return -1; }
+            const gguf_tensor_info *t = &g->tensors[ix[j]];
+            int ty = (int)t->type;
+            if (ty != GGML_TYPE_Q4_K && ty != GGML_TYPE_Q5_K && ty != GGML_TYPE_Q6_K && ty != GGML_TYPE_Q8_0 && ty != GGML_TYPE_BF16) {
+                fprintf(stderr, "hip_qimg: %s has unsupported type %s\n", nm, qimg_gg_tname(t->type)); return -1; }
+            if (t->n_dims != 2 || (t->dims[0] % 256)) { fprintf(stderr, "hip_qimg: %s unexpected shape\n", nm); return -1; }
+            r->gg_type[(size_t)b * 12 + j] = ty;
+            size_t el = (size_t)t->dims[0] * t->dims[1]; if (el > max_el) max_el = el;
+            r->st_wofs[(size_t)b * 12 + j] = off; off += (gguf_tensor_size(g, ix[j]) + 255) & ~(size_t)255;
+        }
+        r->st_bytes[b] = off;
+        if (hipHostMalloc(&r->bf16_host[b], off, hipHostMallocDefault) != hipSuccess) {
+            fprintf(stderr, "hip_qimg: pinned host alloc failed at block %d\n", b); return -1; }
+        for (int j = 0; j < 12; j++) {
+            memcpy((char *)r->bf16_host[b] + r->st_wofs[(size_t)b * 12 + j], gguf_tensor_data(g, ix[j]), gguf_tensor_size(g, ix[j]));
+            snprintf(nm, sizeof nm, "transformer_blocks.%d.%s.bias", b, qimg_bf16_suffix[j]);
+            *(void **)((char *)gb + qimg_bf16_bfield[j]) = qimg_gg_up_f32(g, nm);
+        }
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    /* dequant target for the largest linear (BF16) */
+    if (hipMalloc((void **)&r->gg_wb, max_el * 2) != hipSuccess) { fprintf(stderr, "hip_qimg: GGUF dequant scratch alloc failed\n"); return -1; }
+    r->gg_wb_cap = max_el;
+    return qimg_stream_plan(r, free0, (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) * 1e-9, "GGUF");
+}
+
 /* Deterministic on-GPU gate for the int4-logical "main" weight dequant. Assumes hip_qimg_load_dit_int4 has
  * run (descriptors resident, r->dit_st host bytes available). Runs fn_dequant_int4_main on block-0 attn.to_q's
  * packed nibbles+scales, copies the dense weight back, and compares element-wise against a host nibble-decode of
@@ -2885,6 +3245,7 @@ void hip_qimg_free(hip_qimg_runner *r) {
     }
     if (r->d_xq_int8) { hipFree(r->d_xq_int8); r->d_xq_int8 = NULL; }
     if (r->d_x_iscale) { hipFree(r->d_x_iscale); r->d_x_iscale = NULL; }
+    qimg_bf16_release(r);
     qimg_free_block(&r->stream_blk[0]);
     qimg_free_block(&r->stream_blk[1]);
     if (r->gpu_blocks) {
@@ -2923,6 +3284,7 @@ void hip_qimg_free(hip_qimg_runner *r) {
 void hip_qimg_unload_dit(hip_qimg_runner *r) {
     if (!r) return;
     hipDeviceSynchronize();
+    qimg_bf16_release(r);
     /* Fused-QKV split linears alias one lora_down/lora_up/smooth across the 3
      * descriptors, so free each unique device pointer exactly once. */
     int n4 = r->int4_linears ? r->n_blocks * QIMG_INT4_PER_BLOCK : 0;
@@ -3206,7 +3568,7 @@ int hip_qimg_dit_step(hip_qimg_runner *r,
     /* Pre-size the int4 LoRA scratch once for this step's largest linear
      * (rank-128 down, mlp_h-wide up, max(n_img,n_txt) tokens), so the per-block
      * grow path never reallocs a buffer the GPU is mid-using. */
-    if (r->use_int4 && r->use_tiled) {
+    if ((r->use_int4 || r->use_bf16w) && r->use_tiled) {
         /* tiled path: only the bf16 activation (largest n_in = mlp_h) and rank scratch; the legacy
          * n_out*n_tok f32 LoRA buffer (~600 MB at edit sizes) is never touched. */
         /* largest bf16 activation: fc2 input of one MLP chunk, or a full-length dim-wide projection */
@@ -3267,7 +3629,21 @@ int hip_qimg_dit_step(hip_qimg_runner *r,
          * blocking — the dominant denoise overhead (see attention profile note). */
         qimg_block_gpu blk;
         int need_free = 0;
-        if (r->use_int4) {
+        if (r->use_bf16w) {
+            blk = r->gpu_blocks[L];   /* biases + norms */
+            if (L == 0) qimg_bf16_prefetch(r, r->n_preloaded);
+            if (L < r->n_preloaded) qimg_bf16_bind(r, &blk, r->bf16_res[L], L);
+            else {
+                int s = (L - r->n_preloaded) & 1;
+                if (r->mem_stats_enabled) {   /* measure copy stalls (host-blocking; diagnostics only) */
+                    struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a); hipEventSynchronize(r->stream_copy_done[s]);
+                    clock_gettime(CLOCK_MONOTONIC, &b); r->bf16_wait_ms += (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) * 1e-6; r->bf16_wait_n++;
+                }
+                hipStreamWaitEvent(NULL, r->stream_copy_done[s], 0);
+                qimg_bf16_bind(r, &blk, r->bf16_slot[s], L);
+                qimg_bf16_prefetch(r, L + 1);
+            }
+        } else if (r->use_int4) {
             /* INT4: weights live in int4_linears/int4_mod; gpu_blocks[L] holds only the
              * per-head norm weights (attn_q_w is intentionally NULL). Use it directly —
              * never stream (the int4 checkpoint has no fp8/bf16 QKV to stream). */
@@ -3447,6 +3823,7 @@ int hip_qimg_dit_step(hip_qimg_runner *r,
         /* BF16 truncation (image only — text is tiny, not worth a separate launch) */
         op_bf16_trunc(r, d_img, n_img * dim);
 
+        if (r->use_bf16w && L >= r->n_preloaded) hipEventRecord(r->stream_use_done[(L - r->n_preloaded) & 1], NULL);
         /* Free on-demand block weights (async — no sync needed, hipFree is ordered) */
         if (need_free) {
             void **ptrs = (void **)&blk;
@@ -3456,6 +3833,10 @@ int hip_qimg_dit_step(hip_qimg_runner *r,
         }
     }
     if (r->verbose) fprintf(stderr, "\n");
+    if (r->use_bf16w && r->mem_stats_enabled && r->bf16_wait_n) {
+        fprintf(stderr, "hip_qimg: BF16 stream stalls this step: %.1f ms over %d streamed blocks\n", r->bf16_wait_ms, r->bf16_wait_n);
+        r->bf16_wait_ms = 0; r->bf16_wait_n = 0;
+    }
 
     /* Free pre-allocated modulation buffers */
     hipFree(d_t_silu); hipFree(d_img_mod); hipFree(d_txt_mod);

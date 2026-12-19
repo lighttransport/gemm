@@ -158,3 +158,46 @@ Open:
 - the speed A/B was queued but not run: `QIMG_REF_SIDE` (smaller references), `QIMG_VISION_CACHE`, 32 encoder
   threads
 - an FP8 GPU encoder
+
+## 2026-12-19: streamed DiT in an 8 GiB budget (BF16 and GGUF Q4_K_M)
+
+`hip_qimg_load_dit_bf16(dir)` and `hip_qimg_load_dit_gguf(path)` load the 12 linears of each block into a
+pinned host arena, one contiguous chunk per block. Blocks are resident up to `QIMG_DIT_VRAM_MB`; the rest stream
+through two slots on a non-blocking `copy_stream`. Block L+1 is prefetched while block L computes, with
+`stream_copy_done` / `stream_use_done` events.
+
+- **Resident data.** Biases and norms stay resident. Modulation is host-computed (`QIMG_HOST_MOD=1`,
+  `HostModulation`, which now also dequantizes a `.gguf` source).
+- **GEMMs.** Linears run through the tiled `qgemm_bf16_*` kernels.
+- **GGUF.** Q4_K / Q5_K / Q6_K / Q8_0 weights are first dequantized to a BF16 scratch
+  (`qimg_gguf_dequant.hip`, kernels ported from `rdna4/llm`; Q8_0 uses the native 34-byte block).
+- **Python.** `NativeEditor(weights='bf16'|'gguf', vram_budget_mib=...)`, or `QWEN_EDIT_NATIVE_WEIGHTS` and
+  `QIMG_VRAM_BUDGET_MB`. The DiT gets the budget minus `VHUMAN_QIMG_TORCH_RESERVE_MIB` (default 1536).
+  LoRA merge is not implemented for these modes.
+
+**Parity** (`tools/bf16_stream_parity.py`): one edit-layout DiT call on 2×8×8 latent tokens plus 24 text tokens,
+compared with diffusers BF16 on the CPU, noisy segment only.
+
+| weights | cos | rel_l2 |
+|---|---|---|
+| BF16 streamed | 0.999840 | 1.8% |
+| GGUF Q4_K_M streamed (GGUF modulation) | 0.999527 | 3.2% |
+| INT4 int4mix-r128 pack (resident) | 0.999206 | 4.0% |
+
+**End to end at 1024² with one reference, 20 steps, `QIMG_VRAM_BUDGET_MB=7168`** (`agentic/hair_m0` on
+mh_000000, GPU not shared):
+
+| weights | resident / streamed | DiT s/step | process VRAM peak | hair round trip |
+|---|---|---|---|---|
+| BF16 | 6 / 54 (432 MB per block) | 18.3 | 6.49 GB | IoU 0.989, bald PSNR 35.0 dB |
+| GGUF Q4_K_M | 23 / 37 (138 MB per block on average) | 12.7–14.6 | 7.25 GB | IoU 0.987, bald PSNR 35.0 dB |
+
+The VRAM peak was sampled by rocm-smi. The two runs' images are nearly identical.
+
+Notes:
+- **One-time costs.** The pinned arena takes 11–60 s to build. Dequantizing the modulation from the GGUF costs
+  about 150 s once, and the vectors are then cached in `tmp/qimg-modcache`.
+- **Bandwidth.** Raw pinned H2D is about 13 GB/s on this host. Making the copy depth more than one block ahead,
+  and sharing streamed blocks between the two CFG passes, are the remaining speed levers.
+- **Diagnostics.** With `QIMG_MEM_STATS=1`, the runner host-syncs on every streamed block, so its "stall" figure
+  also includes the previous block's compute.

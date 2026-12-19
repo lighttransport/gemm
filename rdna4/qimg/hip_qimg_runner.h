@@ -44,6 +44,11 @@ int  hip_qimg_load_dit(hip_qimg_runner *r, const char *safetensors_path);
 int  hip_qimg_load_dit_int4(hip_qimg_runner *r, const char *safetensors_path);
 /* Deterministic on-GPU gate: dequant block-0 attn.to_q and compare to the host oracle. Requires the INT4 DiT loaded. */
 int  hip_qimg_test_int4_dequant(hip_qimg_runner *r);
+/* Dense BF16 DiT from a diffusers transformer/ directory (all shards); weights in pinned host RAM, blocks
+ * resident up to QIMG_DIT_VRAM_MB and streamed (double-buffered) beyond it. Requires QIMG_HOST_MOD=1. */
+int  hip_qimg_load_dit_bf16(hip_qimg_runner *r, const char *transformer_dir);
+/* Same streaming for a diffusion GGUF (Q4_K/Q5_K/Q6_K/Q8_0 linears dequantized to BF16 per GEMM). */
+int  hip_qimg_load_dit_gguf(hip_qimg_runner *r, const char *gguf_path);
 int  hip_qimg_load_vae(hip_qimg_runner *r, const char *safetensors_path);
 /* Free resident DiT weights to reclaim VRAM before VAE (int4 DiT is 14 GB). DiT unusable after. */
 void hip_qimg_unload_dit(hip_qimg_runner *r);
