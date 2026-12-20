@@ -441,6 +441,75 @@ def lift_shadows(fused, weight, measured, prior, yy, xx, res, points, *, sigma_m
                                     max_applied=float(lift.max()))
 
 
+def lift_rim(fused, weight, measured, prior, yy, xx, res, points, *, band=.015, sigma_m=.003, ref_width=.010, ref_radius=.025,
+             k=96, threshold=.02, max_lift=.7, ridge=16., hole_frac=.01, exclude=None, chroma=1., max_chroma=.15):
+    """Border-local shadow lift of the photographed rim (2026-12-21, mh-texsource.md "Photographed rim darkening").
+
+    Next to the observed -> fill border the photo is darker than the skin further in: on s1_longhair the cheek rim
+    sits at n.v ~.6 (grazing falloff SH9 leaves) next to long hair (its occlusion/shadow), and the Qwen relight keeps
+    most of both, so the fill (fitted to the interior) meets a rim ~15-20 % darker. lift_shadows gauges its ratio to the
+    whole face's median and cannot see a rim-local deficit.
+    r = smoothed (sigma_m) log-luminance ratio measured / prior LF (fitted to the measured texels, as lift_shadows); luminance = mean of the per-channel log ratios.
+    For measured texels within `band` of a large unobserved region (components >= hole_frac of the covered texels:
+    eyes/mouth/nostrils excluded), the reference is the median r of up to k measured texels between band and
+    band + ref_width from the border within ref_radius; the luminance is lifted by clip(ref - r - threshold, 0,
+    max_lift), faded to 0 by smoothstep over [.6 band, band] so the interior is untouched. Texel detail is kept (one
+    gain per texel, from LF quantities); chroma too unless chroma > 0: then the rim's LF log-chromaticity (vs the prior)
+    is moved by chroma x (reference - rim), |shift| <= max_chroma (shaded skin turns orange). exclude: texels never
+    lifted (ear band)."""
+    from scipy.ndimage import gaussian_filter, label as _label
+    from scipy.spatial import cKDTree
+    if res % prior.lf_res or measured.sum() < 1000:
+        return fused, dict(status='skipped')
+    lin = np.clip(fused, 1e-4, None)
+    w = (np.clip(weight, 0, 1)*measured).astype(np.float32)
+    log_img = np.zeros((res, res, 3), np.float32); w_img = np.zeros((res, res), np.float32)
+    log_img[yy, xx] = np.log(lin); w_img[yy, xx] = w
+    coeffs = prior.fit_coefficients(log_img, w_img, ridge=ridge, hf=False)['lf']
+    lf = (prior.lf_mean.reshape(-1, 3)+(coeffs @ prior.lf_basis).reshape(-1, 3)).reshape(prior.lf_res, prior.lf_res, 3)
+    ratio3 = np.log(lin) - prior.upsample(lf, res)[yy, xx]
+    grid = np.full((res, res, 3), np.nan); grid[yy, xx] = points
+    texel_m = float(np.nanmedian(np.linalg.norm(grid[:, 1:]-grid[:, :-1], axis=-1)))
+    sig = max(sigma_m/max(texel_m, 1e-6), 1.)
+    den = np.zeros((res, res)); den[yy, xx] = w; den = np.maximum(gaussian_filter(den, sig), 1e-6)
+    r3 = np.zeros_like(ratio3)
+    for c in range(3):
+        num = np.zeros((res, res)); num[yy, xx] = ratio3[:, c]*w
+        r3[:, c] = (gaussian_filter(num, sig)/den)[yy, xx]
+    outside = ~measured
+    g = np.zeros((res, res), bool); g[yy[outside], xx[outside]] = True
+    comp, _ = _label(g, structure=np.ones((3, 3)))
+    sizes = np.bincount(comp.ravel()); outside &= sizes[comp[yy, xx]] >= hole_frac*len(measured)
+    if not outside.any():
+        return fused, dict(status='skipped: no border')
+    ids = np.flatnonzero(measured & (w > 0))
+    d, _ = cKDTree(points[outside]).query(points[ids], distance_upper_bound=band+ref_width)
+    rim = ids[d < band]; inner = ids[(d >= band) & np.isfinite(d)]
+    if exclude is not None:
+        rim = rim[~np.asarray(exclude, bool)[rim]]
+    if len(rim) == 0 or len(inner) < k:
+        return fused, dict(status='skipped: no interior reference', rim=int(len(rim)))
+    dd, j = cKDTree(points[inner]).query(points[rim], k=k, distance_upper_bound=ref_radius)
+    ok = np.isfinite(dd)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        ref = np.stack([np.nanmedian(np.where(ok, r3[inner, c][np.where(ok, j, 0)], np.nan), 1) for c in range(3)], 1)
+    has = ok.sum(1) >= 16
+    drim = cKDTree(points[outside]).query(points[rim])[0]
+    x = np.clip((drim/band - .6)/.4, 0, 1); fade = 1 - x*x*(3-2*x)
+    delta = np.where(has[:, None], ref - r3[rim], 0.)
+    dl = delta.mean(1)
+    lift = np.clip(dl - threshold, 0, max_lift)*fade
+    shift = np.clip(chroma*(delta - dl[:, None]), -max_chroma, max_chroma)*fade[:, None]
+    out = fused.copy()
+    out[rim] = fused[rim]*np.exp(lift[:, None] + shift)
+    return np.clip(out, 0, 1), dict(method='rim-local prior-referenced luminance lift', band_m=band, sigma_m=sigma_m, ref_width_m=ref_width,
+                                    threshold=threshold, max_lift=max_lift, chroma=chroma, mean_abs_chroma_shift=float(np.abs(shift).mean()), rim=int(len(rim)), lifted=int((lift > .02).sum()),
+                                    mean_lift=float(lift[lift > .02].mean()) if (lift > .02).any() else 0., p90_lift=float(np.percentile(lift, 90)),
+                                    lift=lift, rim_ids=rim)
+
+
 def write_preview(out, names=('basecolor', 'normal', 'orm', 'cavity', 'coverage'), tile=512):
     """skin_preview.png: the baked UV maps side by side for a person to look at (ORM shows roughness as grey)."""
     from PIL import ImageDraw
@@ -954,6 +1023,24 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
             island_m2=float(_os.environ.get('VHUMAN_FILL_ISLAND_MM2', '2'))*1e-6)
         dropped = before & ~measured
         weight = np.where(dropped, 0., weight); accum[dropped] = 0.
+    rim_report = None
+    if skin_prior is not None and shadow_lift and float(_os.environ.get('VHUMAN_RIM_LIFT', '.7')) > 0:
+        # Rim-local lift (mh-texsource.md "Photographed rim darkening", 2026-12-21, tE0-tE7): after the final observed mask
+        # so the rim is the one the completion meets. Default on (VHUMAN_RIM_LIFT=0 off; _BAND, _CHROMA, _THRESHOLD tune).
+        from .skin_prior import SkinPrior
+        _sp = skin_prior if isinstance(skin_prior, SkinPrior) else SkinPrior(skin_prior)
+        fused_now = accum/np.maximum(weight[:,None],1e-9)
+        lifted_rim, rim_report = lift_rim(fused_now, weight, measured, _sp, yy, xx, res, neutral_points,
+                                          band=float(_os.environ.get('VHUMAN_RIM_BAND', '.015')),
+                                          threshold=float(_os.environ.get('VHUMAN_RIM_THRESHOLD', '.02')),
+                                          max_lift=float(_os.environ.get('VHUMAN_RIM_LIFT', '.7')),
+                                          chroma=float(_os.environ.get('VHUMAN_RIM_CHROMA', '1')),
+                                          exclude=(ear_dist < .02) if ear_report is not None else None)
+        if _os.environ.get('VHUMAN_BAKE_DEBUG') and 'lift' in rim_report:
+            np.savez(_os.path.join(_os.environ['VHUMAN_BAKE_DEBUG'], 'rim.npz'), lift=rim_report['lift'], ids=rim_report['rim_ids'])
+        rim_report.pop('lift', None); rim_report.pop('rim_ids', None)
+        accum = lifted_rim*weight[:,None]
+        shadow_report = dict(shadow_report or {}, rim=rim_report)
     if not measured.any():
         raise ValueError('no visible skin texels; check camera and winding')
     color = np.zeros((res,res,3), float)

@@ -246,6 +246,30 @@ class BorderFillTests(unittest.TestCase):
         np.testing.assert_array_equal(out[self.p[:, 0] < .028], m[self.p[:, 0] < .028])            # large regions kept
         self.assertFalse(out[self.p[:, 0] > .032].any() or closed[self.p[:, 0] > .032].any())
 
+    def test_rim_lift_removes_border_darkening_and_keeps_interior(self):
+        from .reconstruction.materials import lift_rim
+
+        class FlatPrior:                                        # constant prior LF: reference = observed interior
+            lf_res = 16
+            lf_mean = np.zeros(16*16*3, np.float32); lf_basis = np.zeros((1, 16*16*3), np.float32)
+            def fit_coefficients(self, *a, **k): return dict(lf=np.zeros(1, np.float32))
+            def upsample(self, lf, res): return np.repeat(np.repeat(lf, res//16, 0), res//16, 1)
+        res = 64
+        yy, xx = [a.ravel() for a in np.mgrid[0:res, 0:res]]
+        p = np.stack([xx*.001, yy*.001, np.zeros(len(xx))], 1)
+        m = xx < 40
+        rim = np.clip((xx - 25)/15, 0, 1)                       # 0 inside, 1 at the border (x = 39 mm)
+        rgb = np.array([.5, .35, .3])*np.exp(-.25*rim)[:, None]
+        out, rep = lift_rim(rgb, np.ones(len(xx)), m, FlatPrior(), yy, xx, res, p, band=.015, threshold=.0, chroma=0.)
+        L = lambda a: np.log(a).mean(1)
+        inner = m & (xx < 20)
+        np.testing.assert_array_equal(out[inner], rgb[inner])
+        border = m & (xx >= 36)
+        self.assertLess(abs(np.median(L(out[border])) - np.median(L(rgb[inner]))), .08)
+        self.assertGreater(np.median(L(rgb[inner])) - np.median(L(rgb[border])), .2)
+        np.testing.assert_allclose(np.log(out[m]/out[m][:, [1]]), np.log(rgb[m]/rgb[m][:, [1]]), atol=1e-6)   # chroma kept
+        np.testing.assert_array_equal(out[~m], rgb[~m])
+
     def test_two_sided_blend_keeps_far_observed_and_meets_at_border(self):
         from .reconstruction.skin_prior import blend_observed_fill
         out, rep = blend_observed_fill(self.p, self.n, self.c, self.m, np.zeros(len(self.p), bool), ~self.m)
