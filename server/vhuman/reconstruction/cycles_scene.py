@@ -129,6 +129,17 @@ def full_skin_graph(skin,node,bound,out,request):
     def channel(name):
         sep=nodes.new('ShaderNodeSeparateColor');links.new(tex[name].outputs['Color'],sep.inputs['Color']);return sep.outputs['Red']
     rough,spec,cavity,lips,micro=[channel(k) for k in ('roughness','specular','cavity','lips','micro_strength')]
+    baked=bool((request.get('material_overrides') or {}).get('skin_baked_material'))
+    if baked:
+        # opt-in (material_overrides skin_baked_material): the candidate's baked skin_orm.png G (already cavity-modulated by
+        # the bake) as roughness and skin_specular.png A (F0 = .04 A) as Specular IOR Level = .5 F0 / F0(IOR); cavity terms off
+        orm_node=next(n for n in nodes if n.bl_idname=='ShaderNodeTexImage' and n.image and Path(n.image.filepath).name=='skin_orm.png')
+        osep=nodes.new('ShaderNodeSeparateColor');links.new(orm_node.outputs['Color'],osep.inputs['Color']);rough=osep.outputs['Green']
+        spec_img=image_node(nodes,Path(orm_node.image.filepath).parent/'skin_specular.png',linear=True)
+        ssep=nodes.new('ShaderNodeSeparateColor');links.new(spec_img.outputs['Color'],ssep.inputs['Color'])
+        ior=float(node.inputs['IOR'].default_value);f0=((ior-1)/(ior+1))**2
+        spm=nodes.new('ShaderNodeMath');spm.operation='MULTIPLY';links.new(ssep.outputs['Red'],spm.inputs[0]);spm.inputs[1].default_value=.5*.04/f0
+        spec=spm.outputs[0]
     def math(op,a,b=None,*,value=None,clamp=False):
         m=nodes.new('ShaderNodeMath');m.operation=op;m.use_clamp=clamp
         links.new(a,m.inputs[0]) if not isinstance(a,(int,float)) else m.inputs[0].__setattr__('default_value',a)
@@ -138,6 +149,7 @@ def full_skin_graph(skin,node,bound,out,request):
         return m.outputs[0]
     # roughness = template*(1+.6 cavity), lips wetter: -0.12*lips
     r=math('MULTIPLY',rough,math('MULTIPLY_ADD',cavity,.6,value=1) if False else math('ADD',math('MULTIPLY',cavity,.6),1))
+    if baked:r=rough
     # material_overrides (metahuman.compare_render --sweep; empty = the authored graph, no extra nodes):
     # roughness_scale, specular_scale, skin_coat (the .10 skin coat weight), subsurface_weight, subsurface_scale, subsurface_radius,
     # ear_sss_scale (ears: SSS weight 1, scale x k), dual_lobe (UE-style two specular lobes via the coat), normal_ear_scale (per-texel skin normal strength on the ears; skin_normal_map only), ear_roughness_scale (ears-mask roughness scale)
@@ -198,6 +210,7 @@ def full_skin_graph(skin,node,bound,out,request):
     links.new(r,node.inputs['Roughness'])
     # specular level = template*(1-.7 cavity)
     sp=math('MULTIPLY',spec,math('SUBTRACT',1.,math('MULTIPLY',cavity,.7)),clamp=True)
+    if baked:sp=spec
     if mo.get('specular_scale',1.)!=1.:sp=math('MULTIPLY',sp,float(mo['specular_scale']),clamp=True)
     if mo.get('dual_lobe'):sp=math('MULTIPLY',sp,.5)   # half of F0 in the base lobe, the other half in the coat lobe
     links.new(sp,node.inputs['Specular IOR Level'])

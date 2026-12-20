@@ -42,6 +42,23 @@ class CpuUtilityTests(unittest.TestCase):
         self.assertFalse(gnm_fit.accepts(before,after,.01))
         self.assertFalse(gnm_fit.accepts(dict(before,heldout_px=None),after,.5))
 
+    def test_clear_gain_tolerates_small_absolute_region_regression(self):
+        # filippetti 2026-12-20: mouth 22.9 -> 9.2, eyes 8.9 -> 13.9 px, IPD ~200 px on 1024 px.
+        before=dict(heldout_px=32.,mouth_px=22.9,eyes_px=8.9,nonmouth_px=22.8)
+        after=dict(heldout_px=24.2,mouth_px=9.2,eyes_px=13.9,nonmouth_px=22.)
+        self.assertFalse(gnm_fit.accepts(before,after,.24))
+        gate=gnm_fit.acceptance(before,after,.24,region_tolerance_px=6.)
+        self.assertTrue(gate['accepted']);self.assertEqual(gate['rule'],'clear_gain')
+        self.assertFalse(gnm_fit.accepts(before,after,.24,region_tolerance_px=4.))
+        self.assertFalse(gnm_fit.accepts(before,dict(after,heldout_px=29.5),.24,region_tolerance_px=6.))
+        self.assertFalse(gnm_fit.accepts(before,after,.01,region_tolerance_px=6.))
+        self.assertEqual(gnm_fit.acceptance(before,dict(before,heldout_px=20.),.5,region_tolerance_px=6.)['rule'],'strict')
+        # Next stage trades a little mouth back for the eyes: protected against the source fit, not only the last stage.
+        nxt=dict(heldout_px=23.2,mouth_px=9.7,eyes_px=8.4,nonmouth_px=19.6)
+        self.assertFalse(gnm_fit.accepts(after,nxt,.24,region_tolerance_px=6.))
+        self.assertTrue(gnm_fit.accepts(after,nxt,.24,region_tolerance_px=6.,origin=before))
+        self.assertFalse(gnm_fit.accepts(after,dict(nxt,mouth_px=30.),.24,region_tolerance_px=6.,origin=before))
+
     def test_spatial_holdouts_keep_duplicate_anatomical_points_together(self):
         names=[f'point_{i}' for i in range(36)];region=np.array(['face']*36)
         positions=np.column_stack((np.arange(36),np.zeros((36,2))))

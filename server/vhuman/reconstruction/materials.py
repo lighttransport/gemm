@@ -1,4 +1,5 @@
 import os
+import os as _os
 """Conservative diffuse estimator and camera-visible UV transfer.
 
 Exposure gauge: median diffuse illumination equals one. Roughness/F0 are
@@ -283,7 +284,8 @@ def gate_skin(fused, weight, measured, points, *, sat_ratio=.45, min_weight=.35,
                      face_saturation=face, seeds=int(bad.sum()), rejected=int((measured & grown).sum()))
 
 
-def lift_shadows(fused, weight, measured, prior, yy, xx, res, points, *, sigma_m=.004, threshold=.08, max_lift=.9, ridge=16., apply=None):
+def lift_shadows(fused, weight, measured, prior, yy, xx, res, points, *, sigma_m=.004, threshold=.08, max_lift=.9, ridge=16., apply=None,
+                 robust=0, robust_scale=.1):
     """Remove residual cast shadow (jaw onto neck, nose/cheek) that the SH9 fit cannot represent.
 
     The skin prior's LF albedo, fitted to the measured texels, is the shadow-free reference. r = Gaussian-smoothed
@@ -291,7 +293,11 @@ def lift_shadows(fused, weight, measured, prior, yy, xx, res, points, *, sigma_m
     measured face. Where r < -threshold the luminance is lifted by exp(-(r + threshold)), capped at exp(max_lift);
     chroma and high-frequency detail are kept. Only measured texels change; the completion then sees shadow-free values.
     apply: optional bool mask (e.g. all covered texels after completion) where the ratio is smoothed (weight 1) and the
-    lift applied instead; the prior is still fitted to the measured texels."""
+    lift applied instead; the prior is still fitted to the measured texels.
+    robust: reweighting passes of the prior fit. The LF basis can follow a broad shadow (the jaw underside: the fit to the
+    bake sits ~10 % under the fit to the MetaHuman albedo there), so the reference absorbs what should be lifted. Each
+    pass refits with texels whose smoothed ratio is negative down-weighted by clip(1 + r/robust_scale, .05, 1)
+    (one-sided: shadows are only ever darker than the albedo)."""
     from scipy.ndimage import gaussian_filter
     if res % prior.lf_res:
         return fused, dict(status='skipped: atlas not a multiple of the prior LF resolution')
@@ -299,27 +305,36 @@ def lift_shadows(fused, weight, measured, prior, yy, xx, res, points, *, sigma_m
     lin = np.clip(fused, 1e-4, None)
     log_img = np.zeros((res, res, 3), np.float32); w_img = np.zeros((res, res), np.float32)
     log_img[yy, xx] = np.log(lin); w_img[yy, xx] = w
-    coeffs = prior.fit_coefficients(log_img, w_img, ridge=ridge, hf=False)['lf']
-    lf = (prior.lf_mean.reshape(-1, 3)+(coeffs @ prior.lf_basis).reshape(-1, 3)).reshape(prior.lf_res, prior.lf_res, 3)
-    plog = prior.upsample(lf, res)[yy, xx]
     mask = prior.resampled(res)[0][yy, xx]
     use = (apply if apply is not None else measured) & mask
+    w_fit = w_img.copy(); w_meas = w.copy()
     if apply is not None:
         w = np.where(use, np.maximum(w, .5), 0.).astype(np.float32)
     lum = lambda x: x.mean(1)
-    ratio = lum(np.log(lin))-lum(plog)
     grid = np.full((res, res, 3), np.nan); grid[yy, xx] = points
     texel_m = float(np.nanmedian(np.linalg.norm(grid[:, 1:]-grid[:, :-1], axis=-1)))
     sig = max(sigma_m/max(texel_m, 1e-6), 1.)
-    num = np.zeros((res, res)); den = np.zeros((res, res))
-    num[yy[use], xx[use]] = ratio[use]*w[use]; den[yy[use], xx[use]] = w[use]
-    r = (gaussian_filter(num, sig)/np.maximum(gaussian_filter(den, sig), 1e-6))[yy, xx]
-    r = r-np.median(r[measured & mask])
+    for it in range(int(robust)+1):
+        coeffs = prior.fit_coefficients(log_img, w_fit, ridge=ridge, hf=False)['lf']
+        lf = (prior.lf_mean.reshape(-1, 3)+(coeffs @ prior.lf_basis).reshape(-1, 3)).reshape(prior.lf_res, prior.lf_res, 3)
+        plog = prior.upsample(lf, res)[yy, xx]
+        ratio = lum(np.log(lin))-lum(plog)
+        num = np.zeros((res, res)); den = np.zeros((res, res))
+        num[yy[use], xx[use]] = ratio[use]*w[use]; den[yy[use], xx[use]] = w[use]
+        r = (gaussian_filter(num, sig)/np.maximum(gaussian_filter(den, sig), 1e-6))[yy, xx]
+        r = r-np.median(r[measured & mask])
+        if it < int(robust):
+            rm = (ratio-np.median(ratio[measured & mask]))  # per-texel for the fit weights, smoothed below
+            n2 = np.zeros((res, res)); d2 = np.zeros((res, res))
+            n2[yy, xx] = rm*w_meas; d2[yy, xx] = w_meas
+            rs = (gaussian_filter(n2, sig)/np.maximum(gaussian_filter(d2, sig), 1e-6))[yy, xx]
+            w_fit = np.zeros((res, res), np.float32)
+            w_fit[yy, xx] = w_meas*np.clip(1+np.minimum(rs, 0)/robust_scale, .05, 1)
     lift = np.clip(-(r+threshold), 0, max_lift)*use
     out = fused.copy()
     out[use] = fused[use]*np.exp(lift[use])[:, None]
     return np.clip(out, 0, 1), dict(method='prior-LF reference, smoothed log-luminance ratio, negative part lifted',
-                                    sigma_m=sigma_m, sigma_texels=sig, threshold=threshold, max_lift=max_lift,
+                                    sigma_m=sigma_m, sigma_texels=sig, threshold=threshold, max_lift=max_lift, robust=int(robust),
                                     lifted_texels=int((lift > .02).sum()), mean_lift=float(lift[lift > .02].mean()) if (lift > .02).any() else 0.,
                                     max_applied=float(lift.max()))
 
@@ -348,7 +363,7 @@ def ear_distance(points, ear_points):
 
 
 def gate_ear_band(distance, fused, weight, measured, *, band=None, ring=.04, min_weight=.35, sat_ratio=.6, max_de=15.,
-                  points=None, island_radius=.015, island_k=32, island_frac=.6):
+                  points=None, island_radius=.015, island_k=None, island_frac=.6, res=256):
     """Reject photographed texels in the ear band (ear + ``band`` m) that look like backdrop, highlight or rim
     mixing: low confidence (grazing rim), low saturation relative to the face, or far from the surrounding
     skin tone (median of measured texels ``band``..``ring`` m from the ear). Returns the new measured mask."""
@@ -377,7 +392,9 @@ def gate_ear_band(distance, fused, weight, measured, *, band=None, ring=.04, min
         from scipy.spatial import cKDTree
         near = np.flatnonzero(out & (distance < max(island_radius, band)))
         if len(near):
-            _, j = cKDTree(points).query(points[near], k=island_k)
+            # 32 neighbours at 256 px; keep the same surface area at other atlas sizes (texel count ~ res^2)
+            k = island_k or min(int(round(32*(res/256)**2)), 1024)
+            _, j = cKDTree(points).query(points[near], k=k)
             frac = out[j].mean(1)
             drop = near[frac < island_frac]; out[drop] = False; islands = len(drop)
     return out, dict(band_m=band, band_texels=int(in_band.sum()), band_measured=int(cand.sum()), rejected=int(bad.sum()), islands_removed=islands,
@@ -724,6 +741,9 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         accum += rgb*conf[:,None]
         weight += conf
         lighting.append(light)
+        if _os.environ.get('VHUMAN_BAKE_DEBUG'):
+            np.savez(_os.path.join(_os.environ['VHUMAN_BAKE_DEBUG'], f'view{vi}.npz'), yy=yy, xx=xx, sampled=sampled, albedo=rgb,
+                     conf=conf, agree=agree, normals=n, points=p, neutral_points=neutral_points, res=res)
     gains = None
     if gain_match and len(albedos) > 1:
         gains = [[1., 1., 1.]]
@@ -766,7 +786,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         # Ear band: grazing rim texels carry backdrop/highlight; reject them so the ear fill replaces them.
         ear_dist = ear_distance(neutral_points, ear_points)
         fused_now = accum/np.maximum(weight[:,None],1e-9)
-        measured, ear_report = gate_ear_band(ear_dist, fused_now, weight, measured, points=neutral_points)
+        measured, ear_report = gate_ear_band(ear_dist, fused_now, weight, measured, points=neutral_points, res=res)
         dropped = (weight > .1) & ~measured
         weight = np.where(dropped, 0., weight); accum[dropped] = 0.
     skin_gate_report = shadow_report = None
@@ -782,8 +802,12 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         lifted, shadow_report = lift_shadows(accum/np.maximum(weight[:,None],1e-9), weight, measured, _sp, yy, xx, res, neutral_points,
                                              sigma_m=float(os.environ.get('VHUMAN_SHADOW_SIGMA', '.004')),
                                              threshold=float(os.environ.get('VHUMAN_SHADOW_THRESHOLD', '0')),
-                                             max_lift=float(os.environ.get('VHUMAN_SHADOW_MAX_LIFT', '.9')))
+                                             max_lift=float(os.environ.get('VHUMAN_SHADOW_MAX_LIFT', '.9')),
+                                             robust=int(os.environ.get('VHUMAN_SHADOW_ROBUST', '0')),
+                                             robust_scale=float(os.environ.get('VHUMAN_SHADOW_ROBUST_SCALE', '.1')))
         accum = lifted*weight[:,None]
+        if _os.environ.get('VHUMAN_BAKE_DEBUG'):
+            np.savez(_os.path.join(_os.environ['VHUMAN_BAKE_DEBUG'], 'lift.npz'), lifted=lifted, weight=weight, measured=measured)
     if not measured.any():
         raise ValueError('no visible skin texels; check camera and winding')
     color = np.zeros((res,res,3), float)
@@ -814,7 +838,9 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         completed, fill_lift = lift_shadows(completed, np.clip(weight,0,1), measured, _sp, yy, xx, res, neutral_points,
                                             sigma_m=float(os.environ.get('VHUMAN_SHADOW_SIGMA', '.004')),
                                             threshold=float(os.environ.get('VHUMAN_SHADOW_THRESHOLD', '0')),
-                                            max_lift=float(os.environ.get('VHUMAN_SHADOW_MAX_LIFT', '.9')), apply=~measured)
+                                            max_lift=float(os.environ.get('VHUMAN_SHADOW_MAX_LIFT', '.9')), apply=~measured,
+                                            robust=int(os.environ.get('VHUMAN_SHADOW_ROBUST_FILL', '0')),
+                                            robust_scale=float(os.environ.get('VHUMAN_SHADOW_ROBUST_SCALE', '.1')))
         shadow_report = dict(shadow_report, fill_pass=fill_lift)
     from .texture_completion import feather
     completed,seam_report=feather(neutral_points,neutral_normals,completed,np.clip(weight,0,1))

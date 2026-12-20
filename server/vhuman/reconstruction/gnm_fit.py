@@ -142,14 +142,56 @@ def landmark_metrics(pixels, target, weights, held, region):
                 mouth_px=mean(region=='mouth'), eyes_px=mean(region=='eyes'), nonmouth_px=mean(region!='mouth'))
 
 
-def accepts(before, after, minimum_area_ratio, *, improvement=.02):
-    if not np.isfinite(minimum_area_ratio) or minimum_area_ratio < .05: return False
+REGIONS=('mouth_px','eyes_px','nonmouth_px')
+CLEAR_GAIN=.10          # held-out error drop that counts as a clear overall gain
+REGION_TOLERANCE_IPD=.03  # per-region regression allowed under a clear gain, in IPD units
+
+
+def acceptance(before, after, minimum_area_ratio, *, improvement=.02, clear_gain=CLEAR_GAIN, region_tolerance_px=None, origin=None):
+    """Validation gate for one GNM stage; returns dict(accepted, rule, reason).
+
+    strict: held-out error drops by `improvement` and no region regresses by more than 5 %.
+    clear_gain: held-out error drops by >= `clear_gain` and every region's regression stays within an absolute
+    `region_tolerance_px` (the caller passes REGION_TOLERANCE_IPD * IPD, about landmark-detector noise). A 5 %
+    relative rule alone vetoes a fit that fixes a 23 px mouth error because already-good eyes move by 5 px on a
+    1024 px portrait (filippetti, 2026-12-20); the absolute bound still rejects a real eye/brow regression.
+    origin: metrics of the source fit before refinement. Regions are then protected against the worse of `before`
+    and `origin`, so a later stage may trade back a tolerated regression (filippetti stage 64 recovers eyes
+    13.9 -> 8.4 px for mouth 9.2 -> 9.7 px, still far below the source's 22.9) while no region ever ends worse
+    than both the source fit and the last accepted stage."""
+    if not np.isfinite(minimum_area_ratio) or minimum_area_ratio < .05:
+        return dict(accepted=False,rule=None,reason=f'fold: minimum area ratio {minimum_area_ratio:.3g} < .05')
     a,b = before.get('heldout_px'),after.get('heldout_px')
-    if a is None or b is None or not np.isfinite([a,b]).all() or b >= a*(1-improvement): return False
-    for key in ('mouth_px','eyes_px','nonmouth_px'):
-        a,b = before.get(key),after.get(key)
-        if a is not None and (b is None or not np.isfinite(b) or b > a*1.05+1e-4): return False
-    return True
+    if a is None or b is None or not np.isfinite([a,b]).all():
+        return dict(accepted=False,rule=None,reason='held-out error unavailable')
+    if b >= a*(1-improvement):
+        return dict(accepted=False,rule=None,reason=f'held-out {a:.2f} -> {b:.2f} px, needs {improvement:.0%} drop')
+    worst=[]
+    for key in REGIONS:
+        x,y = before.get(key),after.get(key)
+        if x is None: continue
+        if origin is not None and origin.get(key) is not None and np.isfinite(origin[key]): x=max(x,origin[key])
+        if y is None or not np.isfinite(y):
+            return dict(accepted=False,rule=None,reason=f'{key} unavailable after stage')
+        worst.append((key,x,y))
+    if all(y <= x*1.05+1e-4 for _,x,y in worst):
+        return dict(accepted=True,rule='strict',reason=f'held-out {a:.2f} -> {b:.2f} px, no region >5 % worse')
+    regressed=', '.join(f'{k} {x:.2f} -> {y:.2f}' for k,x,y in worst if y > x*1.05+1e-4)
+    if region_tolerance_px is None or not np.isfinite(region_tolerance_px):
+        return dict(accepted=False,rule=None,reason=f'region regression >5 %: {regressed}')
+    if b > a*(1-clear_gain):
+        return dict(accepted=False,rule=None,reason=f'region regression >5 % ({regressed}) without a clear '
+                    f'held-out gain ({a:.2f} -> {b:.2f} px, needs {clear_gain:.0%})')
+    over=[(k,x,y) for k,x,y in worst if y-x > region_tolerance_px]
+    if over:
+        return dict(accepted=False,rule=None,reason='region regression beyond '+f'{region_tolerance_px:.2f} px: '
+                    +', '.join(f'{k} {x:.2f} -> {y:.2f}' for k,x,y in over))
+    return dict(accepted=True,rule='clear_gain',reason=f'held-out {a:.2f} -> {b:.2f} px; tolerated {regressed} '
+                f'(<= {region_tolerance_px:.2f} px)')
+
+
+def accepts(before, after, minimum_area_ratio, *, improvement=.02, region_tolerance_px=None, origin=None):
+    return acceptance(before,after,minimum_area_ratio,improvement=improvement,region_tolerance_px=region_tolerance_px,origin=origin)['accepted']
 
 
 def windows(count, size=64, overlap=16):
@@ -341,6 +383,7 @@ def _solve(views,identity,expression,rotations,translation,scale,alignment,offse
         a=v.get('anchors',{});right=a.get('mp_468',a.get('eye_right'));left=a.get('mp_473',a.get('eye_left'))
         d=np.linalg.norm(np.array(right['xy'])-left['xy']) if right and left else max(v.get('size',[512,512]))*.15
         ipd.append(max(float(d),10))
+    region_tolerance_px=REGION_TOLERANCE_IPD*float(np.mean(ipd))
     regional=np.ones_like(training)
     for category,factor in (('mouth',3.),('eyes',2.),('face',1.)):
         mask=region==category
@@ -563,9 +606,11 @@ def _solve(views,identity,expression,rotations,translation,scale,alignment,offse
             distances=contact_distances(pts,jts,tensor(proposal[2]),rot_align,contact)
             limit=torch.minimum(contact_baseline,torch.zeros_like(distances))
             penetration=float(torch.relu(limit-distances).max()) if distances.numel() else 0.
-        accepted=accepts(best_metrics,metrics,min(min(ratios),neutral_ratio)) and penetration<=.0001
+        gate=acceptance(best_metrics,metrics,min(min(ratios),neutral_ratio),region_tolerance_px=region_tolerance_px,origin=before)
+        if penetration>.0001: gate=dict(accepted=False,rule=None,reason=f'contact penetration {penetration*1000:.3g} mm')
+        accepted=gate['accepted']
         history.append(dict(identity_modes=ni,expression_rank=ne,before=best_metrics,after=metrics,
-                            accepted=accepted,identity_safe_step=identity_step,neutral_minimum_area_ratio=neutral_ratio,contact_penetration_mm=penetration*1000,minimum_area_ratio=float(min(ratios)),safe_steps=steps.tolist()))
+                            accepted=accepted,acceptance=gate,identity_safe_step=identity_step,neutral_minimum_area_ratio=neutral_ratio,contact_penetration_mm=penetration*1000,minimum_area_ratio=float(min(ratios)),safe_steps=steps.tolist()))
         if accepted:
             beta_best,exp_best,rot_best,trans_best=proposal
             visibility_cache=None
@@ -592,6 +637,7 @@ def _solve(views,identity,expression,rotations,translation,scale,alignment,offse
     report=dict(solver=SOLVER,coordinate_convention='fixed_camera_posed_surfaces_v2',backend='cpu',device='cpu',
                 identity_frozen=not bool(identity_modes),identity_sha256=hashlib.sha256(beta_best.tobytes()).hexdigest(),
                 before=before,after=after,stages=history,quality_gate=any(row['accepted'] for row in history),
+                region_tolerance_px=region_tolerance_px,acceptance_rules=dict(clear_gain=CLEAR_GAIN,region_tolerance_ipd=REGION_TOLERANCE_IPD),
                 expression_rank=([r for r in history if r['accepted']][-1]['expression_rank'] if any(r['accepted'] for r in history) else 0),expression_dim=E,
                 inferred_attachment_weight=.15,identity_trust_scale_mm=2.,identity_trust_weight=.2,
                 expression_trust_scale_mm=2.,expression_trust_weight=.01,

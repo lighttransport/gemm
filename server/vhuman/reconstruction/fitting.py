@@ -3,6 +3,7 @@
 Original least-squares objective; camera translation is nuisance, not metric
 scale recovery. Single-view identity/expression ambiguity is reported explicitly.
 """
+import sys as _sys
 import hashlib
 from pathlib import Path
 import numpy as np
@@ -313,6 +314,31 @@ def prior_anchor(head_prior):
 PRIOR_EXPRESSION_ANCHOR = float("inf")  # keep the learned head prior's expression (2026-12-18 benchmark)
 
 
+PRIOR_FOLD_RATIO = .1
+
+
+def fold_safe_expression_scale(model, beta, expression, limit=PRIOR_FOLD_RATIO):
+    """Largest s in (0, 1] (bisection) with the GMR expression s*e not folding the skin against the identity-only
+    rest shape. GMR on wide open smiles in real photos (2026-12-20, lao) predicts expressions at the +-3 clip whose
+    blend folds the lips (area ratio -1.8), and the fit then rejects every step. Returns (s, ratio at s)."""
+    from .gnm_fit import replay, area_ratio, fold_guard_triangles
+    tri = fold_guard_triangles(model)
+    z = np.zeros((1, 4, 3), np.float32); t = np.zeros((1, 3), np.float32)
+    rest, _ = replay(model, beta, np.zeros((1, len(expression)), np.float32), z, t)
+    rest = np.asarray(rest[0])
+    def ratio(s):
+        posed, _ = replay(model, beta, (s*np.asarray(expression, np.float32))[None], z, t)
+        return float(area_ratio(rest, np.asarray(posed[0]), tri))
+    r = ratio(1.)
+    if r >= limit: return 1., r
+    lo, hi, r_lo = 0., 1., 1.
+    for _ in range(8):
+        mid = .5*(lo+hi); rm = ratio(mid)
+        if rm >= limit: lo, r_lo = mid, rm
+        else: hi = mid
+    return lo, r_lo
+
+
 def fit_staged(source, initial, views, **kwargs):
     """Keep the frozen linear baseline unless full GNM improves held-out anatomy."""
     threads=kwargs.pop('threads',16)
@@ -364,15 +390,37 @@ def fit_staged(source, initial, views, **kwargs):
     independent = not any(v.get('synthetic') or v.get('camera_kind') == 'estimated' for v in views)
     cameras = [Camera.from_dict(v['camera']) for v in views]
     multi = independent and len(views)>=3 and max(np.linalg.norm(c.rotation-cameras[0].rotation) for c in cameras)>.25
-    fitted = solve(views, identity=beta, expression=expression, rotations=rotations, translation=translations,
+    def run_solve(expr):
+        return solve(views, identity=beta, expression=expr, rotations=rotations, translation=translations,
                    scale=scale, alignment=alignment, offset=offset, identity_modes=170 if multi else 64,
                    iterations=kwargs.get('iterations',400),threads=threads,groups=kwargs.get('expression_groups'),
                    freeze_pose=kwargs.get('freeze_pose',False), fixed_pose_views=kwargs.get('fixed_pose_views',()),model=model,
                    expression_anchor=prior_anchor(head_prior))
+    try:
+        fitted = run_solve(expression)
+        if head_prior is not None: head_prior = dict(head_prior, expression_scale=1.)
+    except ValueError as e:
+        # Full GMR expression folded the fit (wide open smiles, 2026-12-20 lao): retry once with the largest
+        # fold-safe scale of it. Priors that fit at full scale are never touched.
+        if head_prior is None or 'unsafe native GNM' not in str(e): raise
+        scale_e, fold = fold_safe_expression_scale(model, beta, expression[0])
+        if scale_e >= 1.: raise
+        print(f'WARNING: GMR expression folded the GNM fit; retrying at scale {scale_e:.3f}', file=_sys.stderr)
+        head_prior = dict(head_prior, expression_scale=scale_e, expression_fold_ratio=fold)
+        fitted = run_solve(expression*scale_e)
     diagnostics = fitted['report']
+    if head_prior is not None and 'expression_scale' in head_prior:
+        diagnostics['gmr_expression_scale'] = head_prior['expression_scale']; diagnostics['gmr_expression_fold_ratio'] = head_prior.get('expression_fold_ratio')
     if not diagnostics['quality_gate']:
+        reasons='; '.join(str((row.get('acceptance') or {}).get('reason') or row.get('error') or 'rejected') for row in diagnostics.get('stages',[]))
+        message=('GNM refinement rejected by its quality gate; FALLING BACK TO THE LINEAR FIT '
+                 f'(held-out {diagnostics["before"].get("heldout_px")} px kept). Stages: {reasons or "none"}')
+        diagnostics['fallback']='linear_fit'; diagnostics['warning']=message
+        import sys
+        print('WARNING: '+message, file=sys.stderr, flush=True)
         old['gnm_refinement'] = diagnostics
         return result
+    diagnostics['fallback']=None
     exterior = np.flatnonzero(model.group('skin_exterior'))
     native_joint = model.data['template_joint_positions'][0]+np.einsum('i,ic->c',fitted['identity'],model.data['joint_identity_basis'][:,0])
     world_rotations=[];world_translations=[]

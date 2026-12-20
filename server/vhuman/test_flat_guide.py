@@ -2,7 +2,8 @@ import unittest
 
 import numpy as np
 
-from server.vhuman.reconstruction.flat_guide import apply_flat_guide, flat_gain
+from server.vhuman.reconstruction.flat_guide import LUMA, apply_flat_guide, apply_wb, flat_gain, white_balance
+from server.vhuman.reconstruction.reference import srgb_to_linear
 
 
 class FlatGuideTest(unittest.TestCase):
@@ -45,6 +46,26 @@ class FlatGuideTest(unittest.TestCase):
         self.assertLess(g[64, 99], 1.1)
         g0 = flat_gain(photo, self.flat, mask, sigma_frac=.01, edge_frac=0)
         self.assertGreater(g0[64, 99], 1.5)
+
+
+    def test_white_balance_removes_cast_keeps_luminance(self):
+        skin = np.clip(np.array([200, 150, 125]) + np.random.default_rng(1).normal(0, 5, (128, 128, 3)), 0, 255).astype(np.uint8)
+        photo = apply_wb(skin, [1.3, 1., .65])                       # tungsten cast
+        wb = white_balance(photo, skin, self.mask, deadband=.05, max_log=.5)
+        out = apply_wb(photo, wb)
+        lin = lambda im: np.median(srgb_to_linear(im.astype(np.float32)/255).reshape(-1, 3), 0)
+        a, b, c = lin(out), lin(skin), lin(photo)
+        self.assertLess(abs(np.log(a[0]/a[1]) - np.log(b[0]/b[1])), .07)    # cast mostly removed (dead band remains)
+        self.assertLess(abs(a@LUMA/(c@LUMA) - 1), .03)                       # not lightened / washed out
+
+    def test_white_balance_dead_band(self):
+        photo = self.flat
+        drift = apply_wb(self.flat, [.97, 1., 1.06])                      # relight's own small chroma drift
+        np.testing.assert_allclose(white_balance(photo, drift, self.mask, deadband=.08), 1., atol=1e-6)
+
+    def test_white_balance_bounded(self):
+        wb = white_balance(self.flat, apply_wb(self.flat, [3., 1., .3]), self.mask, deadband=0, max_log=.35)
+        self.assertLess(np.abs(np.log(wb)).max(), .45)
 
 
 if __name__ == '__main__':

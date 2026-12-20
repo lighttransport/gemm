@@ -56,7 +56,19 @@ def geometry(a, out):
             path = out/'registered.json'
             path.write_text(json.dumps(doc))
             pipeline.run(out, run_id='joint', observation_file=path, **options)
-    return dict(views=records, candidate='joint' if any(r['accepted'] for r in records) else 'front')
+    candidate = 'joint' if any(r['accepted'] for r in records) else 'front'
+    report = dict(views=records, candidate=candidate)
+    try:
+        refinement = json.loads((out/'reconstruction'/candidate/'manifest.json').read_text())['geometry'].get('gnm_refinement') or {}
+    except (OSError, KeyError, ValueError):
+        refinement = {}
+    if refinement:
+        report['gnm_refinement'] = dict(quality_gate=refinement.get('quality_gate'), fallback=refinement.get('fallback'),
+                                        before=refinement.get('before'), after=refinement.get('after'),
+                                        stages=[dict(s.get('acceptance') or {}, accepted=s.get('accepted')) for s in refinement.get('stages', [])])
+        if refinement.get('warning'):
+            report['warnings'] = [refinement['warning']]
+    return report
 
 
 def main(argv=None):
@@ -121,7 +133,7 @@ def main(argv=None):
         p.error('--ear-masks requires --ear-calibrated or --ear-prior')
     if not 0 < a.vram_budget_gib <= 8 or ((a.render or a.ear_detail) and a.stage != 'scene'):
         p.error('renders require scene stage and a positive budget of at most 8 GiB')
-    a.res, a.iterations = (256, 20) if a.quality == 'preview' else (2048, 400)
+    a.res, a.iterations = (1024, 20) if a.quality == 'preview' else (2048, 400)
     if len(a.view) > 15:
         p.error('at most 15 additional views')
     config = dict(schema=3, mask=a.mask, quality=a.quality, backend='cpu',
