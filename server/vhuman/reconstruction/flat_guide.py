@@ -1,0 +1,124 @@
+"""Shadow removal guided by a generated shadow-free relight of the same photo.
+
+A Qwen-Image-Edit relight ("even, shadowless lighting") of a portrait carries a plausible shading-free
+luminance, but not trustworthy colour or detail.  Only its low-frequency luminance ratio to the photo is
+used: gain = blur(Y_flat) / blur(Y_photo), normalised to its median over skin, clipped to [1, max_gain]
+(lift only), and multiplied into the linear photo.  Hue and photographed fine detail are kept.
+"""
+import numpy as np
+
+from .detail_normal import masked_blur
+from .reference import linear_to_srgb, srgb_to_linear
+
+LUMA = np.array([.2126, .7152, .0722], np.float32)
+
+
+def flat_gain(photo, flat, mask, *, sigma_frac=.012, max_gain=2.5, floor=1., edge_frac=None, neck_only=True, neck_width=.7):
+    """Per-pixel luminance gain (H,W) from photo/flat uint8 RGB, restricted to mask (H,W bool).
+
+    edge_frac: the log-gain ramps from 0 at the mask's outer boundary (holes filled, so eyes/mouth do not count) to
+    full strength edge_frac*max(H,W) inside.  At the silhouette the photo darkens by the grazing-angle cosine, which the
+    evenly lit relight lacks, so the raw ratio there also removes the geometric falloff that the bake's SH delight
+    divides out again; without the ramp the outermost neck texels are over-lifted into a bright streak."""
+    import os
+    if edge_frac is None:
+        edge_frac = float(os.environ.get('VHUMAN_FLAT_EDGE', '0'))
+    if flat.shape != photo.shape:
+        from PIL import Image
+        flat = np.asarray(Image.fromarray(flat).resize(photo.shape[1::-1], Image.LANCZOS))
+    sigma = sigma_frac*max(photo.shape[:2])
+    yo = srgb_to_linear(photo.astype(np.float32)/255) @ LUMA
+    yf = srgb_to_linear(flat.astype(np.float32)/255) @ LUMA
+    lo = masked_blur(np.log(np.maximum(yo, 1e-4))[..., None], mask, sigma)[..., 0]
+    lf = masked_blur(np.log(np.maximum(yf, 1e-4))[..., None], mask, sigma)[..., 0]
+    r = lf - lo
+    r -= np.median(r[mask]) if mask.any() else 0.
+    g = np.log(np.clip(np.exp(r), floor, max_gain))
+    if edge_frac > 0:
+        from scipy.ndimage import binary_fill_holes, distance_transform_edt
+        d = distance_transform_edt(np.pad(binary_fill_holes(mask), 1))[1:-1, 1:-1]
+        ramp = np.clip(d/(edge_frac*max(photo.shape[:2])), 0, 1)
+        if neck_only:
+            # neck rows: below the mask centroid and narrower than neck_width x the widest row (head)
+            filled = binary_fill_holes(mask); width = filled.sum(1)
+            rows = np.arange(mask.shape[0]); cy = (rows*width).sum()/max(width.sum(), 1)
+            neck = (rows > cy) & (width < neck_width*width.max())
+            from scipy.ndimage import gaussian_filter1d
+            neck = gaussian_filter1d(neck.astype(np.float32), edge_frac*max(photo.shape[:2]))
+            ramp = 1 - neck[:, None]*(1 - ramp)
+        g = g*ramp
+    return np.exp(g)*mask + (~mask)
+
+
+def apply_flat_guide(photo, flat, mask, **kw):
+    """Photo uint8 RGB with the shadows lifted by the flat relight; returns (uint8 RGB, gain)."""
+    gain = flat_gain(photo, flat, mask, **kw)
+    lin = srgb_to_linear(photo.astype(np.float32)/255)*gain[..., None]
+    return (np.clip(linear_to_srgb(np.clip(lin, 0, 1)), 0, 1)*255 + .5).astype(np.uint8), gain
+
+
+# --- pipeline hook: torch-free Qwen-Image-Edit-2511 relight (rdna4/qimg/TORCHFREE.md) ---------------------------
+REPO = __import__('pathlib').Path(__file__).resolve().parents[3]
+RELIGHT_SCRIPT = REPO/'rdna4/qimg/qimg_edit_torchfree.py'
+RELIGHT_PYTHON = REPO/'tmp/longcat-native-venv/bin/python'
+STUDIO_LORA = '/mnt/nvme02/models/loras-extra/studio-delight/QIE-2511-Studio-DeLight-5000.safetensors'
+# 2026-12-19 (mh-texsource.md, t25): albedo LPIPS front/40/90 .045/.047/.041 -> .034/.040/.039 on 5 held-out subjects
+MAX_GAIN = 2.5
+
+
+def available():
+    from pathlib import Path
+    return RELIGHT_SCRIPT.is_file() and RELIGHT_PYTHON.is_file() and Path(STUDIO_LORA).is_file()
+
+
+def relight(images, outs, *, steps=20, timeout=3600):
+    """Shadow-free relights of images (paths) into outs, in one subprocess (torch-free; one model load)."""
+    import os, subprocess
+    env = dict(os.environ)
+    try:
+        from ..rocm_runtime import library_path   # optional helper
+        env['LD_LIBRARY_PATH'] = library_path()
+    except Exception:
+        lib = subprocess.run([str(REPO/'tmp/vhuman-rocm-venv/bin/python'), '-m', 'server.vhuman.rocm_runtime'],
+                             capture_output=True, text=True, cwd=REPO).stdout.strip()
+        if lib: env['LD_LIBRARY_PATH'] = lib
+    cmd = [str(RELIGHT_PYTHON), str(RELIGHT_SCRIPT), '--image', *map(str, images), '--out', *map(str, outs),
+           '--lora', STUDIO_LORA, '--steps', str(steps)]
+    subprocess.run(cmd, check=True, env=env, cwd=REPO, timeout=timeout)
+
+
+def guide_views(views, out, *, indices=(0,), max_gain=MAX_GAIN):
+    """Lift cast shadows in the bake views (front by default) with the relight guide. Returns (views, report).
+    Falls back to the unchanged views when the torch-free runner is missing or fails."""
+    from pathlib import Path
+    from PIL import Image
+    out = Path(out); report = dict(status='skipped', engine='qwen-image-edit-2511 gguf-q4 torch-free + studio delight lora',
+                                   max_gain=max_gain, use='low-frequency luminance ratio, lift only')
+    idx = [i for i in indices if i < len(views)]
+    if not idx or not available():
+        report['reason'] = 'torch-free relight runner unavailable'; return views, report
+    flats = [out/f'relight_{i}.png' for i in idx]
+    try:
+        relight([views[i]['image_path'] for i in idx], flats)
+    except Exception as e:   # the guide is an improvement, not a requirement
+        report.update(reason=f'relight failed: {e}'); return views, report
+    views = [dict(v) for v in views]
+    import os
+    if os.environ.get('VHUMAN_FLAT_MODE', 'image') == 'uv':
+        # opt-in: residual lift in UV after SH delighting (materials.flat_residual_lift); no silhouette streak, but
+        # albedo LPIPS front .034 -> .042 on the 5 held-out subjects (t26, mh-texsource.md)
+        for i, flat in zip(idx, flats):
+            views[i]['flat_path'] = str(flat); views[i]['flat_max_gain'] = max_gain
+        report.update(status='applied', use='uv residual after SH delight, lift only'); return views, report
+    for i, flat in zip(idx, flats):
+        v = views[i]
+        photo = np.asarray(Image.open(v['image_path']).convert('RGB'))
+        keep = ~(np.asarray(Image.open(v['exclusion_mask_path']).convert('L')) > 0) if v.get('exclusion_mask_path') \
+            else np.ones(photo.shape[:2], bool)
+        guided, gain = apply_flat_guide(photo, np.asarray(Image.open(flat).convert('RGB')), keep, max_gain=max_gain)
+        path = out/f'flat_guided_{i}.png'; Image.fromarray(guided).save(path)
+        v['image_path'] = str(path)
+        report.setdefault('views', []).append(dict(view=i, relight=str(flat), guided=str(path),
+                                                   gain_p50=float(np.median(gain[keep])), gain_p99=float(np.percentile(gain[keep], 99))))
+    report['status'] = 'applied'
+    return views, report

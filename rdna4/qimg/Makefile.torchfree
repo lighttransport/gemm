@@ -1,0 +1,8 @@
+# Torch-free Edit-2511 extras (see TORCHFREE.md). Does not touch the main Makefile targets.
+#   make -f Makefile.torchfree
+CC = gcc
+CFLAGS = -O3 -Wall -I.. -march=native -D_GNU_SOURCE -fPIC -shared -fopenmp -include omp.h \
+         -Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration -w
+all: libhip_qimg_vae.so
+libhip_qimg_vae.so: qimg_vae_enc.c hip_qimg_runner.c libhip_qimg_impl.c qimg_gguf_dequant.inc
+	$(CC) $(CFLAGS) -o $@ libhip_qimg_impl.c qimg_vae_enc.c ../llm/hip_llm_runner.c ../rocew.c -ldl -lm -lpthread

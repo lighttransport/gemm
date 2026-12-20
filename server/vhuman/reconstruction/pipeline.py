@@ -16,6 +16,14 @@ from .reference import Camera, pixal_camera
 from . import FILES
 
 
+def _normal_prior_for(skin_prior):
+    """normal_prior_v1.npz next to the skin prior (metahuman.normal_prior_fit), or None."""
+    if not skin_prior:
+        return None
+    path = Path(str(getattr(skin_prior, 'path', skin_prior))).with_name('normal_prior_v1.npz')
+    return str(path) if path.is_file() else None
+
+
 def subject_override(subject, run):
     """Use candidate skin/geometry with accepted analytic eyes, never old soft weights."""
     from ..eye.geometry import compute_tangents
@@ -118,9 +126,11 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
         res=512, iterations=400, build_rig=False, rig_iters=80, depth_installation=None,
         gaussian_count=0, run_id=None, roughness=.55, f0=.028, detail_um=0., spatial_materials=False, auto_exclusions=False,
         occlusion_mode='manual', texture_res=None, input_provenance=None, fit_seed=None,
-        fixed_pose_views=(), protect_front=False, front_gate=None, threads=16, texture_images=None, head_init='surface', uika_image=None, skin_prior=None):
+        fixed_pose_views=(), protect_front=False, front_gate=None, threads=16, texture_images=None, head_init='surface', uika_image=None, skin_prior=None, flat_guide=None):
     """texture_images: optional {requested_yaw_deg(str): image path} of delit copies used ONLY for texture baking;
-    landmarks, cameras and geometry keep the original photographs (stage 2a of the quality study)."""
+    landmarks, cameras and geometry keep the original photographs (stage 2a of the quality study).
+    flat_guide: lift cast shadows in the front bake view with a torch-free Qwen-Image-Edit-2511 shadow-free relight
+    (reconstruction/flat_guide.py); default on with skin_prior, off with VHUMAN_FLAT_GUIDE=0."""
     folder = Path(folder)
     if occlusion_mode not in ('auto','manual','strict_skin'):
         raise ValueError('occlusion mode must be auto, strict_skin or manual')
@@ -299,12 +309,30 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
         bake_views=[dict(v,image_path=v.get('texture_image_path',v['image_path'])) for v in doc['views']]
         if skin_prior:
             bake_views=background_exclusions(bake_views,staging)
+        guide_report=None
+        if flat_guide is None:
+            import os
+            flat_guide=bool(skin_prior) and os.environ.get('VHUMAN_FLAT_GUIDE','1')!='0'
+        if flat_guide:
+            from . import flat_guide as fg
+            bake_views,guide_report=fg.guide_views(bake_views,staging)
         material = materials.bake_portrait(captured,src.triangles,src.triangle_uvs,bake_views,cams,staging,res=texture_res,roughness=roughness,f0=f0,spatial_materials=spatial_materials,
                                           protect_front=protect_front,skin_prior=skin_prior,
                                           # With a texture prior, grazing front-view texels (highlight and background bleed) are refilled.
                                           min_facing=SKIN_PRIOR_MIN_FACING if skin_prior else 0.,
                                           delight='sh9' if skin_prior else 'sh1',
-                                          ear_points=ear_points if skin_prior else None)
+                                          ear_points=ear_points if skin_prior else None,
+                                          # plan-tex.md step 2/5 (gated 2026-12-19): MetaHuman normal-prior detail on skin_normal,
+                                          # region roughness/F0 (artist prior) modulated by the prior cavity
+                                          normal_prior=_normal_prior_for(skin_prior),region_materials=bool(skin_prior),
+                                          # 2026-12-19 (mh-texsource.md, shadow removal): whole-surface saturation gate and
+                                          # prior-referenced cast-shadow lift; albedo LPIPS front/40/90 .063/.065/.056 -> .045/.047/.041
+                                          skin_gate=bool(skin_prior),shadow_lift=bool(skin_prior))
+        if guide_report:
+            material['flat_guide']=guide_report
+            sm=Path(staging)/'skin_material.json'   # bake_portrait wrote it before the guide report was attached
+            if sm.is_file():
+                doc_sm=json.loads(sm.read_text());doc_sm['flat_guide']=guide_report;sm.write_text(json.dumps(doc_sm,indent=2))
         if texture_sources:
             material['texture_sources']=dict(status='delit copies used for texture baking only; geometry/landmarks from originals',views=texture_sources)
         if detail_um:

@@ -47,6 +47,35 @@ def sh9_basis(n):
     return np.column_stack((np.ones_like(x), x, y, z, x*y, x*z, y*z, x*x-y*y, 3*z*z-1))
 
 
+def flat_residual_lift(albedo, flat_rgb, conf, points, yy, xx, res, *, sigma_m=.004, max_gain=2.5, min_conf=.3):
+    """Lift the cast shadow the delighting left in a view's albedo, using a shadow-free relight of the same photo.
+
+    albedo: (N,3) linear albedo after SH delighting; flat_rgb: (N,3) uint8-range relight sampled at the same pixels.
+    The relight's luminance stands for albedo x const, so d = log Y(albedo) - log Y(relight), smoothed in UV
+    (sigma_m), gauged to its median over confident texels, is the shading SH missed. Only its negative part (residual
+    shadow) is divided out, capped at max_gain. Working after SH (not on the photo) keeps the grazing-angle falloff,
+    which SH already removes, from being removed twice (bright silhouette streak of the image-space guide)."""
+    from scipy.ndimage import gaussian_filter
+    luma = np.array([.2126, .7152, .0722])
+    yf = srgb_to_linear(np.asarray(flat_rgb, float)/255.)@luma
+    ya = np.asarray(albedo)@luma
+    ok = (conf > min_conf) & (yf > 1e-3) & (ya > 1e-3)
+    if ok.sum() < 64:
+        return albedo, dict(status='skipped', reason='too few texels')
+    d = np.zeros(len(ya)); d[ok] = np.log(ya[ok])-np.log(yf[ok])
+    grid = np.full((res, res, 3), np.nan); grid[yy, xx] = points
+    texel_m = float(np.nanmedian(np.linalg.norm(grid[:, 1:]-grid[:, :-1], axis=-1)))
+    sig = max(sigma_m/max(texel_m, 1e-6), 1.)
+    num = np.zeros((res, res)); den = np.zeros((res, res))
+    num[yy[ok], xx[ok]] = d[ok]; den[yy[ok], xx[ok]] = 1.
+    sm = (gaussian_filter(num, sig)/np.maximum(gaussian_filter(den, sig), 1e-6))[yy, xx]
+    sm -= np.median(sm[ok])
+    lift = np.clip(-sm, 0, np.log(max_gain))*(conf > 0)
+    out = np.clip(np.asarray(albedo)*np.exp(lift)[:, None], 0, 1)
+    return out, dict(status='applied', sigma_texels=float(sig), max_gain=max_gain, lifted_texels=int((lift > .05).sum()),
+                     lift_p99=float(np.exp(np.percentile(lift[ok], 99))))
+
+
 def estimate_sh9(rgb, normals, confidence, *, highlight_reject=True):
     """Second-order, per-channel log-irradiance fit (9 SH terms per channel, ridge on the non-constant
     terms) with optional specular-highlight rejection. Same gauge as ``estimate``: the median visible
@@ -82,6 +111,60 @@ def estimate_sh9(rgb, normals, confidence, *, highlight_reject=True):
                         gauge='per-channel median visible irradiance = 1', fitted_pixels=int(keep.sum()),
                         highlights_rejected=int(highlight.sum()), max_gain=float((1/illum).max()),
                         irradiance_median=med.tolist()), highlight
+
+
+def estimate_sh9_prior(rgb, normals, confidence, prior, yy, xx, res, *, iterations=3, ridge=16., highlight_reject=True):
+    """SH9 delighting with the skin prior as the albedo model (plan-tex.md step 3).
+
+    Alternates: (1) SH9 log-irradiance fitted to log(observed) - log(prior albedo), so albedo structure the prior
+    explains (lips, brows, flushed cheeks, darker neck) is not taken for lighting; (2) the prior's LF modes refitted
+    to the delit texels. Same per-channel median gauge as estimate_sh9; prior LF only (no HF, no hf_mean)."""
+    lin = srgb_to_linear(np.asarray(rgb)/255.)
+    n = np.asarray(normals, float)
+    keep = (confidence > .5) & (lin.mean(-1) > .025) & (lin.max(-1) < .9)
+    if highlight_reject and keep.sum() >= 64:
+        lum = lin.mean(-1); sat = (lin.max(-1)-lin.min(-1))/np.maximum(lin.max(-1), 1e-4)
+        highlight = (lum > np.percentile(lum[keep], 97)) & (sat < np.median(sat[keep])*.7)
+        keep &= ~highlight
+    else:
+        highlight = np.zeros(len(lin), bool)
+    mask = prior.resampled(res)[0][yy, xx] if res % prior.lf_res == 0 else np.zeros(len(lin), bool)
+    fit = keep & mask
+    if fit.sum() < 512:
+        a, rep, h = estimate_sh9(rgb, normals, confidence, highlight_reject=highlight_reject)
+        return a, dict(rep, model='sh9 (prior fallback: too few prior texels)'), h
+
+    def prior_log(coeffs):
+        lf = (prior.lf_mean.reshape(-1, 3)+(coeffs @ prior.lf_basis).reshape(-1, 3)).reshape(prior.lf_res, prior.lf_res, 3)
+        return prior.upsample(lf, res)[yy, xx]
+    coeffs = np.zeros(prior.lf_basis.shape[0], np.float32)
+    plog = prior_log(coeffs)
+    basis = sh9_basis(n); a = basis[fit]
+    reg = np.diag([1e-6, 20, 20, 20, 60, 60, 60, 60, 60])
+    y_obs = np.log(np.maximum(lin, 1e-4))
+    coef = np.zeros((9, 3)); history = []
+    for it in range(iterations):
+        for c in range(3):
+            y = (y_obs[:, c]-plog[:, c])[fit]; l = coef[:, c].copy()
+            for _ in range(4):
+                err = y-a@l
+                w = np.minimum(1., .15/np.maximum(abs(err), 1e-6))
+                l = np.linalg.solve(a.T@(w[:, None]*a)+reg, a.T@(w*y))
+            coef[:, c] = l
+        shading = np.clip(basis[:, 1:]@coef[1:], -.6, .6)
+        log_img = np.zeros((res, res, 3), np.float32); w_img = np.zeros((res, res), np.float32)
+        log_img[yy, xx] = y_obs-shading; w_img[yy, xx] = fit
+        coeffs = prior.fit_coefficients(log_img, w_img, ridge=ridge, hf=False)['lf']
+        plog = prior_log(coeffs)
+        history.append(float(np.median(np.abs((y_obs-shading-plog)[fit]))))
+    illum = np.exp(np.clip(basis[:, 1:]@coef[1:], -.6, .6))
+    med = np.array([np.median(illum[keep, c]) for c in range(3)])
+    illum = np.clip(illum/med, .4, 2.5)
+    albedo = np.clip(lin/illum, 0, 1)
+    return albedo, dict(model='sh9 per channel, log space, prior albedo model', coefficients=coef[1:].tolist(),
+                        log_direction=coef[1:4].mean(1).tolist(), gauge='per-channel median visible irradiance = 1',
+                        fitted_pixels=int(fit.sum()), highlights_rejected=int(highlight.sum()), max_gain=float((1/illum).max()),
+                        irradiance_median=med.tolist(), prior_residual_history=history, prior_ridge=ridge), highlight
 
 
 def sphere_directions(k=128):
@@ -170,6 +253,93 @@ def _lab(linear):
     import cv2
     srgb = np.clip(linear_to_srgb(np.clip(np.asarray(linear, float), 0, 1)), 0, 1).astype(np.float32)
     return cv2.cvtColor(srgb[None], cv2.COLOR_RGB2LAB)[0]
+
+
+def gate_skin(fused, weight, measured, points, *, sat_ratio=.45, min_weight=.35, dilate_m=.002, dark_ratio=.25):
+    """Whole-surface counterpart of gate_ear_band's saturation test: drop photographed texels much less saturated
+    than the face (clothing straps, backdrop or grey hair remnants at outlines). Lips, brows and ears keep their own
+    rules (lips are more saturated; brows are excluded by the parser). A texel is dropped when its saturation is
+    < sat_ratio x the face median and its weight < min_weight, or < .7 x sat_ratio x face median at any weight; the
+    dropped set grows by dilate_m so the blended rim of a strap goes too. Texels darker than dark_ratio x the face's
+    median luminance are dropped too (black clothing or hair at the neck/hairline; 2026-12-20 in-the-wild test): the
+    saturation test exempts near-black texels."""
+    from scipy.spatial import cKDTree
+    lin = np.clip(fused, 0, None)
+    sat = (lin.max(1)-lin.min(1))/np.maximum(lin.max(1), 1e-4)
+    if measured.sum() < 100:
+        return measured, dict(rejected=0)
+    face = float(np.median(sat[measured]))
+    bad = measured & (((sat < sat_ratio*face) & (weight < min_weight)) | (sat < .7*sat_ratio*face)) & (lin.max(1) > .02)
+    lum = lin@np.array([.2126, .7152, .0722])
+    dark = measured & (lum < dark_ratio*float(np.median(lum[measured]))) if dark_ratio > 0 else np.zeros_like(measured)
+    bad |= dark
+    grown = bad.copy()
+    if bad.any() and dilate_m > 0:
+        tree = cKDTree(points[bad])
+        d, _ = tree.query(points[measured], distance_upper_bound=dilate_m)
+        grown[np.flatnonzero(measured)[np.isfinite(d)]] = True
+    out = measured & ~grown
+    return out, dict(rule=f'sat < {sat_ratio} x face (weight < {min_weight}) or < {.7*sat_ratio:.3f} x face, or luminance < {dark_ratio} x face; grown {dilate_m*1e3:.0f} mm', dark_seeds=int(dark.sum()),
+                     face_saturation=face, seeds=int(bad.sum()), rejected=int((measured & grown).sum()))
+
+
+def lift_shadows(fused, weight, measured, prior, yy, xx, res, points, *, sigma_m=.004, threshold=.08, max_lift=.9, ridge=16., apply=None):
+    """Remove residual cast shadow (jaw onto neck, nose/cheek) that the SH9 fit cannot represent.
+
+    The skin prior's LF albedo, fitted to the measured texels, is the shadow-free reference. r = Gaussian-smoothed
+    (sigma_m, in UV, texel size from the surface) log-luminance ratio measured / prior, gauged to its median on the
+    measured face. Where r < -threshold the luminance is lifted by exp(-(r + threshold)), capped at exp(max_lift);
+    chroma and high-frequency detail are kept. Only measured texels change; the completion then sees shadow-free values.
+    apply: optional bool mask (e.g. all covered texels after completion) where the ratio is smoothed (weight 1) and the
+    lift applied instead; the prior is still fitted to the measured texels."""
+    from scipy.ndimage import gaussian_filter
+    if res % prior.lf_res:
+        return fused, dict(status='skipped: atlas not a multiple of the prior LF resolution')
+    w = (np.clip(weight, 0, 1)*measured).astype(np.float32)
+    lin = np.clip(fused, 1e-4, None)
+    log_img = np.zeros((res, res, 3), np.float32); w_img = np.zeros((res, res), np.float32)
+    log_img[yy, xx] = np.log(lin); w_img[yy, xx] = w
+    coeffs = prior.fit_coefficients(log_img, w_img, ridge=ridge, hf=False)['lf']
+    lf = (prior.lf_mean.reshape(-1, 3)+(coeffs @ prior.lf_basis).reshape(-1, 3)).reshape(prior.lf_res, prior.lf_res, 3)
+    plog = prior.upsample(lf, res)[yy, xx]
+    mask = prior.resampled(res)[0][yy, xx]
+    use = (apply if apply is not None else measured) & mask
+    if apply is not None:
+        w = np.where(use, np.maximum(w, .5), 0.).astype(np.float32)
+    lum = lambda x: x.mean(1)
+    ratio = lum(np.log(lin))-lum(plog)
+    grid = np.full((res, res, 3), np.nan); grid[yy, xx] = points
+    texel_m = float(np.nanmedian(np.linalg.norm(grid[:, 1:]-grid[:, :-1], axis=-1)))
+    sig = max(sigma_m/max(texel_m, 1e-6), 1.)
+    num = np.zeros((res, res)); den = np.zeros((res, res))
+    num[yy[use], xx[use]] = ratio[use]*w[use]; den[yy[use], xx[use]] = w[use]
+    r = (gaussian_filter(num, sig)/np.maximum(gaussian_filter(den, sig), 1e-6))[yy, xx]
+    r = r-np.median(r[measured & mask])
+    lift = np.clip(-(r+threshold), 0, max_lift)*use
+    out = fused.copy()
+    out[use] = fused[use]*np.exp(lift[use])[:, None]
+    return np.clip(out, 0, 1), dict(method='prior-LF reference, smoothed log-luminance ratio, negative part lifted',
+                                    sigma_m=sigma_m, sigma_texels=sig, threshold=threshold, max_lift=max_lift,
+                                    lifted_texels=int((lift > .02).sum()), mean_lift=float(lift[lift > .02].mean()) if (lift > .02).any() else 0.,
+                                    max_applied=float(lift.max()))
+
+
+def write_preview(out, names=('basecolor', 'normal', 'orm', 'cavity', 'coverage'), tile=512):
+    """skin_preview.png: the baked UV maps side by side for a person to look at (ORM shows roughness as grey)."""
+    from PIL import ImageDraw
+    tiles = []
+    for n in names:
+        path = out/f'skin_{n}.png'
+        if not path.is_file():
+            continue
+        img = Image.open(path)
+        if n == 'orm':
+            img = img.convert('RGB').getchannel(1).convert('RGB')
+        img = img.convert('RGB').resize((tile, tile), Image.LANCZOS)
+        ImageDraw.Draw(img).text((6, 6), {'orm': 'roughness'}.get(n, n), fill=(255, 255, 0))
+        tiles.append(np.asarray(img))
+    if tiles:
+        Image.fromarray(np.concatenate(tiles, 1)).save(out/'skin_preview.png')
 
 
 def ear_distance(points, ear_points):
@@ -333,6 +503,34 @@ def fuse_samples(colors,confidence):
         downweighted_observations=int(((robust<confidence*.8)&(confidence>.1)).sum()))
 
 
+CAVITY_DIV_GAIN = -1.107     # MetaHuman: bandpass(cavity) ~ k bandpass(div tangent xy), sigma 0-4 texels @1024, r=-.59 (24 train)
+
+
+def predict_cavity(prior, normal_u8, covered, res, *, sigma=4., prior_xy=None):
+    """Cavity (res,res) in [0,1]: the prior's cavity_mean plus the fine part predicted from the divergence of the baked
+    normal's deviation from the normal prior's detail (prior_xy; pits/creases converge the tangent xy), calibrated on
+    MetaHuman maps (CAVITY_DIV_GAIN). Without photographed normal detail this is cavity_mean (the divergence of the
+    prior detail itself scored worse than cavity_mean on held-out MetaHumans: r .45 vs .50)."""
+    from scipy.ndimage import gaussian_filter
+    cm = prior.cavity_mean if prior.cavity_mean.ndim == 2 else prior.cavity_mean[..., 0]
+    f = prior.res//res
+    if f > 1:
+        cm = cm.reshape(res, f, res, f).mean((1, 3))
+    s = sigma*res/1024.
+    xy = normal_u8[..., :2].astype(np.float32)/255.*2-1
+    if prior_xy is not None:
+        xy = xy-prior_xy
+    div = np.gradient(xy[..., 0], axis=1)-np.gradient(xy[..., 1], axis=0)       # green = +V up = -row
+    m = covered.astype(np.float32)
+
+    def blur(x, sg):
+        return gaussian_filter(x*m, sg)/np.maximum(gaussian_filter(m, sg), 1e-6) if sg > 0 else x
+    fine = CAVITY_DIV_GAIN*(blur(div, 0)-blur(div, s))*(res/1024.)       # per-texel divergence; calibrated at 1024
+    cav = np.clip(cm+fine, 0, 1)
+    return cav, dict(method='prior cavity_mean + k * bandpass(div(normal - prior detail))', k=CAVITY_DIV_GAIN, sigma_texels=float(s),
+                     status='predicted from normal detail; not measured')
+
+
 def magnification_weight(pixels, yy, xx, res, cap):
     """Per-texel weight 1 -> 0 as one source pixel spans more texels: 1 up to ``cap`` texels per pixel, 0 at 2*cap.
 
@@ -359,7 +557,9 @@ def magnification_weight(pixels, yy, xx, res, cap):
 
 def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=512, roughness=.55, f0=.028, spatial_materials=False,
                   protect_front=False, silhouette_guard_px=0., feather_px=0., gain_match=False, front_blend=False, background_reject=False,
-                  min_facing=0., magnification_cap=0., skin_prior=None, delight='sh1', ear_points=None):
+                  min_facing=0., magnification_cap=0., skin_prior=None, delight='sh1', ear_points=None,
+                  normal_prior=None, normal_prior_map='detail_xy', normal_prior_gain=1., detail_normal_gain=1., detail_sigma_mm=4., region_materials=False,
+                  detail_mode='add', skin_gate=False, shadow_lift=False):
     """Bake the skin basecolor/ORM/specular atlas from the portrait (+ generated) views, fusing per-view delit albedo.
 
     Opt-in multiview cleanup (all off by default; 2026-11-01 Cycles study):
@@ -374,6 +574,14 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
       background_reject: drop texels whose source pixel matches the view's border colour (backdrop seen past a misfit ear).
       min_facing: ramp a view's weight from 0 at this facing (n.v) to full at min_facing+.2 (grazing pixels mix hair/skin edges);
       magnification_cap: weight 1 up to this many texels per source pixel, 0 at twice that (a few pixels smeared over many texels).
+      normal_prior: NormalPrior or path (normal_prior_v1.npz); skin_normal.png gets its normal_prior_map (default detail_xy,
+        the part that transfers to a GNM head) scaled by normal_prior_gain instead of the flat map.
+      region_materials: ORM roughness and specular from the GNM region templates (skin_templates.REGION_TEMPLATE),
+        modulated by the predicted cavity as the Cycles quality graph does (rough x (1 + .6 cav), level x (1 - .7 cav));
+        F0 = f0 x level/.5. Artist priors, labelled so.
+      views[i]['normals_path']: Sapiens portrait normals npz (agentic/sapiens_normals.py --portrait) for that view; its
+        tangent-space detail (high-passed at detail_sigma_mm, times detail_normal_gain) replaces the prior on the texels
+        the view measured, with the albedo's confidence, masks and ear gate (reconstruction/detail_normal.py).
       The guard and feathering also apply to the front-only bake that protect_front restores; min_facing and the magnification cap do not
       (the protected front texels are the photograph itself)."""
     if not .08<=roughness<=1. or not .005<=f0<=.04:
@@ -396,6 +604,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     weight = np.zeros(len(p))
     lighting = []
     observations, normals, directions, confidences, albedos = [], [], [], [], []
+    detail_views = []
     for vi, (view, cam) in enumerate(zip(views, cameras)):
         surface = vertices[vi] if vertices.ndim == 3 else vertices
         p = (surface[triangles[t]]*b[..., None]).sum(1)
@@ -458,12 +667,57 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
             tt_ = (tv[triangles[t]]*b[..., None]).sum(1)
             rgb, light, highlight = estimate_prt(sampled, tt_, conf)
             conf = conf*~highlight
+        elif delight == 'sh9prt':
+            # SH9 everywhere; the shadow-aware PRT fit only where the surface is occluded (jaw underside, neck, creases),
+            # by transfer-vector AO < .7, feathered ~3 mm in UV (PRT used everywhere made blotches: 2026-12 round 2).
+            rgb, light, highlight = estimate_sh9(sampled, n, conf)
+            tv = transfer_vectors(surface, triangles)
+            tt_ = (tv[triangles[t]]*b[..., None]).sum(1)
+            rgb_p, light_p, _ = estimate_prt(sampled, tt_, conf)
+            ao = np.clip(tt_[:, 0]/np.pi, 0, 1)
+            if ear_points is not None and len(ear_points):
+                ao = np.where(ear_distance(neutral_points, ear_points) < .02, 1., ao)
+            wp = np.clip((.7-ao)/.25, 0, 1)
+            from scipy.ndimage import gaussian_filter
+            grid = np.full((res, res, 3), np.nan); grid[yy, xx] = p
+            texel_m = float(np.nanmedian(np.linalg.norm(grid[:, 1:]-grid[:, :-1], axis=-1)))
+            sig = max(.003/max(texel_m, 1e-6), 1.)
+            img = np.zeros((res, res)); img[yy, xx] = wp; cov_ = np.zeros((res, res)); cov_[yy, xx] = 1
+            wp = (gaussian_filter(img, sig)/np.maximum(gaussian_filter(cov_, sig), 1e-6))[yy, xx][:, None]
+            rgb = rgb*(1-wp)+rgb_p*wp
+            light = dict(light, prt_region=dict(model=light_p.get('model'), texels=int((wp > .5).sum()), feather_texels=sig,
+                                                rule='AO < .7 (full at .45), ears excluded'))
+            conf = conf*~highlight
+        elif delight == 'sh9prior':
+            if skin_prior is None:
+                raise ValueError("delight='sh9prior' needs skin_prior")
+            from .skin_prior import SkinPrior
+            if not isinstance(skin_prior, SkinPrior):
+                skin_prior = SkinPrior(skin_prior)
+            rgb, light, highlight = estimate_sh9_prior(sampled, n, conf, skin_prior, yy, xx, res)
+            conf = conf*~highlight
         elif delight == 'sh9':
             rgb, light, highlight = estimate_sh9(sampled, n, conf)
             conf = conf*~highlight          # highlight texels are refilled by completion, not baked
         else:
             rgb, light = estimate(sampled, n, conf)
+        if view.get('flat_path'):
+            fimg = Image.open(view['flat_path']).convert('RGBA')
+            if fimg.size != (w, h):
+                fimg = fimg.resize((w, h), Image.LANCZOS)
+            fsampled, _ = sample_portrait(np.asarray(fimg), pixels, mask)
+            rgb, finfo = flat_residual_lift(rgb, fsampled[:, :3], conf, p, yy, xx, res,
+                                            max_gain=float(view.get('flat_max_gain', 2.5)))
+            light = dict(light, flat_guide=finfo)
         calibration=view.get("lighting")
+        if view.get('normals_path'):
+            from . import detail_normal
+            with np.load(view['normals_path']) as zn:
+                net_n = zn['normals'].astype(np.float32)
+            if net_n.shape[:2] != (h, w):
+                raise ValueError('normals dimensions mismatch')
+            detail_views.append(detail_normal.detail(surface, triangles, triangle_uvs, t, b, yy, xx, res, cam, net_n, conf,
+                                                     sigma_mm=detail_sigma_mm))
         observations.append(srgb_to_linear(sampled/255.) / (calibration.get("exposure",1) if calibration else 1))
         normals.append(n);directions.append(viewdir);confidences.append(conf)
         albedos.append(rgb)
@@ -515,6 +769,21 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         measured, ear_report = gate_ear_band(ear_dist, fused_now, weight, measured, points=neutral_points)
         dropped = (weight > .1) & ~measured
         weight = np.where(dropped, 0., weight); accum[dropped] = 0.
+    skin_gate_report = shadow_report = None
+    if skin_prior is not None and skin_gate:
+        before = measured.copy()
+        measured, skin_gate_report = gate_skin(accum/np.maximum(weight[:,None],1e-9), weight, measured, neutral_points)
+        dropped = before & ~measured
+        weight = np.where(dropped, 0., weight); accum[dropped] = 0.
+    if skin_prior is not None and shadow_lift:
+        from .skin_prior import SkinPrior
+        _sp = skin_prior if isinstance(skin_prior, SkinPrior) else SkinPrior(skin_prior)
+        import os
+        lifted, shadow_report = lift_shadows(accum/np.maximum(weight[:,None],1e-9), weight, measured, _sp, yy, xx, res, neutral_points,
+                                             sigma_m=float(os.environ.get('VHUMAN_SHADOW_SIGMA', '.004')),
+                                             threshold=float(os.environ.get('VHUMAN_SHADOW_THRESHOLD', '0')),
+                                             max_lift=float(os.environ.get('VHUMAN_SHADOW_MAX_LIFT', '.9')))
+        accum = lifted*weight[:,None]
     if not measured.any():
         raise ValueError('no visible skin texels; check camera and winding')
     color = np.zeros((res,res,3), float)
@@ -541,6 +810,12 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
                                                np.log(np.maximum(completed[face], 1e-4)), neutral_points[face], ao=texel_ao)
         ear_report = dict(ear_report, fill=fill_report)
         completion_report = dict(completion_report, ear_band=ear_report)
+    if shadow_report is not None and os.environ.get('VHUMAN_SHADOW_FILL', '1') != '0':
+        completed, fill_lift = lift_shadows(completed, np.clip(weight,0,1), measured, _sp, yy, xx, res, neutral_points,
+                                            sigma_m=float(os.environ.get('VHUMAN_SHADOW_SIGMA', '.004')),
+                                            threshold=float(os.environ.get('VHUMAN_SHADOW_THRESHOLD', '0')),
+                                            max_lift=float(os.environ.get('VHUMAN_SHADOW_MAX_LIFT', '.9')), apply=~measured)
+        shadow_report = dict(shadow_report, fill_pass=fill_lift)
     from .texture_completion import feather
     completed,seam_report=feather(neutral_points,neutral_normals,completed,np.clip(weight,0,1))
     color[yy,xx] = completed
@@ -552,7 +827,33 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     base = np.uint8(np.clip(linear_to_srgb(color)*255+.5,0,255))
     orm = np.tile(np.array([255,round(roughness*255),0],np.uint8),(res,res,1))
     normal = np.tile(np.array([128,128,255],np.uint8),(res,res,1))
+    normal_report = dict(status='flat')
+    if normal_prior is not None:
+        from .normal_prior import NormalPrior, encode as encode_normal
+        np_ = normal_prior if isinstance(normal_prior, NormalPrior) else NormalPrior(normal_prior)
+        normal = encode_normal(np_.normal(res, normal_prior_map, normal_prior_gain))
+        normal_report = dict(status='prior', path=str(np_.path), map=normal_prior_map, gain=float(normal_prior_gain),
+                             convention=np_.convention)
+    if detail_views:
+        from . import detail_normal
+        prior_xy = np_.xy(res, normal_prior_map, normal_prior_gain) if normal_prior is not None else np.zeros((res, res, 2))
+        gate = np.zeros((res, res), np.float32); gate[yy, xx] = measured
+        num = sum(d[0]*d[1][..., None] for d in detail_views); den = sum(d[1] for d in detail_views)
+        dxy = num/np.maximum(den, 1e-6)[..., None]; dw = np.clip(den, 0, 1)*gate
+        n3 = detail_normal.combine(prior_xy, dxy, dw, gain=detail_normal_gain, mode=detail_mode)
+        n3[~covered] = n3[nearest[0][~covered], nearest[1][~covered]]
+        normal = np.uint8(np.clip(np.rint((n3*.5+.5)*255), 0, 255))
+        normal_report = dict(normal_report, detail=dict(source='Sapiens normal 1B (CC BY-NC 4.0) portrait normals, high-passed',
+                             gain=float(detail_normal_gain), mode=detail_mode, sigma_mm=float(detail_sigma_mm), views=[d[2] for d in detail_views],
+                             texels=int((dw > .5).sum())))
     spec = np.full((res,res),round(f0/.04*255),np.uint8)
+    cavity_report = None
+    if skin_prior is not None:
+        from .skin_prior import SkinPrior
+        sp = skin_prior if isinstance(skin_prior, SkinPrior) else SkinPrior(skin_prior)
+        if sp.cavity_mean is not None and sp.res % res == 0:
+            cav_img, cavity_report = predict_cavity(sp, normal, covered, res,
+                                                   prior_xy=np_.xy(res, normal_prior_map, normal_prior_gain) if normal_prior is not None else None)
     if spatial is not None:
         orm[yy,xx,1]=np.uint8(np.clip(local_material[:,0],0,1)*255+.5)
         spec[yy,xx]=np.uint8(np.clip(local_material[:,1]/.04,0,1)*255+.5)
@@ -593,7 +894,23 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
             shutil.rmtree(front_dir, ignore_errors=True)
     completion_map=np.zeros((res,res),np.uint8)
     completion_map[yy,xx]=np.uint8(completion_confidence*255+.5)
-    for name, data in [('completion_confidence',completion_map),('basecolor',base),('orm',orm),('normal',normal),('specular',spec),
+    region_report = None
+    if region_materials and spatial is None:
+        from .skin_templates import vertex_templates
+        vr, vs = vertex_templates()
+        if len(vr) != len(neutral):
+            raise ValueError('region_materials needs the GNM skin_exterior topology')
+        r_t = (vr[triangles[t]]*b).sum(1); s_t = (vs[triangles[t]]*b).sum(1)
+        cav_t = cav_img[yy, xx] if cavity_report is not None else np.zeros(len(yy))
+        r_t = np.clip(r_t*(1+.6*cav_t), .08, 1.); f0_t = np.clip(f0*s_t*(1-.7*cav_t)/.5, .005, .04)
+        orm[yy, xx, 1] = np.uint8(r_t*255+.5); spec[yy, xx] = np.uint8(f0_t/.04*255+.5)
+        orm[~covered] = orm[nearest[0][~covered], nearest[1][~covered]]
+        spec[~covered] = spec[nearest[0][~covered], nearest[1][~covered]]
+        region_report = dict(status='artist prior', source='skin_templates.REGION_TEMPLATE per GNM region',
+                             modulation='cavity' if cavity_report is not None else 'none',
+                             roughness_range=[float(r_t.min()), float(r_t.max())], f0_range=[float(f0_t.min()), float(f0_t.max())])
+    extra_maps = [('cavity', np.uint8(np.clip(cav_img, 0, 1)*255+.5))] if cavity_report is not None else []
+    for name, data in [*extra_maps, ('completion_confidence',completion_map),('basecolor',base),('orm',orm),('normal',normal),('specular',spec),
                        ('coverage',observed.astype(np.uint8)*255),('confidence',confidence)]:
         Image.fromarray(data).save(out/f'skin_{name}.png')
     manifest = dict(format='vhuman.skin_material.v1', units='metres',
@@ -605,6 +922,8 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
                     lighting=lighting, fusion=fusion, reflectance=reflectance,spatial_reflectance=spatial,roughness=dict(value=roughness,status=reflectance['status']),
                     f0=dict(value=f0,status=reflectance['status']), sss=dict(enabled=False,radii_m=[.0012,.0006,.0003],
                     status='authored profile, not measured anatomy'),
+                    normal=normal_report, cavity=cavity_report, region_materials=region_report,
+                    skin_gate=skin_gate_report, shadow_lift=shadow_report,
                     observed_texels=int(observed.sum()),covered_texels=int(covered.sum()),
                     completion=completion_report,seam_cleanup=seam_report,
                     synthetic_inputs=front_report,
@@ -614,4 +933,5 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         manifest['maps'].update(generated_support='skin_generated_support.png', front_protected='skin_front_protected.png')
         manifest['semantics']['coverage'] = 'anchor image support only; generated side support has its own map'
     (out/'skin_material.json').write_text(json.dumps(manifest,indent=2))
+    write_preview(out)
     return manifest

@@ -98,6 +98,19 @@ def concavity(vertices, triangles):
     return np.clip(signed / .25, 0, 1)
 
 
+def vertex_templates(oiliness=1., age=1.):
+    """Per GNM skin_exterior vertex (roughness, specular level) from REGION_TEMPLATE, as build() assigns them."""
+    from ..rig.gnm_model import GNMModel
+    model = GNMModel(); exterior = model.group('skin_exterior'); nv = int(exterior.sum())
+    rough = np.full(nv, DEFAULT[0], np.float32); spec = np.full(nv, DEFAULT[1], np.float32); assigned = np.zeros(nv, bool)
+    for name, r, sp, _ in REGION_TEMPLATE:
+        mask = model.group(name)[exterior] & ~assigned
+        rough[mask] = r; spec[mask] = sp; assigned |= mask
+    tzone = (model.group('forehead_region') | model.group('middle_brow_region') | model.group('nose_region') | model.group('chin_region'))[exterior]
+    spec = spec*np.where(tzone, oiliness, .5+.5*oiliness)
+    return np.clip(rough*(1+.08*(age-1)), .2, .9), spec
+
+
 def build(candidate, out, *, res=2048, oiliness=1., age=1., seed=7):
     """Write out/skin_templates.npz + skin_templates.json. oiliness scales specular level (T-zone most),
     age scales micro-normal strength and roughness slightly."""

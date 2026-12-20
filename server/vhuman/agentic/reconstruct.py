@@ -20,7 +20,8 @@ def geometry(a, out):
     pipeline.direct_seed(Path(a.front), out, 'gnm_v3')
     options = dict(res=256, texture_res=a.res, iterations=a.iterations,
                    threads=4, occlusion_mode=a.mask, protect_front=False, head_init=a.head_init, uika_image=a.front,
-                   **({'skin_prior': a.skin_prior} if a.skin_prior else {}))
+                   **({'skin_prior': a.skin_prior} if a.skin_prior else {}),
+                   **({'flat_guide': a.flat_guide} if a.flat_guide is not None else {}))
     pipeline.run(out, run_id='front', **options)
     records = []
     if a.view:
@@ -88,6 +89,9 @@ def main(argv=None):
                         '(MetaHuman skin-albedo population; renders only)')
     p.add_argument('--skin-prior', help='PATH or auto: fill unobserved skin texels from the MetaHuman texture PCA '
                    '(auto = $VHUMAN_MH_MODELS/skin_prior_v2.npz); observed texels are unchanged')
+    p.add_argument('--flat-guide', action=argparse.BooleanOptionalAction, default=None,
+                   help='default on with --skin-prior: lift cast shadows in the front bake view with a torch-free '
+                        'Qwen-Image-Edit-2511 shadow-free relight (~5 min GPU, ~8 GB VRAM)')
     p.add_argument('--ear-prior', action=argparse.BooleanOptionalAction, default=None, help='default on without side views; ' 'single-portrait: replace the GNM ear by the MetaHuman-prior '
                    'dense ear (no calibrated views; clean anatomy, uncalibrated placement)')
     p.add_argument('--ear-normals', type=Path, help='Sapiens ear normal cache from sapiens_normals.py (adds a normal-map term)')

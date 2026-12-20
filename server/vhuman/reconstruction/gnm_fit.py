@@ -174,6 +174,20 @@ def project_torch(points, cameras):
     return torch.stack((x,y),-1),z
 
 
+def fold_guard_triangles(model):
+    """Exterior skin triangles for the fold guards, without the lip seam: triangles spanning the upper and the lower
+    lip (one vertex in each group). Pressed or smiling lips legitimately pinch those ~1 mm triangles past zero area;
+    on real photos one such triangle (GMR prior, 2026-12-20: 1 of 22636 on one portrait, 5 on another) made the
+    min-area guard reject the whole fit. Every other skin triangle keeps the same hard guard."""
+    tri=model.data['triangles'];skin=model.group('skin_exterior');tri=tri[skin[tri].all(1)]
+    try:
+        upper=model.group('upper_lip')>.5;lower=model.group('lower_lip')>.5
+    except Exception:
+        return tri
+    seam=upper[tri].any(1)&lower[tri].any(1)
+    return tri[~seam]
+
+
 def area_ratio(rest, posed, triangles):
     a,b=rest[triangles],posed[triangles]
     n0=np.cross(a[:,1]-a[:,0],a[:,2]-a[:,0]); n=np.cross(b[:,1]-b[:,0],b[:,2]-b[:,0])
@@ -518,7 +532,7 @@ def _solve(views,identity,expression,rotations,translation,scale,alignment,offse
         # Hard full-surface guard at matching pose: large rigid turns are valid.
         steps=np.ones(F);ratios=[]
         with torch.no_grad():
-            tri=model.data['triangles'];skin=model.group('skin_exterior');tri=tri[skin[tri].all(1)]
+            tri=fold_guard_triangles(model)
             previous_neutral,_=model.evaluate(beta_best,bind_residual=bind_residual)
             identity_step=1.
             for attempt in range(10):
@@ -565,10 +579,13 @@ def _solve(views,identity,expression,rotations,translation,scale,alignment,offse
     reference_rotations=rot_best.copy();reference_rotations[:,1:]=0
     reference,_=replay(model,beta_best,np.zeros_like(exp_best),reference_rotations,trans_best,
                        scale=scale,alignment=alignment,offset=offset,bind_residual=bind_residual,cancel=cancel)
-    skin=model.group('skin_exterior');tri=model.data['triangles'];tri=tri[skin[tri].all(1)]
+    tri=fold_guard_triangles(model)
     final_ratios=[area_ratio(a,b,tri) for a,b in zip(reference,vertices)]
     if not np.isfinite(final_ratios).all() or min(final_ratios)<.05:
-        raise ValueError('unsafe native GNM source or final deformation; rebuild the bind or neutralize its expression')
+        bad=[round(float(r),4) for r in final_ratios]
+        raise ValueError('unsafe native GNM source or final deformation; rebuild the bind or neutralize its expression '
+                         f'(min skin triangle area ratio per frame {bad}, limit .05; |expression| {float(np.abs(exp_best).max()):.3g}, '
+                         f'accepted steps {sum(bool(h.get("accepted")) for h in history)}/{len(history)})')
     neutral,_=model.evaluate(beta_best,bind_residual=bind_residual)
     with torch.no_grad(): projected=pixels(tensor(beta_best),tensor(exp_best),tensor(rot_best),tensor(trans_best),range(F))[0].numpy()
     after=landmark_metrics(projected,target,weights,held,region)

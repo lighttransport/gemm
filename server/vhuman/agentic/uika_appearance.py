@@ -179,7 +179,13 @@ def main():
     p.add_argument('--target', choices=['lit', 'albedo'], default='lit',
                    help='albedo: score against the unlit MetaHuman base-colour render of the same camera')
     p.add_argument('--modes', nargs='+', help='ear_bench_<mode> runs to score; native UIKA only with uika')
+    p.add_argument('--maps', action='store_true',
+                   help='score the baked UV maps (albedo/normal/detail) per texel against MetaHuman tex/* (uika_maps)')
     a = p.parse_args()
+    if a.maps:
+        from .uika_maps import run
+        run(a.root, a.modes or ('gmr',), a.ids, a.out)
+        return
     global MODES
     if a.modes:
         MODES = tuple(a.modes)
