@@ -593,6 +593,30 @@ class TestForeignBoundaryMask(unittest.TestCase):
         self.assertFalse(ex[120:130, 60:140].any())                    # brows protected
         self.assertFalse(ex[:40].any())                                # the hair itself is excluded elsewhere
 
+    def test_strand_mask_takes_hair_strand_spares_wrinkle_and_lid(self):
+        from .reconstruction.pipeline import hair_strand_mask
+        h, w = 300, 300
+        labels = np.ones((h, w), np.int64); labels[:, :60] = 17       # hair mass on the left
+        labels[150:165, 180:230] = 4                                   # an eye
+        conf = np.ones((h, w))
+        rgb = np.full((h, w, 3), (205, 160, 130), np.uint8)
+        hair = np.full((h, w), False); hair[:, :60] = True
+        rgb[hair] = (45, 30, 25)
+        yy, xx = np.mgrid[:h, :w]
+        for x0 in range(4, 60, 7):                                     # hair strands, flowing diagonally
+            rgb[hair & (np.abs(xx - (x0 + .3*yy) % 60) < 1.)] = (25, 18, 15)
+        strand = (np.abs(xx - (60 + .3*(yy-40))) < 1.2) & (yy > 40) & (yy < 160)   # loose strand, same flow
+        rgb[strand] = (70, 50, 40)
+        rgb[(np.abs(yy-60) < 1.2) & (xx > 140) & (xx < 260)] = (170, 128, 104)   # horizontal forehead wrinkle
+        rgb[(np.abs(yy-143) < 1.) & (xx > 180) & (xx < 230)] = (120, 90, 75)     # eyelid crease
+        rgb[labels == 4] = (240, 240, 240)
+        m, rep = hair_strand_mask(rgb, labels, conf, ipd=170.)
+        self.assertEqual(rep['status'], 'applied')
+        self.assertGreater(m[strand & (xx > 62)].mean(), .8)
+        self.assertFalse(m[50:70, 140:260].any())                      # wrinkle: far from hair and across the flow
+        self.assertFalse(m[135:150, 180:230].any())                    # eyelid zone protected
+        self.assertFalse(m[hair].any())
+
     def test_no_foreign_labels_is_a_no_op(self):
         from .reconstruction.pipeline import foreign_boundary_mask
         ex, rep = foreign_boundary_mask(np.zeros((32, 32, 3), np.uint8), np.ones((32, 32), int), np.ones((32, 32)), 20.)

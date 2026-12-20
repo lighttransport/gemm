@@ -180,7 +180,7 @@ def pca_small_n(matrix, rank, device=None):
 
 
 def complete_with_prior(prior, res, yy, xx, fused, weight, measured, points, normals, *, ridge=1.0, blend_sigma=6.,
-                        hf_detail=1.0, hf_mean_sigma=0.):
+                        hf_detail=1.0, hf_mean_sigma=0., global_match=0., global_min_weight=.5, global_max=.5):
     """Prior-residual completion for materials.bake_portrait.
 
     fused (N,3) linear albedo at covered texels (yy,xx) of a res x res atlas, weight (N,) confidence, measured (N,) bool.
@@ -189,6 +189,10 @@ def complete_with_prior(prior, res, yy, xx, fused, weight, measured, points, nor
     3. completed = prior + residual: measured texels keep their value exactly; unobserved texels get the prior's
        prediction corrected by the nearby observed residual.
     Texels outside the prior's mask keep the ordinary completion, cross-faded over `blend_sigma` texels.
+    global_match (0..1, 2026-12-21): the ridge-regularized LF fit stays near the MetaHuman mean hue; multiply the prior
+    by exp(global_match * o), o = per-channel median of log(fused) - log(prior) over reliable observed texels (measured,
+    weight >= global_min_weight; median: robust to texels the gates left in), |o| <= global_max, so the whole fill takes
+    this subject's hue/brightness before the harmonic residual corrects the rest.
     Returns completed (N,3), confidence (N,), report dict.
     """
     from scipy.ndimage import gaussian_filter
@@ -221,6 +225,12 @@ def complete_with_prior(prior, res, yy, xx, fused, weight, measured, points, nor
         recon = np.stack([np.asarray(Image.fromarray(recon[..., c], 'F').resize((res, res), Image.BILINEAR)) for c in range(3)], -1)
         mask = np.asarray(Image.fromarray(mask, 'F').resize((res, res), Image.BILINEAR))
     prior_rgb = np.exp(recon[yy, xx]).astype(np.float64)
+    offset = np.zeros(3)
+    rel = np.asarray(measured, bool) & (np.asarray(weight) >= global_min_weight)
+    if global_match > 0 and rel.sum() >= 256:
+        offset = np.clip(np.median(np.log(np.maximum(fused[rel], 1e-3)) - np.log(np.maximum(prior_rgb[rel], 1e-3)), 0),
+                         -global_max, global_max)*global_match
+        prior_rgb = prior_rgb*np.exp(offset)
     residual = np.clip(fused - prior_rgb + .5, 0, 1)                     # harmonic() clips to [0,1]: offset the signed residual
     res_completed, confidence, rep = harmonic_atlas(points, normals, residual, measured, yy, xx, res)
     with_prior = np.clip(prior_rgb + (res_completed - .5), 0, 1)
@@ -230,7 +240,8 @@ def complete_with_prior(prior, res, yy, xx, fused, weight, measured, points, nor
     completed = soft * with_prior + (1 - soft) * plain
     completed[measured] = fused[measured]
     report = dict(method='metahuman_prior_residual', prior_sha256=prior.sha256, prior_res=prior.res, ridge=ridge,
-                  hf_detail=hf_detail, hf_mean_sigma=hf_mean_sigma,
+                  hf_detail=hf_detail, hf_mean_sigma=hf_mean_sigma, global_match=global_match,
+                  global_log_offset=[float(v) for v in offset], global_fit_texels=int(rel.sum()),
                   lf_modes=int(prior.lf_basis.shape[0]), hf_modes=int(0 if prior.hf_basis is None else prior.hf_basis.shape[0]),
                   coefficient_norms=prior.coefficient_norms(coeffs), prior_mask_fraction=float((soft > .5).mean()),
                   harmonic=rep, completion_is_observation=False, new_view_evidence=False,
@@ -338,3 +349,143 @@ def match_border_lf(points, normals, colors, measured, target, *, radius=.003, b
     return out, dict(status='applied', method='surface gradient-domain LF match of fill to observed border', radius_m=radius,
                      band_m=band, texels=int(len(near)), offset_lum_median=float(np.median(lum[ok])) if ok.any() else 0.,
                      offset_lum_p90_abs=float(np.percentile(np.abs(lum[ok]), 90)) if ok.any() else 0.)
+
+
+def _texel_spacing(points, n=4096, seed=0):
+    from scipy.spatial import cKDTree
+    pts = np.asarray(points, float)
+    idx = np.random.default_rng(seed).choice(len(pts), min(n, len(pts)), replace=False)
+    d, _ = cKDTree(pts).query(pts[idx], k=2)
+    return float(np.median(d[:, 1]))
+
+
+def _components(points, mask, radius):
+    """Connected components of the masked texels on the surface (radius graph in metric space: crosses UV seams)."""
+    from scipy.spatial import cKDTree
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    ids = np.flatnonzero(mask)
+    if not len(ids):
+        return ids, np.zeros(0, int), 0
+    pairs = cKDTree(np.asarray(points, float)[ids]).query_pairs(radius, output_type='ndarray')
+    g = coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(len(ids), len(ids)))
+    n, lab = connected_components(g, directed=False)
+    return ids, lab, n
+
+
+def clean_observed_mask(points, measured, *, normals=None, majority_sigma=.0015, hole_m2=3e-6, island_m2=2e-6, eligible=None):
+    """Morphological clean-up of the observed mask on the surface (2026-12-21, mh-texsource.md "Observed -> fill
+    compositing"). The gates drop scattered texels inside photographed skin; the fill then shows through many tiny
+    holes (mottling). All operations are in metric surface space (voxel-splat Gaussian / radius graph), so UV seams are
+    handled:
+      1. majority: f = observed fraction (normalized surface Gaussian, sigma `majority_sigma`); observed texels with
+         f < .5 (minority speckle in dropped areas) are dropped, unobserved texels with f >= .5 become interior holes;
+      2. islands: observed components smaller than `island_m2` (default 2 mm^2) are dropped;
+      3. holes: unobserved components smaller than `hole_m2` (3 mm^2) are interior holes.
+    Interior holes (`closed`) are still completed by the fill (no photo value exists for them); the compositing treats
+    them as part of the observed region, so no per-hole border transition is carved around them. Regions much larger
+    than sigma are never changed. `eligible` (bool) restricts which unobserved texels may be closed.
+    Returns (measured, closed, report); closed is disjoint from measured."""
+    points = np.asarray(points, float); measured = np.asarray(measured, bool)
+    elig = np.ones(len(points), bool) if eligible is None else np.asarray(eligible, bool)
+    h = _texel_spacing(points); area = h*h; r = 1.5*h
+    closed = np.zeros(len(points), bool); maj_drop = maj_close = 0
+    if majority_sigma > 0:
+        nrm = np.zeros_like(points) + [0, 0, 1.] if normals is None else np.asarray(normals, float)
+        frac, _ = _coarse_blur(points, nrm, measured[:, None].astype(float), np.ones(len(points)), majority_sigma,
+                               normal_dot=-2 if normals is None else .5)
+        frac = frac[:, 0]
+        drop = measured & (frac < .5); maj_drop = int(drop.sum())
+        measured = measured & ~drop
+        c = ~measured & elig & (frac >= .5); maj_close = int(c.sum()); closed |= c
+    ids, lab, n = _components(points, measured, r)
+    cnt = np.bincount(lab, minlength=n) if n else np.zeros(0, int)
+    small = cnt*area < island_m2
+    drop = np.zeros(len(points), bool); drop[ids[small[lab]]] = True
+    out = measured & ~drop
+    closed &= ~out
+    ids, lab, n = _components(points, ~out & ~closed & elig, r)
+    cnt = np.bincount(lab, minlength=n) if n else np.zeros(0, int)
+    hole = cnt*area < hole_m2
+    closed[ids[hole[lab]]] = True
+    return out, closed, dict(method='surface majority filter + radius-graph components (1.5 texel spacings)', texel_m=h,
+                             majority_sigma_m=majority_sigma, majority_dropped=maj_drop, majority_closed=maj_close,
+                             hole_m2=hole_m2, island_m2=island_m2, islands_dropped=int(small.sum()),
+                             island_texels=int(drop.sum()), holes_closed=int(hole.sum()), closed_texels=int(closed.sum()))
+
+
+def _coarse_blur(points, normals, values, weights, sigma, *, k=48, normal_dot=.5):
+    """Normalized Gaussian surface blur of `values` (N,C) with `weights` (N,), at metric scale `sigma`.
+    Values are splatted to a voxel grid of sigma/2 (weighted sums, mean normal), then gathered back with a Gaussian over
+    the k nearest voxels (normal-compatible: opposite sheets such as lips/eyelids do not mix).
+    Returns (blurred (N,C), weight density (N,) in [0,1]: the blurred weight relative to a fully weighted neighbourhood)."""
+    from scipy.spatial import cKDTree
+    points = np.asarray(points, float); normals = np.asarray(normals, float)
+    values = np.asarray(values, float); weights = np.asarray(weights, float)
+    cell = sigma/2
+    key = np.floor(points/cell).astype(np.int64)
+    _, vid = np.unique(key, axis=0, return_inverse=True); vid = vid.ravel(); nv = vid.max()+1
+    acc = lambda x: np.stack([np.bincount(vid, x[:, c], nv) for c in range(x.shape[1])], 1)
+    cnt = np.bincount(vid, minlength=nv).astype(float)
+    cen = acc(points)/cnt[:, None]
+    nrm = acc(normals); nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-9)
+    ws = np.bincount(vid, weights, nv); vs = acc(values*weights[:, None])
+    d, j = cKDTree(cen).query(points, k=min(k, nv))
+    g = np.exp(-.5*(d/sigma)**2)*((normals[:, None]*nrm[j]).sum(-1) > normal_dot)
+    num = np.einsum('nk,nkc->nc', g, vs[j]); den = (g*ws[j]).sum(1); full = (g*cnt[j]).sum(1)
+    return num/np.maximum(den, 1e-12)[:, None], den/np.maximum(full, 1e-12)
+
+
+def blend_observed_fill(points, normals, colors, measured, closed, target, *, lf_sigma=.003, lf_width=.006, min_density=.05):
+    """Two-band, two-sided composite of photographed skin and the prior fill (2026-12-21, mh-texsource.md
+    "Observed -> fill compositing"). Runs after match_border_lf (fill-side LF offset over 6 mm) and
+    synthesize_detail: it adds the observed-side half of the transition and treats closed holes as interior.
+
+    Sides: observed = measured | closed (closed = small holes from clean_observed_mask, valued by the fill), fill =
+    target texels outside it. s = signed metric distance to the border (+ inside observed, - inside fill), from KD-trees
+    over both sides (crosses UV seams). In log RGB each side is split into LF (normalized surface Gaussian, sigma
+    `lf_sigma`, over that side only, so it extrapolates a few mm across the border) and HF (log - own LF):
+        out = w_lf LF_obs + (1-w_lf) LF_fill + HF_own
+    w_lf = smoothstep over s in [-lf_width, +lf_width] (wide: colour/LF). HF switches at the border (narrowest band):
+    each side keeps its own pores; synthesize_detail has already matched the fill's HF amplitude. Texels with
+    s > lf_width (observed, away from fill) and texels outside observed|target are unchanged byte for byte.
+    Returns (colors, report)."""
+    from scipy.spatial import cKDTree
+    points = np.asarray(points, float); normals = np.asarray(normals, float); colors = np.asarray(colors, float)
+    obs = np.asarray(measured, bool) | np.asarray(closed, bool)
+    fill = np.asarray(target, bool) & ~obs
+    if obs.sum() < 64 or fill.sum() < 64:
+        return colors, dict(status='skipped')
+    h = _texel_spacing(points)
+    d_to_fill, _ = cKDTree(points[fill]).query(points[obs], distance_upper_bound=lf_width + 2*h)
+    d_to_obs, _ = cKDTree(points[obs]).query(points[fill], distance_upper_bound=lf_width + 2*h)
+    s = np.full(len(points), np.inf)
+    s[obs] = np.minimum(d_to_fill, 1e9) - h/2; s[fill] = -(np.minimum(d_to_obs, 1e9) - h/2)
+    band = np.flatnonzero((obs | fill) & (np.abs(s) < lf_width))
+    if not len(band):
+        return colors, dict(status='skipped', reason='no border')
+    # LF of both sides, evaluated on the band only (blur sources: texels within lf_width + 3 sigma of the border)
+    src = np.flatnonzero((obs | fill) & (np.abs(s) < lf_width + 3*lf_sigma))
+    log = np.log(np.maximum(colors, 1e-4))
+    sub = np.zeros(len(points), int) - 1; sub[src] = np.arange(len(src))
+    lo, do = _coarse_blur(points[src], normals[src], log[src], obs[src].astype(float), lf_sigma)
+    lfil, dfl = _coarse_blur(points[src], normals[src], log[src], fill[src].astype(float), lf_sigma)
+    b = sub[band]
+    lo, do, lfil, dfl = lo[b], do[b], lfil[b], dfl[b]
+    sb = s[band]; ob = obs[band]
+    sm = lambda t: (lambda u: u*u*(3 - 2*u))(np.clip(t, 0, 1))
+    w_lf = sm((sb + lf_width)/(2*lf_width))
+    # one side not present (density too low): fall back to the texel's own side
+    w_lf = np.where(do < min_density, 0., np.where(dfl < min_density, 1., w_lf))
+    own_lf = np.where(ob[:, None], lo, lfil)
+    hf = log[band] - own_lf                                              # HF: each side keeps its own (hard switch)
+    new = w_lf[:, None]*lo + (1 - w_lf[:, None])*lfil + hf
+    out = colors.copy()
+    out[band] = np.clip(np.exp(new), 0, 1)
+    step = (lo - lfil) @ np.array([.2126, .7152, .0722])
+    ok = (do >= min_density) & (dfl >= min_density)
+    return out, dict(status='applied', method='two-sided two-band surface composite (LF wide, HF own side)',
+                     lf_sigma_m=lf_sigma, lf_width_m=lf_width, hf='own side', band_texels=int(len(band)),
+                     observed_changed=int((ob & (w_lf < 1)).sum()), fill_changed=int((~ob & (w_lf > 0)).sum()),
+                     lf_step_lum_median=float(np.median(step[ok])) if ok.any() else 0.,
+                     lf_step_lum_p90_abs=float(np.percentile(np.abs(step[ok]), 90)) if ok.any() else 0.)

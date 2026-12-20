@@ -942,6 +942,18 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         accum = lifted*weight[:,None]
         if _os.environ.get('VHUMAN_BAKE_DEBUG'):
             np.savez(_os.path.join(_os.environ['VHUMAN_BAKE_DEBUG'], 'lift.npz'), lifted=lifted, weight=weight, measured=measured)
+    closed = np.zeros(len(measured), bool); mask_clean_report = None
+    if skin_prior is not None and _os.environ.get('VHUMAN_FILL_CLEAN', '1') != '0':
+        # Observed-mask clean-up (mh-texsource.md "Observed -> fill compositing", 2026-12-21): drop observed islands
+        # < 2 mm^2, mark unobserved holes < 3 mm^2 as interior (still filled, but no border transition around them).
+        from .skin_prior import clean_observed_mask
+        before = measured.copy()
+        measured, closed, mask_clean_report = clean_observed_mask(
+            neutral_points, measured, normals=neutral_normals,
+            majority_sigma=float(_os.environ.get('VHUMAN_FILL_MAJORITY_MM', '1.5'))*1e-3, hole_m2=float(_os.environ.get('VHUMAN_FILL_HOLE_MM2', '3'))*1e-6,
+            island_m2=float(_os.environ.get('VHUMAN_FILL_ISLAND_MM2', '2'))*1e-6)
+        dropped = before & ~measured
+        weight = np.where(dropped, 0., weight); accum[dropped] = 0.
     if not measured.any():
         raise ValueError('no visible skin texels; check camera and winding')
     color = np.zeros((res,res,3), float)
@@ -956,7 +968,10 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
                                   accum/np.maximum(weight[:,None],1e-9),np.clip(weight,0,1),measured,neutral_points,neutral_normals,
                                   ridge=float(os.environ.get('VHUMAN_SKIN_PRIOR_RIDGE','16')),
                                   hf_detail=float(os.environ.get('VHUMAN_SKIN_PRIOR_HF','1')),
-                                  hf_mean_sigma=float(os.environ.get('VHUMAN_SKIN_PRIOR_HF_MEAN_SIGMA','0')))
+                                  hf_mean_sigma=float(os.environ.get('VHUMAN_SKIN_PRIOR_HF_MEAN_SIGMA','0')),
+                                  global_match=float(os.environ.get('VHUMAN_FILL_GLOBAL','1')))
+        if mask_clean_report is not None:
+            completion_report = dict(completion_report, mask_clean=mask_clean_report)
     else:
         completed,completion_confidence,completion_report=harmonic_atlas(neutral_points,neutral_normals,
                                   accum/np.maximum(weight[:,None],1e-9),measured,yy,xx,res)
@@ -981,6 +996,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     stage_prefeather = completed.copy()
     completed,seam_report=feather(neutral_points,neutral_normals,completed,np.clip(weight,0,1))
     stage_feather = completed.copy()
+    fill_blend = skin_prior is not None and _os.environ.get('VHUMAN_FILL_BLEND', '1') != '0'
     if skin_prior is not None and _os.environ.get('VHUMAN_FILL_LF', '1') != '0':
         # Border LF match (mh-texsource.md, 2026-12-20): fade the fill's low frequencies to the observed side over 6 mm.
         from .skin_prior import match_border_lf
@@ -998,10 +1014,19 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         completed, detail_report = synthesize_detail(neutral_points, neutral_normals, completed, measured, np.clip(weight, 0, 1), tgt,
                                                      gain=float(_os.environ.get('VHUMAN_FILL_DETAIL', '1')))
         completion_report = dict(completion_report, fill_detail=detail_report)
+    if fill_blend:
+        # Two-sided two-band observed/fill composite (mh-texsource.md "Observed -> fill compositing", 2026-12-21);
+        # on top of the fill-side match_border_lf (VHUMAN_FILL_BLEND=0: that alone). After detail so the fill carries HF.
+        from .skin_prior import blend_observed_fill
+        tgt = ~measured if ear_report is None else ~measured & (ear_dist > .013)
+        completed, blend_report = blend_observed_fill(neutral_points, neutral_normals, completed, measured, closed & tgt, tgt,
+                                                      lf_sigma=float(_os.environ.get('VHUMAN_FILL_BLEND_SIGMA', '.003')),
+                                                      lf_width=float(_os.environ.get('VHUMAN_FILL_BLEND_WIDTH', '.006')))
+        completion_report = dict(completion_report, fill_blend=blend_report)
     color[yy,xx] = completed
     if _os.environ.get('VHUMAN_BAKE_DEBUG'):
         np.savez_compressed(_os.path.join(_os.environ['VHUMAN_BAKE_DEBUG'], 'complete.npz'), yy=yy, xx=xx, res=res,
-                            measured=measured, measured_raw=measured_raw, weight=np.clip(weight, 0, 1), completed=completed,
+                            measured=measured, measured_raw=measured_raw, weight=np.clip(weight, 0, 1), completed=completed, closed=closed,
                             stage_prior=stage_prior, stage_prefeather=stage_prefeather, stage_feather=stage_feather, stage_lf=stage_lf,
                             points=neutral_points)
     observed = np.zeros((res,res), bool)

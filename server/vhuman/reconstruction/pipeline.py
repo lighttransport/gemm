@@ -116,7 +116,7 @@ def _view_ipd(view, labels, confidence):
 
 
 def foreign_boundary_mask(rgb, labels, confidence, ipd, *, guard_ipd=MASK_GUARD_IPD, band_ipd=MASK_BAND_IPD,
-                          ref_sigma_ipd=MASK_REF_SIGMA_IPD, dark_l=MASK_DARK_L, chroma=MASK_CHROMA):
+                          ref_sigma_ipd=MASK_REF_SIGMA_IPD, dark_l=MASK_DARK_L, chroma=MASK_CHROMA, strands=True):
     """Hair/clothing bleed exclusion in image space (2026-12-20 in-the-wild test, mh-texsource.md).
 
     The parser's hair/clothing edge sits on the outermost dark strands, so skin within ~.1 IPD of it is still
@@ -125,8 +125,10 @@ def foreign_boundary_mask(rgb, labels, confidence, ipd, *, guard_ipd=MASK_GUARD_
     1. hard guard: everything within guard_ipd of a foreign label (necklace, clothes, hair, hat);
     2. colour band: pixels within band_ipd are kept only when they match the local skin reference
        (normalised Gaussian of skin/neck pixels beyond the band): L* not darker than dark_l and a*b* within
-       chroma. Brows, eyes, nose, mouth and lips are never excluded here. Excluded texels get the prior.
+       chroma. Brows, eyes, nose, mouth and lips are never excluded here. Excluded texels get the prior;
+    3. strands: loose hair strands on the skin near the hair label (hair_strand_mask; VHUMAN_MASK_STRANDS=0 off).
     Returns (bool mask, report)."""
+    import os
     import cv2
     from scipy.ndimage import distance_transform_edt, gaussian_filter, binary_opening, binary_dilation
     labels, confidence = np.asarray(labels), np.asarray(confidence)
@@ -159,11 +161,108 @@ def foreign_boundary_mask(rgb, labels, confidence, ipd, *, guard_ipd=MASK_GUARD_
     outlier = binary_opening(outlier, iterations=1)
     outlier = binary_dilation(outlier, iterations=1) & near
     excluded = (hard | outlier) & ~protected
-    return excluded, dict(status='applied', ipd_px=round(float(ipd), 1), guard_px=round(guard, 1), band_px=round(band, 1),
+    strand_rep = None
+    if strands and os.environ.get('VHUMAN_MASK_STRANDS', '1') != '0':
+        smask, strand_rep = hair_strand_mask(rgb, labels, confidence, ipd)
+        excluded |= smask
+    return excluded, dict(strands=strand_rep, status='applied', ipd_px=round(float(ipd), 1), guard_px=round(guard, 1), band_px=round(band, 1),
                           guard_pixels=int((hard & ~protected).sum()), band_pixels=int(near.sum()),
                           colour_rejected=int((outlier & ~protected).sum()),
                           rule=f'foreign labels {list(MASK_FOREIGN_LABELS)} + {guard_ipd} IPD guard; within {band_ipd} IPD keep only '
                                f'L* >= ref-{dark_l:g} and |a*b* - ref| <= {chroma:g} (ref: skin beyond the band, sigma {ref_sigma_ipd} IPD)')
+
+
+STRAND_NEAR_IPD = .3        # strand candidates only within this of the hair/hat label, x IPD
+STRAND_SIGMAS_IPD = (.006, .010, .016)   # Hessian scales, x IPD (~1-2.7 px at IPD 170)
+STRAND_CONTRAST = .06       # scale-normalised valley depth in log luminance (~6 %), minus the step-edge gradient
+STRAND_MIN_LEN_IPD = .06    # component length (sqrt(12 x major variance)), x IPD
+STRAND_MIN_ELONG = 3.5      # major/minor axis ratio
+STRAND_HAIR_T = .3          # colour position on the skin->hair Lab axis (0 skin, 1 hair)
+STRAND_FLOW_AGREE = 0.      # cos(2 x angle) between strand and local hair flow (0 = within 45 deg)
+STRAND_PROTECT_IPD = dict(features=.03, eyes=.12, mouth=.2, nose=.1)   # never-strand zones around parser features
+
+
+def hair_strand_mask(rgb, labels, confidence, ipd, *, near_ipd=STRAND_NEAR_IPD, sigmas_ipd=STRAND_SIGMAS_IPD,
+                     contrast=STRAND_CONTRAST, min_len_ipd=STRAND_MIN_LEN_IPD, min_elong=STRAND_MIN_ELONG,
+                     hair_t=STRAND_HAIR_T, min_agree=STRAND_FLOW_AGREE, protect=STRAND_PROTECT_IPD,
+                     flow_ipd=.06, attach_ipd=.06, min_coh=.25, lo_frac=.5, debug=False):
+    """Loose hair strands on the skin that the parser's hair label misses (2026-12-21, mh-texsource.md).
+
+    1. multi-scale dark-valley filter on log luminance: scale-normalised largest Hessian eigenvalue, minus blobs
+       (both eigenvalues > 0) and minus the first-derivative magnitude (shadow terminators/hair outline are steps);
+    2. candidates: valley > contrast, parser skin/neck, within near_ipd of hair/hat, colour at least hair_t of the
+       way from the skin median to the hair median along the Lab skin->hair axis, outside protected zones
+       (brows/eyes/nose/mouth/lips + per-feature margins: eyelid creases, crow's-feet roots, nasolabial/lip lines);
+    3. connected components kept when long (>= min_len_ipd) and elongated (>= min_elong) and their direction agrees
+       with the hair flow next to them (ridge-orientation tensor of the hair label, normalised convolution; crow's
+       feet and forehead wrinkles run across it) -- where the flow is incoherent, only components touching the
+       hair label within attach_ipd count;
+    4. hysteresis along the strand through half-contrast ridge pixels, dilated by ~1.5 sigma of the strand.
+    Returns (bool mask, report)."""
+    import cv2
+    from scipy.ndimage import distance_transform_edt, gaussian_filter, label as cclabel, binary_dilation
+    labels, conf = np.asarray(labels), np.asarray(confidence)
+    hair = np.isin(labels, (17, 18)) & (conf >= .5)
+    prot = np.isin(labels, MASK_PROTECTED_LABELS) & (conf >= .5)
+    skin = np.isin(labels, [1, 14]) & (conf >= .5)
+    onto = np.isin(labels, (1, 7, 8, 14)) & (conf >= .5)   # strands also cross the ears
+    H, W = labels.shape
+    if hair.sum() < 100 or ipd < 8:
+        e = np.zeros((H, W), bool)
+        return (e, dict(status='skipped'), dict(resp=e*0., cand=e, protz=e)) if debug else (e, dict(status='skipped'))
+    dist = distance_transform_edt(~hair)
+    lab = cv2.cvtColor(np.asarray(rgb, np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32); lab[..., 0] *= 100/255; lab[..., 1:] -= 128
+    L = np.log(((np.asarray(rgb, np.float32)/255)**2.2) @ np.array([.2126, .7152, .0722], np.float32) + .01)
+    resp = np.zeros((H, W), np.float32); ori = np.zeros((H, W), np.float32); sig = np.zeros((H, W), np.float32)
+    for sr in sigmas_ipd:
+        s = max(sr*ipd, .8)
+        Lxx = gaussian_filter(L, s, order=(0, 2)); Lyy = gaussian_filter(L, s, order=(2, 0)); Lxy = gaussian_filter(L, s, order=(1, 1))
+        tr = (Lxx+Lyy)/2; dd = np.sqrt(((Lxx-Lyy)/2)**2+Lxy**2); l1, l2 = tr+dd, tr-dd
+        r = s*s*np.where(l1 > 0, l1-np.maximum(l2, 0)-.5*np.abs(np.minimum(l2, 0)), 0)
+        r = np.maximum(r - s*np.hypot(gaussian_filter(L, s, order=(0, 1)), gaussian_filter(L, s, order=(1, 0))), 0)
+        better = r > resp
+        resp = np.where(better, r, resp); sig = np.where(better, s, sig)
+        ori = np.where(better, .5*np.arctan2(2*Lxy, Lxx-Lyy), ori)
+    band = skin & (dist > .16*ipd) & (dist < .6*ipd)
+    sref = np.median(lab[band if band.sum() > 200 else skin], 0) if skin.any() else lab.reshape(-1, 3).mean(0)
+    core = hair & (distance_transform_edt(hair) > 3)
+    hmean = np.median(lab[core if core.sum() > 500 else hair], 0)
+    v = hmean-sref
+    t = gaussian_filter(((lab-sref) @ v)/max(float(v @ v), 1e-6), max(.004*ipd, .7))
+    sf = max(flow_ipd*ipd, 2.)
+    hw = hair*resp; den = gaussian_filter(hw, sf)+1e-9
+    fx = gaussian_filter(hw*np.cos(2*ori), sf)/den; fy = gaussian_filter(hw*np.sin(2*ori), sf)/den
+    coh = np.hypot(fx, fy); fx, fy = fx/np.maximum(coh, 1e-9), fy/np.maximum(coh, 1e-9)
+    protz = binary_dilation(prot, iterations=max(int(round(protect['features']*ipd)), 1))
+    for ids, key in (((4, 5), 'eyes'), ((11, 12, 13), 'mouth'), ((10,), 'nose')):
+        f = np.isin(labels, ids) & (conf >= .5)
+        if f.any():
+            protz |= distance_transform_edt(~f) <= protect[key]*ipd
+    cand_lo = (resp > contrast*lo_frac) & onto & ~hair & (dist <= near_ipd*ipd) & (t > hair_t) & ~protz
+    cand = cand_lo & (resp > contrast) & skin   # seeds on skin; ears only extend a strand (helix folds)
+    cc, n = cclabel(cand, structure=np.ones((3, 3)))
+    strands = np.zeros((H, W), bool); nlong = 0; keep = np.zeros(1, bool)
+    if n:
+        ys, xs = np.nonzero(cc); ids = cc[ys, xs]
+        cnt = np.maximum(np.bincount(ids, minlength=n+1).astype(float), 1)
+        mx = np.bincount(ids, xs, n+1)/cnt; my = np.bincount(ids, ys, n+1)/cnt
+        dx, dy = xs-mx[ids], ys-my[ids]
+        sxx = np.bincount(ids, dx*dx, n+1)/cnt; syy = np.bincount(ids, dy*dy, n+1)/cnt; sxy = np.bincount(ids, dx*dy, n+1)/cnt
+        tr = (sxx+syy)/2; dd = np.sqrt(((sxx-syy)/2)**2+sxy**2); e1 = tr+dd; e2 = np.maximum(tr-dd, .08)
+        long_ = (np.sqrt(12*e1) >= min_len_ipd*ipd) & (np.sqrt(e1/e2) >= min_elong)
+        agree = np.bincount(ids, np.cos(2*ori[ys, xs])*fx[ys, xs]+np.sin(2*ori[ys, xs])*fy[ys, xs], n+1)/cnt
+        chh = np.bincount(ids, coh[ys, xs], n+1)/cnt
+        dmin = np.full(n+1, np.inf); np.minimum.at(dmin, ids, dist[ys, xs])
+        attached = dmin <= attach_ipd*ipd
+        keep = long_ & np.where(chh >= min_coh, agree >= min_agree, attached); keep[0] = False
+        nlong = int(long_[1:].sum()); strands = keep[cc]
+        if strands.any():
+            lc, _ = cclabel(cand_lo | strands, structure=np.ones((3, 3)))
+            strands = np.isin(lc, np.unique(lc[strands]))
+    w = max(int(np.ceil(np.percentile(sig[strands], 75)*1.5)), 1) if strands.any() else 1
+    mask = binary_dilation(strands, iterations=w) & ~hair & ~prot
+    rep = dict(status='applied', candidates=int(n), long=nlong, strands=int(keep.sum()), pixels=int(mask.sum()), dilate_px=w)
+    return (mask, rep, dict(resp=resp, cand=cand, protz=protz)) if debug else (mask, rep)
 
 
 def foreign_proximity_mask(labels, confidence, ipd, radius_ipd=EDGE_FOREIGN_IPD):

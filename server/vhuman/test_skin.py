@@ -233,6 +233,29 @@ class BorderFillTests(unittest.TestCase):
         self.assertGreater(added.std(), .2*rep['obs_hf_std'])
         self.assertLess(added.std(), 1.5*rep['obs_hf_std'])
 
+    def test_mask_clean_closes_holes_drops_islands_keeps_regions(self):
+        from .reconstruction.skin_prior import clean_observed_mask
+        m = self.m.copy()
+        hole = (np.abs(self.p[:, 0] - .015) < .0006) & (np.abs(self.p[:, 1] - .03) < .0006)   # ~1.4 mm^2 hole
+        island = (np.abs(self.p[:, 0] - .045) < .0005) & (np.abs(self.p[:, 1] - .03) < .0005)  # ~1 mm^2 island
+        m[hole] = False; m[island] = True
+        out, closed, rep = clean_observed_mask(self.p, m, normals=self.n)
+        self.assertTrue(closed[hole].all())
+        self.assertFalse(out[island].any())
+        self.assertFalse((closed & out).any())
+        np.testing.assert_array_equal(out[self.p[:, 0] < .028], m[self.p[:, 0] < .028])            # large regions kept
+        self.assertFalse(out[self.p[:, 0] > .032].any() or closed[self.p[:, 0] > .032].any())
+
+    def test_two_sided_blend_keeps_far_observed_and_meets_at_border(self):
+        from .reconstruction.skin_prior import blend_observed_fill
+        out, rep = blend_observed_fill(self.p, self.n, self.c, self.m, np.zeros(len(self.p), bool), ~self.m)
+        self.assertEqual(rep['status'], 'applied')
+        far = self.p[:, 0] < .023
+        np.testing.assert_array_equal(out[far], self.c[far])
+        lo = np.log(out[(self.p[:, 0] > .0292) & self.m, 0]).mean(); lf = np.log(out[(self.p[:, 0] < .0308) & ~self.m, 0]).mean()
+        self.assertLess(abs(lo - lf), .25*abs(np.log(.45/.30)))
+        np.testing.assert_allclose(out[self.p[:, 0] > .037], self.c[self.p[:, 0] > .037])
+
 
 if __name__ == "__main__":
     unittest.main()
