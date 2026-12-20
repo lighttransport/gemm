@@ -97,13 +97,84 @@ def direct_seed(image, out, model, *, threads=4):
 SKIN_PRIOR_BG_GUARD_PX = 3   # parser background/clothes/hair removal plus this guard band, with a texture prior
 
 
-def background_exclusions(views, out, guard=SKIN_PRIOR_BG_GUARD_PX):
+MASK_FOREIGN_LABELS = (15, 16, 17, 18)   # necklace, clothes, hair, hat (face_parsing.LABELS)
+MASK_PROTECTED_LABELS = (2, 3, 4, 5, 10, 11, 12, 13)   # brows, eyes, nose, mouth, lips: never guarded or colour-tested
+MASK_GUARD_IPD = .06    # hard guard around hair/clothing, x IPD (~9 px at IPD 150)
+MASK_BAND_IPD = .16     # colour test band around hair/clothing, x IPD (~24 px)
+MASK_REF_SIGMA_IPD = .2 # local skin reference: normalised Gaussian over skin beyond the band
+MASK_DARK_L = 9.        # band pixel rejected when CIELAB L* is this far below the local skin reference
+MASK_CHROMA = 11.       # ... or its a*b* differs from the local reference by more than this
+
+
+def _view_ipd(view, labels, confidence):
+    """Inter-pupil distance in source px from the view's eye anchors, else from the parser skin area."""
+    a = view.get('anchors') or {}
+    if 'eye_right' in a and 'eye_left' in a:
+        return float(np.linalg.norm(np.subtract(a['eye_right']['xy'], a['eye_left']['xy'])))
+    return .45*float(np.sqrt((np.isin(labels, [1, 10]) & (confidence >= .5)).sum()))
+
+
+def foreign_boundary_mask(rgb, labels, confidence, ipd, *, guard_ipd=MASK_GUARD_IPD, band_ipd=MASK_BAND_IPD,
+                          ref_sigma_ipd=MASK_REF_SIGMA_IPD, dark_l=MASK_DARK_L, chroma=MASK_CHROMA):
+    """Hair/clothing bleed exclusion in image space (2026-12-20 in-the-wild test, mh-texsource.md).
+
+    The parser's hair/clothing edge sits on the outermost dark strands, so skin within ~.1 IPD of it is still
+    shaded by fine hair and the hair's own shadow (median 10-35 % darker than the face on salda/filippetti),
+    and necklace/hoodie/scarf colours spill a few px past their label. Distance-based, scaled by the IPD:
+    1. hard guard: everything within guard_ipd of a foreign label (necklace, clothes, hair, hat);
+    2. colour band: pixels within band_ipd are kept only when they match the local skin reference
+       (normalised Gaussian of skin/neck pixels beyond the band): L* not darker than dark_l and a*b* within
+       chroma. Brows, eyes, nose, mouth and lips are never excluded here. Excluded texels get the prior.
+    Returns (bool mask, report)."""
+    import cv2
+    from scipy.ndimage import distance_transform_edt, gaussian_filter, binary_opening, binary_dilation
+    labels, confidence = np.asarray(labels), np.asarray(confidence)
+    foreign = np.isin(labels, MASK_FOREIGN_LABELS) & (confidence >= .5)
+    protected = np.isin(labels, MASK_PROTECTED_LABELS) & (confidence >= .5)
+    if not foreign.any() or ipd < 8:
+        return np.zeros(labels.shape, bool), dict(status='skipped', ipd_px=float(ipd))
+    dist = distance_transform_edt(~foreign)
+    guard, band = guard_ipd*ipd, band_ipd*ipd
+    hard = (dist <= guard) & ~foreign
+    lab = cv2.cvtColor(np.asarray(rgb, np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)
+    lab[..., 0] *= 100/255; lab[..., 1:] -= 128
+    skin = np.isin(labels, [1, 14]) & (confidence >= .5) & (dist > band)
+    # local reference at quarter resolution (smooth by construction)
+    s = 4
+    w = cv2.resize(skin.astype(np.float32), None, fx=1/s, fy=1/s, interpolation=cv2.INTER_AREA)
+    sig = max(ref_sigma_ipd*ipd/s, 1.)
+    den = gaussian_filter(w, sig)
+    ref = []
+    for c in range(3):
+        num = gaussian_filter(cv2.resize(lab[..., c]*skin, None, fx=1/s, fy=1/s, interpolation=cv2.INTER_AREA), sig)
+        ref.append(cv2.resize(num/np.maximum(den, 1e-6), labels.shape[::-1], interpolation=cv2.INTER_LINEAR))
+    ref = np.stack(ref, -1)
+    known = cv2.resize(den, labels.shape[::-1], interpolation=cv2.INTER_LINEAR) > .02
+    near = (dist > guard) & (dist <= band) & ~foreign & known
+    dl = lab[..., 0]-ref[..., 0]
+    dc = np.hypot(lab[..., 1]-ref[..., 1], lab[..., 2]-ref[..., 2])
+    outlier = near & ((dl < -dark_l) | (dc > chroma))
+    # single-pixel noise (pores, freckles) is not bleed; bleed is connected to the foreign edge
+    outlier = binary_opening(outlier, iterations=1)
+    outlier = binary_dilation(outlier, iterations=1) & near
+    excluded = (hard | outlier) & ~protected
+    return excluded, dict(status='applied', ipd_px=round(float(ipd), 1), guard_px=round(guard, 1), band_px=round(band, 1),
+                          guard_pixels=int((hard & ~protected).sum()), band_pixels=int(near.sum()),
+                          colour_rejected=int((outlier & ~protected).sum()),
+                          rule=f'foreign labels {list(MASK_FOREIGN_LABELS)} + {guard_ipd} IPD guard; within {band_ipd} IPD keep only '
+                               f'L* >= ref-{dark_l:g} and |a*b* - ref| <= {chroma:g} (ref: skin beyond the band, sigma {ref_sigma_ipd} IPD)')
+
+
+def background_exclusions(views, out, guard=SKIN_PRIOR_BG_GUARD_PX, foreign_boundary=True):
     """Remove the photo background (face parser) from the skin bake so backdrop pixels at the head's
-    outline are refilled by the texture prior instead of baked in as grey or white patches."""
+    outline are refilled by the texture prior instead of baked in as grey or white patches.
+    foreign_boundary: also drop the hair/clothing bleed band (foreign_boundary_mask); VHUMAN_MASK_BOUNDARY=0 off."""
+    import os
     from PIL import Image
     from scipy.ndimage import binary_dilation
     from ..face_parsing import FaceParser
     from .occlusion import skin_bake_mask
+    foreign_boundary = foreign_boundary and os.environ.get('VHUMAN_MASK_BOUNDARY', '1') != '0'
     result = []
     with FaceParser() as parser:
         for i, view in enumerate(views):
@@ -111,11 +182,15 @@ def background_exclusions(views, out, guard=SKIN_PRIOR_BG_GUARD_PX):
             labels, confidence = parser.predict(rgb)
             excluded = skin_bake_mask(labels, confidence)
             excluded |= binary_dilation(np.isin(labels, [0, 16, 17, 18]) & (confidence >= .5), iterations=guard)
+            report = None
+            if foreign_boundary:
+                extra, report = foreign_boundary_mask(rgb, labels, confidence, _view_ipd(view, labels, confidence))
+                excluded |= extra
             if view.get('exclusion_mask_path'):
                 excluded |= np.asarray(Image.open(view['exclusion_mask_path']).convert('L')) > 0
             path = Path(out)/f'background_exclusion_{i}.png'
             Image.fromarray(excluded.astype(np.uint8)*255).save(path)
-            result.append(dict(view, exclusion_mask_path=str(path)))
+            result.append(dict(view, exclusion_mask_path=str(path), **({'foreign_boundary': report} if report else {})))
     return result
 
 

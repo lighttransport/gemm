@@ -563,3 +563,44 @@ class TestEarBand(unittest.TestCase):
         self.assertGreater(rep['filled'], 0)
         sat = (out[grey].max(1)-out[grey].min(1))/out[grey].max(1)
         self.assertGreater(float(sat.min()), .3)
+
+
+class TestForeignBoundaryMask(unittest.TestCase):
+    """Hair/clothing bleed band (pipeline.foreign_boundary_mask) and the rim gate (materials.gate_edge)."""
+
+    def test_band_drops_dark_hair_shadow_keeps_skin_and_brows(self):
+        from .reconstruction.pipeline import foreign_boundary_mask
+        h = w = 200
+        labels = np.ones((h, w), np.int64); labels[:40] = 17          # hair on top
+        labels[120:130, 60:140] = 2                                    # a brow
+        conf = np.ones((h, w))
+        rgb = np.full((h, w, 3), (200, 150, 120), np.uint8)
+        rgb[:40] = 30
+        rgb[40:52] = (120, 90, 70)                                     # hair shadow just below the parser edge
+        rgb[120:130, 60:140] = 60                                      # dark brow
+        ex, rep = foreign_boundary_mask(rgb, labels, conf, ipd=100.)
+        self.assertEqual(rep['status'], 'applied')
+        self.assertTrue(ex[40:52, 20:180].mean() > .95)                # guard (6 px) + dark band
+        self.assertFalse(ex[80:110].any())                             # skin beyond the band untouched
+        self.assertFalse(ex[120:130, 60:140].any())                    # brows protected
+        self.assertFalse(ex[:40].any())                                # the hair itself is excluded elsewhere
+
+    def test_no_foreign_labels_is_a_no_op(self):
+        from .reconstruction.pipeline import foreign_boundary_mask
+        ex, rep = foreign_boundary_mask(np.zeros((32, 32, 3), np.uint8), np.ones((32, 32), int), np.ones((32, 32)), 20.)
+        self.assertFalse(ex.any()); self.assertEqual(rep['status'], 'skipped')
+
+    def test_gate_edge_drops_dark_rim_only(self):
+        from .reconstruction.materials import gate_edge
+        res = 64
+        yy, xx = np.mgrid[:res, :res]; yy, xx = yy.ravel(), xx.ravel()
+        points = np.stack([xx*.001, yy*.001, np.zeros_like(xx, float)], 1)
+        measured = yy < 40                                             # observed lower part, unobserved above
+        fused = np.full((len(yy), 3), .4)
+        fused[(yy >= 38) & (yy < 40)] = .2                             # dark rim (hairline)
+        fused[(yy == 20) & (xx == 30)] = .1                            # interior dark pore: not a rim
+        out, rep = gate_edge(fused, measured, points, edge_m=.003, uv=(yy, xx, res))
+        self.assertFalse(out[(yy >= 38) & (yy < 40)].any())
+        self.assertTrue(out[(yy == 20) & (xx == 30)].all())
+        self.assertTrue(out[(yy < 30) & (yy > 5) & (xx > 5) & (xx < 58)].all())
+        self.assertGreater(rep['dark'], 0)

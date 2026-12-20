@@ -77,13 +77,17 @@ def flat_residual_lift(albedo, flat_rgb, conf, points, yy, xx, res, *, sigma_m=.
                      lift_p99=float(np.exp(np.percentile(lift[ok], 99))))
 
 
-def estimate_sh9(rgb, normals, confidence, *, highlight_reject=True):
+def estimate_sh9(rgb, normals, confidence, *, highlight_reject=True, fit_mask=None):
     """Second-order, per-channel log-irradiance fit (9 SH terms per channel, ridge on the non-constant
     terms) with optional specular-highlight rejection. Same gauge as ``estimate``: the median visible
-    irradiance of each channel is 1, so only spatial shading is removed, not the overall colour."""
+    irradiance of each channel is 1, so only spatial shading is removed, not the overall colour.
+    fit_mask: optional bool (N,) restricting the texels the SH fit and gauge use (e.g. not lifted by the relight guide);
+    ignored when it leaves fewer than 512 texels."""
     lin = srgb_to_linear(np.asarray(rgb)/255.)
     n = np.asarray(normals, float)
     keep = (confidence > .5) & (lin.mean(-1) > .025) & (lin.max(-1) < .9)
+    if fit_mask is not None and (keep & fit_mask).sum() >= 512:
+        keep &= fit_mask
     if highlight_reject and keep.sum() >= 64:
         lum = lin.mean(-1); sat = (lin.max(-1)-lin.min(-1))/np.maximum(lin.max(-1), 1e-4)
         highlight = (lum > np.percentile(lum[keep], 97)) & (sat < np.median(sat[keep])*.7)
@@ -256,15 +260,24 @@ def _lab(linear):
     return cv2.cvtColor(srgb[None], cv2.COLOR_RGB2LAB)[0]
 
 
-def gate_skin(fused, weight, measured, points, *, sat_ratio=.45, min_weight=.35, dilate_m=.002, dark_ratio=.25):
+def gate_skin(fused, weight, measured, points, *, sat_ratio=.45, min_weight=.35, dilate_m=.002, dark_ratio=.25,
+              edge_m=.004, edge=None, uv=None):
     """Whole-surface counterpart of gate_ear_band's saturation test: drop photographed texels much less saturated
     than the face (clothing straps, backdrop or grey hair remnants at outlines). Lips, brows and ears keep their own
     rules (lips are more saturated; brows are excluded by the parser). A texel is dropped when its saturation is
     < sat_ratio x the face median and its weight < min_weight, or < .7 x sat_ratio x face median at any weight; the
     dropped set grows by dilate_m so the blended rim of a strap goes too. Texels darker than dark_ratio x the face's
     median luminance are dropped too (black clothing or hair at the neck/hairline; 2026-12-20 in-the-wild test): the
-    saturation test exempts near-black texels."""
+    saturation test exempts near-black texels. edge_m > 0 then applies gate_edge (rim darker/tinted than inner skin;
+    VHUMAN_EDGE_GATE=0 off)."""
+    import os
     from scipy.spatial import cKDTree
+    if os.environ.get('VHUMAN_EDGE_GATE', '1') == '0':
+        edge_m = 0
+    edge = dict(edge or {})
+    for key, name in (('dark_ratio', 'VHUMAN_EDGE_DARK'), ('chroma', 'VHUMAN_EDGE_CHROMA')):
+        if os.environ.get(name):
+            edge[key] = float(os.environ[name])
     lin = np.clip(fused, 0, None)
     sat = (lin.max(1)-lin.min(1))/np.maximum(lin.max(1), 1e-4)
     if measured.sum() < 100:
@@ -280,8 +293,75 @@ def gate_skin(fused, weight, measured, points, *, sat_ratio=.45, min_weight=.35,
         d, _ = tree.query(points[measured], distance_upper_bound=dilate_m)
         grown[np.flatnonzero(measured)[np.isfinite(d)]] = True
     out = measured & ~grown
-    return out, dict(rule=f'sat < {sat_ratio} x face (weight < {min_weight}) or < {.7*sat_ratio:.3f} x face, or luminance < {dark_ratio} x face; grown {dilate_m*1e3:.0f} mm', dark_seeds=int(dark.sum()),
-                     face_saturation=face, seeds=int(bad.sum()), rejected=int((measured & grown).sum()))
+    report = dict(rule=f'sat < {sat_ratio} x face (weight < {min_weight}) or < {.7*sat_ratio:.3f} x face, or luminance < {dark_ratio} x face; grown {dilate_m*1e3:.0f} mm', dark_seeds=int(dark.sum()),
+                  face_saturation=face, seeds=int(bad.sum()), rejected=int((measured & grown).sum()))
+    if edge_m > 0:
+        out, report['edge'] = gate_edge(fused, out, points, edge_m=edge_m, uv=uv, **(edge or {}))
+    return out, report
+
+
+def gate_edge(fused, measured, points, *, edge_m=.004, dark_ratio=.82, chroma=.12, k=48, ref_radius=.012, dilate_m=.001,
+              uv=None, hole_frac=.01):
+    """Drop texels on the rim of the observed region that are darker or differently tinted than the observed skin just
+    inside it (2026-12-20 in-the-wild test, mh-texsource.md): along the hairline the skin is shaded by hair the mesh does
+    not have (fine strands, the hair's own shadow) and next to collars/necklaces it carries their spill, so the rim baked
+    as a dashed dark/coloured line against the brighter prior fill. A rim texel (within edge_m of an unobserved texel) is
+    compared with the median of up to k observed texels between edge_m and 3 edge_m from the rim, within ref_radius: it is
+    dropped when its luminance is < dark_ratio x that reference or its log-chromaticity differs by > chroma; the dropped
+    set grows by dilate_m. The prior completion refills them. uv=(yy, xx, res): unobserved UV components smaller than
+    hole_frac of the covered texels (eyes, mouth, nostrils, parser-excluded brows) are not a rim, so lids, lips and
+    brows keep their photographed colour; texels within edge_m of the atlas island border (the mesh's open neck cut,
+    UV seams) count as rim."""
+    from scipy.spatial import cKDTree
+    if measured.sum() < 100 or measured.all():
+        return measured, dict(rejected=0)
+    lin = np.clip(np.asarray(fused, float), 1e-4, None)
+    lum = lin@np.array([.2126, .7152, .0722])
+    chrom = np.log(lin/lum[:, None])
+    ids = np.flatnonzero(measured)
+    outside = ~measured
+    if uv is not None:
+        from scipy.ndimage import label as _label
+        yy, xx, res = uv
+        grid = np.zeros((res, res), bool); grid[yy[outside], xx[outside]] = True
+        comp, _ = _label(grid, structure=np.ones((3, 3)))
+        sizes = np.bincount(comp.ravel()); c = comp[yy, xx]
+        outside &= sizes[c] >= hole_frac*len(measured)
+    if not outside.any():
+        return measured, dict(rejected=0)
+    rim_d, _ = cKDTree(points[outside]).query(points[ids], distance_upper_bound=3*edge_m)
+    if uv is not None:
+        # the mesh's open boundary (neck cut) is a rim too: there the texels see the chest, collar or necklace
+        from scipy.ndimage import distance_transform_edt as _edt
+        cov = np.zeros((res, res), bool); cov[yy, xx] = True
+        grid = np.full((res, res, 3), np.nan); grid[yy, xx] = points
+        texel_m = float(np.nanmedian(np.linalg.norm(grid[:, 1:]-grid[:, :-1], axis=-1)))
+        open_d = _edt(cov)[yy[ids], xx[ids]]*texel_m
+        rim_d = np.minimum(rim_d, open_d)
+    rim = ids[rim_d < edge_m]
+    inner = ids[(rim_d >= edge_m) & (rim_d < 3*edge_m)]
+    if not len(rim) or len(inner) < k:
+        return measured, dict(rejected=0, rim=int(len(rim)))
+    d, j = cKDTree(points[inner]).query(points[rim], k=k, distance_upper_bound=ref_radius)
+    ok = np.isfinite(d)
+    jj = np.where(ok, j, 0)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)   # rim texels with no inner neighbour: has=False below
+        ref_l = np.nanmedian(np.where(ok, lum[inner][jj], np.nan), 1)
+        ref_c = np.stack([np.nanmedian(np.where(ok, chrom[inner][jj, c], np.nan), 1) for c in range(3)], 1)
+    has = ok.sum(1) >= 8
+    dark = has & (lum[rim] < dark_ratio*ref_l)
+    tint = has & (np.linalg.norm(chrom[rim]-ref_c, axis=1) > chroma)
+    bad = rim[dark | tint]
+    out = measured.copy()
+    if len(bad):
+        out[bad] = False
+        if dilate_m > 0:
+            g, _ = cKDTree(points[bad]).query(points[ids], distance_upper_bound=dilate_m)
+            out[ids[np.isfinite(g)]] = False
+    return out, dict(rule=f'rim {edge_m*1e3:g} mm: luminance < {dark_ratio} x inner skin or |log chroma - inner| > {chroma}; grown {dilate_m*1e3:g} mm',
+                     rim=int(len(rim)), dark=int(dark.sum()), tint=int(tint.sum()), rejected=int((measured & ~out).sum()))
 
 
 def lift_shadows(fused, weight, measured, prior, yy, xx, res, points, *, sigma_m=.004, threshold=.08, max_lift=.9, ridge=16., apply=None,
@@ -714,7 +794,14 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
             rgb, light, highlight = estimate_sh9_prior(sampled, n, conf, skin_prior, yy, xx, res)
             conf = conf*~highlight
         elif delight == 'sh9':
-            rgb, light, highlight = estimate_sh9(sampled, n, conf)
+            guide_fit = None
+            if view.get('flat_gain_path') and _os.environ.get('VHUMAN_GUIDE_SH', 'all') == 'exclude':
+                # opt-in: fit the light only on texels the relight guide left (nearly) unlifted
+                gmap = np.load(view['flat_gain_path'])
+                guide_fit = gmap[np.clip(iy, 0, h-1), np.clip(ix, 0, w-1)] < float(_os.environ.get('VHUMAN_GUIDE_SH_GAIN', '1.1'))
+            rgb, light, highlight = estimate_sh9(sampled, n, conf, fit_mask=guide_fit)
+            if guide_fit is not None:
+                light = dict(light, guide_fit='SH fitted on texels with guide gain < threshold')
             conf = conf*~highlight          # highlight texels are refilled by completion, not baked
         else:
             rgb, light = estimate(sampled, n, conf)
@@ -792,7 +879,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     skin_gate_report = shadow_report = None
     if skin_prior is not None and skin_gate:
         before = measured.copy()
-        measured, skin_gate_report = gate_skin(accum/np.maximum(weight[:,None],1e-9), weight, measured, neutral_points)
+        measured, skin_gate_report = gate_skin(accum/np.maximum(weight[:,None],1e-9), weight, measured, neutral_points, uv=(yy, xx, res))
         dropped = before & ~measured
         weight = np.where(dropped, 0., weight); accum[dropped] = 0.
     if skin_prior is not None and shadow_lift:

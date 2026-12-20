@@ -19,7 +19,22 @@ from .reference import linear_to_srgb, srgb_to_linear
 LUMA = np.array([.2126, .7152, .0722], np.float32)
 
 
-def flat_gain(photo, flat, mask, *, sigma_frac=.012, max_gain=2.5, floor=1., edge_frac=None, neck_only=True, neck_width=.7):
+def guided_log_ratio(guide, r, mask, sigma, eps, *, guide_sigma=None):
+    """Edge-aware version of the smooth log-ratio r: a guided filter (He et al.) with the photo's log luminance as guide,
+    Gaussian windows (sigma, px) restricted to mask. Where a hard cast-shadow edge dominates the window variance (>> eps,
+    log units^2) the output follows the photo's step instead of the blurred ramp of r; in flat or finely textured
+    windows a -> 0 and r is kept. guide_sigma pre-blurs the guide to keep pores/stubble out of the gain."""
+    from scipy.ndimage import gaussian_filter
+    g = guide if not guide_sigma else masked_blur(guide[..., None], mask, guide_sigma)[..., 0]
+    mean = lambda x: masked_blur(x[..., None], mask, sigma)[..., 0]
+    mg, mr = mean(g), mean(r)
+    a = (mean(g*r) - mg*mr)/(mean(g*g) - mg*mg + eps)
+    b = mr - a*mg
+    return mean(a)*g + mean(b)
+
+
+def flat_gain(photo, flat, mask, *, sigma_frac=.012, max_gain=2.5, floor=1., edge_frac=None, neck_only=True, neck_width=.7,
+              guided_eps=None):
     """Per-pixel luminance gain (H,W) from photo/flat uint8 RGB, restricted to mask (H,W bool).
 
     edge_frac: the log-gain ramps from 0 at the mask's outer boundary (holes filled, so eyes/mouth do not count) to
@@ -38,6 +53,11 @@ def flat_gain(photo, flat, mask, *, sigma_frac=.012, max_gain=2.5, floor=1., edg
     lo = masked_blur(np.log(np.maximum(yo, 1e-4))[..., None], mask, sigma)[..., 0]
     lf = masked_blur(np.log(np.maximum(yf, 1e-4))[..., None], mask, sigma)[..., 0]
     r = lf - lo
+    if guided_eps is None:
+        guided_eps = float(os.environ.get('VHUMAN_FLAT_GUIDED_EPS', '0'))
+    if guided_eps > 0:
+        # opt-in: hard cast-shadow edges (the blurred ratio leaves a dark rim inside and a bright halo outside them)
+        r = guided_log_ratio(np.log(np.maximum(yo, 1e-4)), r, mask, sigma, guided_eps, guide_sigma=.25*sigma)
     r -= np.median(r[mask]) if mask.any() else 0.
     g = np.log(np.clip(np.exp(r), floor, max_gain))
     if edge_frac > 0:
@@ -110,7 +130,9 @@ RELIGHT_SCRIPT = REPO/'rdna4/qimg/qimg_edit_torchfree.py'
 RELIGHT_PYTHON = REPO/'tmp/longcat-native-venv/bin/python'
 STUDIO_LORA = '/mnt/nvme02/models/loras-extra/studio-delight/QIE-2511-Studio-DeLight-5000.safetensors'
 # 2026-12-19 (mh-texsource.md, t25): albedo LPIPS front/40/90 .045/.047/.041 -> .034/.040/.039 on 5 held-out subjects
-MAX_GAIN = 2.5
+# 2026-12-20 (mh-texsource.md, "Where the guide's gain went"): 2.5 -> 4. The cap, not SH, was the loss: a hard shadow plus the
+# capture's own side falloff needs 3-4x; bench synthetic shadow albedo LPIPS front .0392 -> .0332, clean .0301 -> .0302
+MAX_GAIN = 4.
 
 
 def available():
@@ -134,11 +156,15 @@ def relight(images, outs, *, steps=20, timeout=3600):
     subprocess.run(cmd, check=True, env=env, cwd=REPO, timeout=timeout)
 
 
-def guide_views(views, out, *, indices=(0,), max_gain=MAX_GAIN):
+def guide_views(views, out, *, indices=(0,), max_gain=None):
     """Lift cast shadows in the bake views (front by default) with the relight guide. Returns (views, report).
-    Falls back to the unchanged views when the torch-free runner is missing or fails."""
+    Falls back to the unchanged views when the torch-free runner is missing or fails.
+    max_gain: lift cap (default MAX_GAIN, env VHUMAN_FLAT_MAX_GAIN)."""
+    import os
     from pathlib import Path
     from PIL import Image
+    if max_gain is None:
+        max_gain = float(os.environ.get('VHUMAN_FLAT_MAX_GAIN', MAX_GAIN))
     out = Path(out); report = dict(status='skipped', engine='qwen-image-edit-2511 gguf-q4 torch-free + studio delight lora',
                                    max_gain=max_gain, use='low-frequency luminance ratio, lift only')
     idx = [i for i in indices if i < len(views)]
@@ -169,6 +195,7 @@ def guide_views(views, out, *, indices=(0,), max_gain=MAX_GAIN):
         guided, gain = apply_flat_guide(photo, fimg, keep, max_gain=max_gain, wb=wb)
         path = out/f'flat_guided_{i}.png'; Image.fromarray(guided).save(path)
         v['image_path'] = str(path)
+        gpath = out/f'flat_gain_{i}.npy'; np.save(gpath, gain.astype(np.float32)); v['flat_gain_path'] = str(gpath)
         # names relative to the reconstruction folder (out is a staging folder renamed on success)
         report.setdefault('views', []).append(dict(view=i, relight=flat.name, guided=path.name,
                                                    gain_p50=float(np.median(gain[keep])), gain_p99=float(np.percentile(gain[keep], 99))))

@@ -67,6 +67,28 @@ class FlatGuideTest(unittest.TestCase):
         wb = white_balance(self.flat, apply_wb(self.flat, [3., 1., .3]), self.mask, deadband=0, max_log=.35)
         self.assertLess(np.abs(np.log(wb)).max(), .45)
 
+    def test_guided_edge_less_halo(self):
+        photo = self.flat.astype(np.float32)
+        photo[:, 84:] *= .35**(1/2.2)                     # hard shadow edge, x.35 linear, needs > 2.5 gain
+        photo = photo.astype(np.uint8)
+        kw = dict(max_gain=4., sigma_frac=.05)
+        blur = flat_gain(photo, self.flat, self.mask, guided_eps=0, **kw)
+        edge = flat_gain(photo, self.flat, self.mask, guided_eps=.02, **kw)
+        self.assertLess(edge[:, 78:83].mean(), blur[:, 78:83].mean()-.05)   # less halo on the lit side of the edge
+        self.assertGreater(blur[:, 110:].mean(), 2.6)                        # above the old 2.5 cap
+
+    def test_sh9_fit_mask(self):
+        from server.vhuman.reconstruction.materials import estimate_sh9
+        rng = np.random.default_rng(1)
+        n = rng.normal(size=(4000, 3)); n /= np.linalg.norm(n, axis=1, keepdims=True); n[:, 2] = abs(n[:, 2])
+        rgb = np.full((4000, 3), 140.)
+        rgb[:2000] *= .5                                      # half the texels darkened (a shadow SH cannot represent)
+        conf = np.ones(4000)
+        a_all, *_ = estimate_sh9(rgb, n, conf)
+        a_fit, *_ = estimate_sh9(rgb, n, conf, fit_mask=np.arange(4000) >= 2000)
+        self.assertLess(np.ptp(a_fit[2000:].mean(0)), np.ptp(a_all[2000:].mean(0)) + 1e-3)
+        self.assertLess(np.abs(a_fit[2000:]-a_fit[2000:].mean(0)).max(), .02)   # unshadowed half: no spurious shading
+
 
 if __name__ == '__main__':
     unittest.main()
