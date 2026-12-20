@@ -83,6 +83,14 @@ class ReconstructionTests(unittest.TestCase):
             path=Path(d)/'mask.png';Image.fromarray(np.uint8(tid>=0)*255).save(path)
             row=prepare(p,tri,camera,dict(size=[64,64],silhouette_mask_path=str(path)))
             self.assertLess(np.mean(abs(residual(p,camera,row))),np.mean(abs(residual(p+[.04,0,0],camera,row))))
+            # Long hair: exclusion covers the whole outline -> dropped and noted, not raised.
+            excl=Path(d)/'excl.png';Image.fromarray(np.full((64,64),255,np.uint8)).save(excl)
+            view=dict(size=[64,64],silhouette_mask_path=str(path),exclusion_mask_path=str(excl))
+            with self.assertRaises(ValueError):prepare(p,tri,camera,view)
+            notes=[]
+            self.assertIsNone(prepare(p,tri,camera,view,notes=notes))
+            self.assertEqual(len(notes),1);self.assertEqual(notes[0]['model_outline_px'],0)
+            self.assertGreater(notes[0]['model_outline_total_px'],0)
 
     def test_evaluation_heldout_and_leakage(self):
         try:
@@ -604,3 +612,23 @@ class TestForeignBoundaryMask(unittest.TestCase):
         self.assertTrue(out[(yy == 20) & (xx == 30)].all())
         self.assertTrue(out[(yy < 30) & (yy > 5) & (xx > 5) & (xx < 58)].all())
         self.assertGreater(rep['dark'], 0)
+
+    def test_gate_edge_foreign_restricts_rim(self):
+        from .reconstruction.materials import gate_edge
+        from .reconstruction.pipeline import foreign_proximity_mask
+        res = 64
+        yy, xx = np.mgrid[:res, :res]; yy, xx = yy.ravel(), xx.ravel()
+        points = np.stack([xx*.001, yy*.001, np.zeros_like(xx, float)], 1)
+        measured = yy < 40
+        fused = np.full((len(yy), 3), .4)
+        rim = (yy >= 38) & (yy < 40)
+        fused[rim] = .2                                                # dark rim along the whole edge
+        foreign = xx < 32                                              # hair adjacent only on the left half
+        out, rep = gate_edge(fused, measured, points, edge_m=.003, uv=(yy, xx, res), foreign=foreign)
+        self.assertFalse(out[rim & (xx < 30)].any())                   # next to hair: dropped
+        self.assertTrue(out[rim & (xx > 34)].all())                    # grazing rim of bare skin: kept
+        self.assertTrue(rep['foreign_restricted'])
+        labels = np.ones((50, 50), int); labels[:5] = 17
+        near = foreign_proximity_mask(labels, np.ones((50, 50)), ipd=40.)   # .35 IPD = 14 px
+        self.assertTrue(near[:19].all()); self.assertFalse(near[20:].any())
+        self.assertFalse(foreign_proximity_mask(np.ones((8, 8), int), np.ones((8, 8)), 40.).any())

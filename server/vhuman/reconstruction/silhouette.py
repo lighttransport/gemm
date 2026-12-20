@@ -8,7 +8,17 @@ from PIL import Image
 from .reference import Camera, rasterize
 
 
-def prepare(vertices, triangles, camera, view):
+MIN_OUTLINE_POINTS = 8
+
+
+def prepare(vertices, triangles, camera, view, notes=None):
+    """Outline distance field for one view, or None when absent.
+
+    When too little outline survives the occlusion (hair/exclusion) mask the
+    term cannot constrain the fit.  With ``notes`` (a list) the view degrades to
+    landmark-only fitting: a record is appended and None returned.  Without it
+    the old ValueError is raised.
+    """
     if not view.get('silhouette_mask_path'):
         return None
     from scipy.ndimage import binary_erosion, binary_fill_holes, distance_transform_edt
@@ -33,8 +43,16 @@ def prepare(vertices, triangles, camera, view):
     yy,xx = yy[selected],xx[selected]
     target_y,target_x = np.nonzero(mask & ~binary_erosion(mask) & allowed)
     chosen = np.linspace(0,len(target_x)-1,min(128,len(target_x))).astype(int)
-    if len(xx)<8 or len(chosen)<8:
-        raise ValueError('silhouette mask has insufficient unoccluded outline')
+    if len(xx)<MIN_OUTLINE_POINTS or len(chosen)<MIN_OUTLINE_POINTS:
+        message='silhouette mask has insufficient unoccluded outline'
+        if notes is None: raise ValueError(message)
+        model_total=int((foreground & ~binary_erosion(foreground) & (tid>=0)).sum())
+        mask_total=int((mask & ~binary_erosion(mask)).sum())
+        notes.append(dict(view=view.get('name') or view.get('id'),reason=message,
+                          model_outline_px=len(xx),model_outline_total_px=model_total,
+                          mask_outline_px=len(target_x),mask_outline_total_px=mask_total,
+                          minimum=MIN_OUTLINE_POINTS,action='silhouette term dropped; landmarks + prior only'))
+        return None
     return dict(triangles=triangles[tid[yy,xx]],barycentric=bary[yy,xx],
                 sdf=(distance_transform_edt(~mask)-distance_transform_edt(mask))/scale,
                 allowed=allowed,scale=scale,

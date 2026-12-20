@@ -393,6 +393,7 @@ def _solve(views,identity,expression,rotations,translation,scale,alignment,offse
         rest_points,rest_joints=points(tensor(beta0),torch.zeros_like(tensor(exp0)),tensor(rot0),tensor(trans0))
         contact_baseline=contact_distances(rest_points,rest_joints,tensor(rot0),rot_align,contact)
     silhouettes=[]
+    silhouette_dropped=[]  # views whose outline is mostly hidden (long hair)
     for view,c in zip(views,cams):
         silhouettes.append(None)
     silhouette_evaluate=None
@@ -454,7 +455,7 @@ def _solve(views,identity,expression,rotations,translation,scale,alignment,offse
                 depth=np.full(len(names),np.inf);depth[inside]=zbuffer[uv[inside,1],uv[inside,0]]
                 visibility[i]=inside&(z>0)&((~np.isfinite(depth))|(z<=depth+.004))
                 if view.get('silhouette_mask_path'):
-                    silhouettes[i]=prepare(surface[i],model.data['triangles'],cams[i],view)
+                    silhouettes[i]=prepare(surface[i],model.data['triangles'],cams[i],view,notes=silhouette_dropped)
         visibility_cache=visibility
         stage_training=training*visibility
         if (stage_training>0).sum()<4: break
@@ -636,7 +637,7 @@ def _solve(views,identity,expression,rotations,translation,scale,alignment,offse
     after=landmark_metrics(projected,target,weights,held,region)
     report=dict(solver=SOLVER,coordinate_convention='fixed_camera_posed_surfaces_v2',backend='cpu',device='cpu',
                 identity_frozen=not bool(identity_modes),identity_sha256=hashlib.sha256(beta_best.tobytes()).hexdigest(),
-                before=before,after=after,stages=history,quality_gate=any(row['accepted'] for row in history),
+                before=before,after=after,stages=history,silhouette_dropped=silhouette_dropped,quality_gate=any(row['accepted'] for row in history),
                 region_tolerance_px=region_tolerance_px,acceptance_rules=dict(clear_gain=CLEAR_GAIN,region_tolerance_ipd=REGION_TOLERANCE_IPD),
                 expression_rank=([r for r in history if r['accepted']][-1]['expression_rank'] if any(r['accepted'] for r in history) else 0),expression_dim=E,
                 inferred_attachment_weight=.15,identity_trust_scale_mm=2.,identity_trust_weight=.2,

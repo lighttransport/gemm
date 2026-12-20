@@ -104,6 +104,7 @@ MASK_BAND_IPD = .16     # colour test band around hair/clothing, x IPD (~24 px)
 MASK_REF_SIGMA_IPD = .2 # local skin reference: normalised Gaussian over skin beyond the band
 MASK_DARK_L = 9.        # band pixel rejected when CIELAB L* is this far below the local skin reference
 MASK_CHROMA = 11.       # ... or its a*b* differs from the local reference by more than this
+EDGE_FOREIGN_IPD = .35  # materials.gate_edge only gates rims projecting within this of hair/hat/clothes/necklace, x IPD
 
 
 def _view_ipd(view, labels, confidence):
@@ -165,6 +166,17 @@ def foreign_boundary_mask(rgb, labels, confidence, ipd, *, guard_ipd=MASK_GUARD_
                                f'L* >= ref-{dark_l:g} and |a*b* - ref| <= {chroma:g} (ref: skin beyond the band, sigma {ref_sigma_ipd} IPD)')
 
 
+def foreign_proximity_mask(labels, confidence, ipd, radius_ipd=EDGE_FOREIGN_IPD):
+    """Pixels within radius_ipd x IPD of a foreign label (necklace, clothes, hair, hat; incl. the label itself). Saved per
+    view as foreign_mask_path; the bake samples it so materials.gate_edge only gates observed-region rims that border
+    hair/clothing (grazing rims of bald heads and the bare neck cut keep their photographed skin)."""
+    from scipy.ndimage import distance_transform_edt
+    foreign = np.isin(np.asarray(labels), MASK_FOREIGN_LABELS) & (np.asarray(confidence) >= .5)
+    if not foreign.any():
+        return foreign
+    return distance_transform_edt(~foreign) <= radius_ipd*max(float(ipd), 8.)
+
+
 def background_exclusions(views, out, guard=SKIN_PRIOR_BG_GUARD_PX, foreign_boundary=True):
     """Remove the photo background (face parser) from the skin bake so backdrop pixels at the head's
     outline are refilled by the texture prior instead of baked in as grey or white patches.
@@ -190,7 +202,9 @@ def background_exclusions(views, out, guard=SKIN_PRIOR_BG_GUARD_PX, foreign_boun
                 excluded |= np.asarray(Image.open(view['exclusion_mask_path']).convert('L')) > 0
             path = Path(out)/f'background_exclusion_{i}.png'
             Image.fromarray(excluded.astype(np.uint8)*255).save(path)
-            result.append(dict(view, exclusion_mask_path=str(path), **({'foreign_boundary': report} if report else {})))
+            fpath = Path(out)/f'foreign_near_{i}.png'
+            Image.fromarray(foreign_proximity_mask(labels, confidence, _view_ipd(view, labels, confidence)).astype(np.uint8)*255).save(fpath)
+            result.append(dict(view, exclusion_mask_path=str(path), foreign_mask_path=str(fpath), **({'foreign_boundary': report} if report else {})))
     return result
 
 

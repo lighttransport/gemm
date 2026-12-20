@@ -196,6 +196,7 @@ def guide_views(views, out, *, indices=(0,), max_gain=None):
         path = out/f'flat_guided_{i}.png'; Image.fromarray(guided).save(path)
         v['image_path'] = str(path)
         gpath = out/f'flat_gain_{i}.npy'; np.save(gpath, gain.astype(np.float32)); v['flat_gain_path'] = str(gpath)
+        v['flat_max_gain'] = max_gain   # materials.gate_skin judges texels whose gain hit the cap as unguided
         # names relative to the reconstruction folder (out is a staging folder renamed on success)
         report.setdefault('views', []).append(dict(view=i, relight=flat.name, guided=path.name,
                                                    gain_p50=float(np.median(gain[keep])), gain_p99=float(np.percentile(gain[keep], 99))))

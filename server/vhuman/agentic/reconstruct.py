@@ -4,6 +4,7 @@ import fcntl
 import json
 from pathlib import Path
 import resource
+import sys
 import tempfile
 import time
 
@@ -59,15 +60,30 @@ def geometry(a, out):
     candidate = 'joint' if any(r['accepted'] for r in records) else 'front'
     report = dict(views=records, candidate=candidate)
     try:
-        refinement = json.loads((out/'reconstruction'/candidate/'manifest.json').read_text())['geometry'].get('gnm_refinement') or {}
+        geometry_report = json.loads((out/'reconstruction'/candidate/'manifest.json').read_text())['geometry']
     except (OSError, KeyError, ValueError):
-        refinement = {}
+        geometry_report = {}
+    refinement = geometry_report.get('gnm_refinement') or {}
+    warnings = []
+    # Long hair hiding the face outline: the silhouette term was dropped and
+    # the fit relied on landmarks + the GMR prior (fitting/gnm_fit record it).
+    dropped = (geometry_report.get('silhouette_dropped') or []) + (refinement.get('silhouette_dropped') or [])
+    if dropped:
+        report['silhouette_dropped'] = dropped
+        worst = min(dropped, key=lambda d: min(d['model_outline_px'], d['mask_outline_px']))
+        warnings.append('face outline mostly occluded (hair/exclusion mask): silhouette term dropped in '
+                        f'{len(dropped)} fit stage(s) (unoccluded outline px: photo mask {worst["mask_outline_px"]}/'
+                        f'{worst["mask_outline_total_px"]}, model {worst["model_outline_px"]}/{worst["model_outline_total_px"]}, '
+                        f'minimum {worst["minimum"]}); geometry from landmarks + prior only')
+        print('WARNING: '+warnings[-1], file=sys.stderr, flush=True)
     if refinement:
         report['gnm_refinement'] = dict(quality_gate=refinement.get('quality_gate'), fallback=refinement.get('fallback'),
                                         before=refinement.get('before'), after=refinement.get('after'),
                                         stages=[dict(s.get('acceptance') or {}, accepted=s.get('accepted')) for s in refinement.get('stages', [])])
         if refinement.get('warning'):
-            report['warnings'] = [refinement['warning']]
+            warnings.append(refinement['warning'])
+    if warnings:
+        report['warnings'] = warnings
     return report
 
 

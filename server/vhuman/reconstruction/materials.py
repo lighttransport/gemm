@@ -261,7 +261,7 @@ def _lab(linear):
 
 
 def gate_skin(fused, weight, measured, points, *, sat_ratio=.45, min_weight=.35, dilate_m=.002, dark_ratio=.25,
-              edge_m=.004, edge=None, uv=None):
+              edge_m=.004, edge=None, uv=None, foreign=None, guide=None, guide_cap_frac=.9, guide_lifted_ratio=.5):
     """Whole-surface counterpart of gate_ear_band's saturation test: drop photographed texels much less saturated
     than the face (clothing straps, backdrop or grey hair remnants at outlines). Lips, brows and ears keep their own
     rules (lips are more saturated; brows are excluded by the parser). A texel is dropped when its saturation is
@@ -269,7 +269,13 @@ def gate_skin(fused, weight, measured, points, *, sat_ratio=.45, min_weight=.35,
     dropped set grows by dilate_m so the blended rim of a strap goes too. Texels darker than dark_ratio x the face's
     median luminance are dropped too (black clothing or hair at the neck/hairline; 2026-12-20 in-the-wild test): the
     saturation test exempts near-black texels. edge_m > 0 then applies gate_edge (rim darker/tinted than inner skin;
-    VHUMAN_EDGE_GATE=0 off)."""
+    VHUMAN_EDGE_GATE=0 off; foreign: per-texel bool restricting it to rims next to hair/clothing, see gate_edge).
+    guide: dict(gain=(N,) texel gain of the relight shadow guide, cap=its max_gain) when the photo was lifted by
+    flat_guide. The dark rule is then also evaluated on the unguided value (fused/gain): a texel dark before the lift is
+    dropped (prior refill, as without the guide) when the guide's gain hit guide_cap_frac x cap (the shadow needed more
+    than the cap) or its lifted luminance is still < guide_lifted_ratio x the face median (the blurred gain under-lifts
+    a hard shadow edge: dark rim). Texels the guide lifted fully are kept. 2026-12-20, mh-texsource.md "Guide vs gate"
+    (VHUMAN_GUIDE_GATE=0 off)."""
     import os
     from scipy.spatial import cKDTree
     if os.environ.get('VHUMAN_EDGE_GATE', '1') == '0':
@@ -286,6 +292,15 @@ def gate_skin(fused, weight, measured, points, *, sat_ratio=.45, min_weight=.35,
     bad = measured & (((sat < sat_ratio*face) & (weight < min_weight)) | (sat < .7*sat_ratio*face)) & (lin.max(1) > .02)
     lum = lin@np.array([.2126, .7152, .0722])
     dark = measured & (lum < dark_ratio*float(np.median(lum[measured]))) if dark_ratio > 0 else np.zeros_like(measured)
+    guide_dark = np.zeros_like(measured)
+    if guide is not None and dark_ratio > 0 and os.environ.get('VHUMAN_GUIDE_GATE', '1') != '0':
+        g = np.maximum(np.asarray(guide['gain'], float), 1.)
+        lum_u = lum/g
+        cap_frac = float(os.environ.get('VHUMAN_GUIDE_GATE_CAP', guide_cap_frac))
+        lifted = float(os.environ.get('VHUMAN_GUIDE_GATE_LIFTED', guide_lifted_ratio))
+        dark_u = measured & (lum_u < dark_ratio*float(np.median(lum_u[measured])))
+        guide_dark = dark_u & ~dark & ((g >= cap_frac*float(guide['cap'])) | (lum < lifted*float(np.median(lum[measured]))))
+        dark = dark | guide_dark
     bad |= dark
     grown = bad.copy()
     if bad.any() and dilate_m > 0:
@@ -293,15 +308,15 @@ def gate_skin(fused, weight, measured, points, *, sat_ratio=.45, min_weight=.35,
         d, _ = tree.query(points[measured], distance_upper_bound=dilate_m)
         grown[np.flatnonzero(measured)[np.isfinite(d)]] = True
     out = measured & ~grown
-    report = dict(rule=f'sat < {sat_ratio} x face (weight < {min_weight}) or < {.7*sat_ratio:.3f} x face, or luminance < {dark_ratio} x face; grown {dilate_m*1e3:.0f} mm', dark_seeds=int(dark.sum()),
+    report = dict(rule=f'sat < {sat_ratio} x face (weight < {min_weight}) or < {.7*sat_ratio:.3f} x face, or luminance < {dark_ratio} x face; grown {dilate_m*1e3:.0f} mm', dark_seeds=int(dark.sum()), guide_dark_seeds=int(guide_dark.sum()),
                   face_saturation=face, seeds=int(bad.sum()), rejected=int((measured & grown).sum()))
     if edge_m > 0:
-        out, report['edge'] = gate_edge(fused, out, points, edge_m=edge_m, uv=uv, **(edge or {}))
+        out, report['edge'] = gate_edge(fused, out, points, edge_m=edge_m, uv=uv, foreign=foreign, **(edge or {}))
     return out, report
 
 
 def gate_edge(fused, measured, points, *, edge_m=.004, dark_ratio=.82, chroma=.12, k=48, ref_radius=.012, dilate_m=.001,
-              uv=None, hole_frac=.01):
+              uv=None, hole_frac=.01, foreign=None):
     """Drop texels on the rim of the observed region that are darker or differently tinted than the observed skin just
     inside it (2026-12-20 in-the-wild test, mh-texsource.md): along the hairline the skin is shaded by hair the mesh does
     not have (fine strands, the hair's own shadow) and next to collars/necklaces it carries their spill, so the rim baked
@@ -311,7 +326,11 @@ def gate_edge(fused, measured, points, *, edge_m=.004, dark_ratio=.82, chroma=.1
     set grows by dilate_m. The prior completion refills them. uv=(yy, xx, res): unobserved UV components smaller than
     hole_frac of the covered texels (eyes, mouth, nostrils, parser-excluded brows) are not a rim, so lids, lips and
     brows keep their photographed colour; texels within edge_m of the atlas island border (the mesh's open neck cut,
-    UV seams) count as rim."""
+    UV seams) count as rim.
+    foreign: optional per-texel bool (bake: texel projects, in a view that sees it, within pipeline.EDGE_FOREIGN_IPD of a
+    hair/hat/clothes/necklace label). When given, only rim texels flagged foreign are tested, so the grazing rim of a
+    bald head and a neck cut above bare skin keep their photographed colour (MH bench: the ungated rim cost ~1 % LPIPS);
+    the neck cut is gated only where clothing/necklace is adjacent in the photo."""
     from scipy.spatial import cKDTree
     if measured.sum() < 100 or measured.all():
         return measured, dict(rejected=0)
@@ -340,8 +359,11 @@ def gate_edge(fused, measured, points, *, edge_m=.004, dark_ratio=.82, chroma=.1
         rim_d = np.minimum(rim_d, open_d)
     rim = ids[rim_d < edge_m]
     inner = ids[(rim_d >= edge_m) & (rim_d < 3*edge_m)]
+    rim_all = len(rim)
+    if foreign is not None:
+        rim = rim[np.asarray(foreign, bool)[rim]]
     if not len(rim) or len(inner) < k:
-        return measured, dict(rejected=0, rim=int(len(rim)))
+        return measured, dict(rejected=0, rim=int(len(rim)), rim_unrestricted=int(rim_all))
     d, j = cKDTree(points[inner]).query(points[rim], k=k, distance_upper_bound=ref_radius)
     ok = np.isfinite(d)
     jj = np.where(ok, j, 0)
@@ -361,7 +383,7 @@ def gate_edge(fused, measured, points, *, edge_m=.004, dark_ratio=.82, chroma=.1
             g, _ = cKDTree(points[bad]).query(points[ids], distance_upper_bound=dilate_m)
             out[ids[np.isfinite(g)]] = False
     return out, dict(rule=f'rim {edge_m*1e3:g} mm: luminance < {dark_ratio} x inner skin or |log chroma - inner| > {chroma}; grown {dilate_m*1e3:g} mm',
-                     rim=int(len(rim)), dark=int(dark.sum()), tint=int(tint.sum()), rejected=int((measured & ~out).sum()))
+                     rim=int(len(rim)), rim_unrestricted=int(rim_all), foreign_restricted=foreign is not None, dark=int(dark.sum()), tint=int(tint.sum()), rejected=int((measured & ~out).sum()))
 
 
 def lift_shadows(fused, weight, measured, prior, yy, xx, res, points, *, sigma_m=.004, threshold=.08, max_lift=.9, ridge=16., apply=None,
@@ -701,7 +723,9 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     weight = np.zeros(len(p))
     lighting = []
     observations, normals, directions, confidences, albedos = [], [], [], [], []
+    guide_gains, guide_cap = [], None   # per-view texel gain of the relight shadow guide (flat_guide), 1 = unguided
     detail_views = []
+    near_foreign = np.zeros(len(p), bool); have_foreign = False
     for vi, (view, cam) in enumerate(zip(views, cameras)):
         surface = vertices[vi] if vertices.ndim == 3 else vertices
         p = (surface[triangles[t]]*b[..., None]).sum(1)
@@ -732,6 +756,12 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
                 raise ValueError('exclusion mask dimensions mismatch')
         sampled,support=sample_portrait(image,pixels,mask)
         conf = valid*(abs(depth[dy,dx]-z)<.002)*agree*support
+        if view.get('foreign_mask_path'):
+            # gate_edge: texels seen next to hair/clothing in this view (pipeline.foreign_proximity_mask)
+            fm = np.asarray(Image.open(view['foreign_mask_path']).convert('L')) > 0
+            if fm.shape == (h, w):
+                have_foreign = True
+                near_foreign |= valid & (abs(depth[dy,dx]-z) < .002) & (agree > 0) & fm[np.clip(iy, 0, h-1), np.clip(ix, 0, w-1)]
         if background_reject:
             # generated views are opaque: where the model's ear/jaw silhouette misses the generated one, the texel samples the
             # backdrop. Estimate the backdrop from the image border and drop texels whose (slightly dilated) pixel matches it.
@@ -825,6 +855,12 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         observations.append(srgb_to_linear(sampled/255.) / (calibration.get("exposure",1) if calibration else 1))
         normals.append(n);directions.append(viewdir);confidences.append(conf)
         albedos.append(rgb)
+        if view.get('flat_gain_path'):
+            _gm = np.load(view['flat_gain_path'])
+            guide_gains.append(_gm[np.clip(iy, 0, h-1), np.clip(ix, 0, w-1)].astype(float))
+            guide_cap = max(guide_cap or 0., float(view.get('flat_max_gain') or _gm.max()))
+        else:
+            guide_gains.append(np.ones(len(rgb)))
         accum += rgb*conf[:,None]
         weight += conf
         lighting.append(light)
@@ -879,7 +915,13 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     skin_gate_report = shadow_report = None
     if skin_prior is not None and skin_gate:
         before = measured.copy()
-        measured, skin_gate_report = gate_skin(accum/np.maximum(weight[:,None],1e-9), weight, measured, neutral_points, uv=(yy, xx, res))
+        guide = None
+        if guide_cap is not None:
+            # texel gain of the shadow guide, confidence-weighted over the views (the gate also judges the unguided value)
+            cw = np.asarray(confidences)
+            guide = dict(gain=(np.asarray(guide_gains)*cw).sum(0)/np.maximum(cw.sum(0), 1e-9), cap=guide_cap)
+        measured, skin_gate_report = gate_skin(accum/np.maximum(weight[:,None],1e-9), weight, measured, neutral_points, uv=(yy, xx, res),
+                                               foreign=near_foreign if have_foreign else None, guide=guide)
         dropped = before & ~measured
         weight = np.where(dropped, 0., weight); accum[dropped] = 0.
     if skin_prior is not None and shadow_lift:

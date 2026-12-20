@@ -90,5 +90,27 @@ class FlatGuideTest(unittest.TestCase):
         self.assertLess(np.abs(a_fit[2000:]-a_fit[2000:].mean(0)).max(), .02)   # unshadowed half: no spurious shading
 
 
+    def test_gate_skin_judges_capped_guide_texels_unguided(self):
+        # a deep shadow lifted by the guide just past the dark rule but at the cap goes to the prior refill, like without
+        # the guide; a shadow the guide lifted fully (gain below the cap, lifted close to the face) is kept
+        from server.vhuman.reconstruction.materials import gate_skin
+        rng = np.random.default_rng(0)
+        n = 600
+        pts = np.c_[np.arange(n)*.01, np.zeros(n), np.zeros(n)]          # 1 cm apart: no dilation cross-talk
+        skin = np.array([.5, .3, .2])
+        fused = np.tile(skin, (n, 1))*rng.uniform(.9, 1.1, (n, 1))
+        gain = np.ones(n)
+        fused[:50] *= .1*3.6; gain[:50] = 3.6      # capped: unguided .1 x face, lifted .36
+        fused[50:100] *= .1*3.; gain[50:100] = 3.  # under-lifted below .5 x face, gain < cap
+        fused[100:150] *= .8; gain[100:150] = 3.   # unguided .27 (not dark), kept
+        fused[150:200] *= .2*3.; gain[150:200] = 3.  # unguided .2 (dark), lifted .6 at gain < cap: kept
+        measured = np.ones(n, bool); w = np.ones(n)
+        old, _ = gate_skin(fused, w, measured, pts, edge_m=0)
+        new, rep = gate_skin(fused, w, measured, pts, edge_m=0, guide=dict(gain=gain, cap=4.))
+        self.assertTrue(old[:100].all())
+        self.assertFalse(new[:100].any())
+        self.assertTrue(new[100:].all())
+        self.assertEqual(rep['guide_dark_seeds'], 100)
+
 if __name__ == '__main__':
     unittest.main()

@@ -119,7 +119,10 @@ def fit(source, initial, views, *, scale=1., rotation=None, max_modes=24, iterat
     directions = np.column_stack((np.cos(np.linspace(0,2*np.pi,32,endpoint=False)),
                                   np.sin(np.linspace(0,2*np.pi,32,endpoint=False))))
     from .silhouette import prepare
-    silhouettes = [prepare(initial,source.triangles,c,v) for c,v in zip(cams,views)]
+    # Long hair can hide almost all of the outline: drop the term for that view
+    # (landmarks + prior still fit) and report it instead of failing.
+    silhouette_dropped = []
+    silhouettes = [prepare(initial,source.triangles,c,v,notes=silhouette_dropped) for c,v in zip(cams,views)]
     eye_guard = np.linalg.norm(initial,axis=1)<0  # no implicit anatomical guess
     if source.eye_centers is not None:
         # Initial model eye centres have already been transformed to H's origin.
@@ -249,6 +252,7 @@ def fit(source, initial, views, *, scale=1., rotation=None, max_modes=24, iterat
                   anchors=[{a[0]: a[1].tolist() for a in v} for v in anchors], safe_step=factor,
                   correspondence='topology-pinned anatomy with explicit annotation overrides' if anatomical else 'provisional projected nearest vertex',
                   silhouettes=['mask distance field' if s is not None else 'convex support or absent' for s in silhouettes],
+                  silhouette_dropped=silhouette_dropped,
                   converged=bool(solve.success), evaluations=solve.nfev,
                   limitations=['PCA detail only; no inferred pores in geometry',
                                'single-view identity/expression ambiguity',
@@ -430,6 +434,9 @@ def fit_staged(source, initial, views, **kwargs):
         world_rotations.append(Rotation.from_matrix(world_rotation).as_rotvec().tolist())
         world_translations.append((scale*alignment@((np.eye(3)-native_rotation)@native_joint+t)+offset-world_rotation@offset).tolist())
     report = dict(old, **diagnostics)
+    # Keep both fits' dropped-outline records (linear seed + GNM stages).
+    report['silhouette_dropped'] = ([dict(d, fit='linear') for d in old.get('silhouette_dropped') or []]
+                                    + [dict(d, fit='gnm') for d in diagnostics.get('silhouette_dropped') or []])
     report.update(identity_coefficients=fitted['identity'].tolist(),
                   expression_modes=list(range(model.expression_dim)), expression_coefficients=fitted['expression'].tolist(),
                   expression_labels=model.data['expression_names'].tolist(),
