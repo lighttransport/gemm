@@ -66,5 +66,35 @@ class DetailNormalTest(unittest.TestCase):
         np.testing.assert_allclose(np.linalg.norm(n, axis=-1), 1, atol=1e-6)
 
 
+class PoreLayerTest(unittest.TestCase):
+    """Synthetic MetaHuman pore layer (reconstruction/normal_prior.py fit_pores / PoreLayer)."""
+    def test_fit_pores_keeps_band_and_spectrum(self):
+        from server.vhuman.reconstruction.normal_prior import fit_pores
+        rng = np.random.default_rng(0)
+        prior = np.zeros((64, 64, 2), np.float32)
+        maps = []
+        for _ in range(4):
+            n = np.zeros((64, 64, 3), np.float32)
+            n[..., :2] = .05*rng.standard_normal((64, 64, 2))+.2          # white pores + a constant tilt (not a pore)
+            maps.append((n, np.ones((64, 64), bool)))
+        p = fit_pores(maps, prior, band=1.)
+        self.assertLess(abs(p.mean()), 5e-3)                              # low frequency removed
+        rms = np.sqrt((p**2).mean())
+        self.assertGreater(rms, .02); self.assertLess(rms, .05)            # N exemplars / sqrt(N): one exemplar's level
+
+    def test_pore_layer_downsample_and_normal_cap(self):
+        import tempfile
+        from server.vhuman.reconstruction.normal_prior import PoreLayer, to_normal
+        x = np.zeros((8, 8, 2), np.float16); x[::2, ::2, 0] = .2
+        with tempfile.TemporaryDirectory() as d:
+            np.savez(f'{d}/p.npz', pores_xy=x, res=8, band_texels=1., n_exemplars=3)
+            pl = PoreLayer(f'{d}/p.npz')
+            np.testing.assert_allclose(pl.xy(4, gain=2.)[..., 0], .1, atol=1e-3)   # 2x2 area mean .05, x gain 2
+            with self.assertRaises(ValueError):
+                pl.xy(3)
+        n = to_normal(np.array([[2., 0.]]))
+        self.assertAlmostEqual(float(np.linalg.norm(n)), 1., places=5); self.assertGreater(n[0, 2], .3)
+
+
 if __name__ == '__main__':
     unittest.main()

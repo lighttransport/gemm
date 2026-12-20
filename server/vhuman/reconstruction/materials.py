@@ -677,7 +677,7 @@ def magnification_weight(pixels, yy, xx, res, cap):
 def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=512, roughness=.55, f0=.028, spatial_materials=False,
                   protect_front=False, silhouette_guard_px=0., feather_px=0., gain_match=False, front_blend=False, background_reject=False,
                   min_facing=0., magnification_cap=0., skin_prior=None, delight='sh1', ear_points=None,
-                  normal_prior=None, normal_prior_map='detail_xy', normal_prior_gain=1., detail_normal_gain=1., detail_sigma_mm=4., region_materials=False,
+                  normal_prior=None, normal_prior_map='detail_xy', normal_prior_gain=None, normal_pores=None, normal_pores_gain=.5, detail_normal_gain=1., detail_sigma_mm=4., region_materials=False,
                   detail_mode='add', skin_gate=False, shadow_lift=False):
     """Bake the skin basecolor/ORM/specular atlas from the portrait (+ generated) views, fusing per-view delit albedo.
 
@@ -694,7 +694,11 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
       min_facing: ramp a view's weight from 0 at this facing (n.v) to full at min_facing+.2 (grazing pixels mix hair/skin edges);
       magnification_cap: weight 1 up to this many texels per source pixel, 0 at twice that (a few pixels smeared over many texels).
       normal_prior: NormalPrior or path (normal_prior_v1.npz); skin_normal.png gets its normal_prior_map (default detail_xy,
-        the part that transfers to a GNM head) scaled by normal_prior_gain instead of the flat map.
+        the part that transfers to a GNM head) scaled by normal_prior_gain instead of the flat map (None: normal_prior.DETAIL_GAIN
+        1.1 for detail_xy, calibrated on held-out MetaHumans; 1 for other maps).
+      normal_pores: PoreLayer or path (normal_pores_v1.npz), opt-in: adds normal_pores_gain x a synthetic MetaHuman pore
+        layer (spectrum-matched, not the subject's) on every texel, for highlight break-up in renders. It raises the
+        angular error to ground truth, so it is off by default; the cavity prediction treats it as part of the prior.
       region_materials: ORM roughness and specular from the GNM region templates (skin_templates.REGION_TEMPLATE),
         modulated by the predicted cavity as the Cycles quality graph does (rough x (1 + .6 cav), level x (1 - .7 cav));
         F0 = f0 x level/.5. Artist priors, labelled so.
@@ -904,6 +908,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
             spatial=dict(regions=reports,accepted_samples=int(accepted.sum()),
                          method='four UV regions; supplied calibration, held-out light improvement gate')
     measured = weight > .1
+    measured_raw = measured.copy()                                     # before the ear/skin gates (debug dump only)
     ear_report = None
     if skin_prior is not None and ear_points is not None and len(ear_points):
         # Ear band: grazing rim texels carry backdrop/highlight; reject them so the ear fill replaces them.
@@ -955,6 +960,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     else:
         completed,completion_confidence,completion_report=harmonic_atlas(neutral_points,neutral_normals,
                                   accum/np.maximum(weight[:,None],1e-9),measured,yy,xx,res)
+    stage_prior = completed.copy()                                      # debug dump: completion before ear/shadow fill
     if ear_report is not None:
         face = measured & (ear_dist > .02)
         tv = transfer_vectors(neutral, triangles)
@@ -972,8 +978,32 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
                                             robust_scale=float(os.environ.get('VHUMAN_SHADOW_ROBUST_SCALE', '.1')))
         shadow_report = dict(shadow_report, fill_pass=fill_lift)
     from .texture_completion import feather
+    stage_prefeather = completed.copy()
     completed,seam_report=feather(neutral_points,neutral_normals,completed,np.clip(weight,0,1))
+    stage_feather = completed.copy()
+    if skin_prior is not None and _os.environ.get('VHUMAN_FILL_LF', '1') != '0':
+        # Border LF match (mh-texsource.md, 2026-12-20): fade the fill's low frequencies to the observed side over 6 mm.
+        from .skin_prior import match_border_lf
+        tgt = ~measured if ear_report is None else ~measured & (ear_dist > .013)
+        completed, lf_report = match_border_lf(neutral_points, neutral_normals, completed, measured, tgt,
+                                               band=float(_os.environ.get('VHUMAN_FILL_LF_BAND', '.006')))
+        completion_report = dict(completion_report, border_lf=lf_report)
+    stage_lf = completed.copy()
+    detail_report = None
+    if skin_prior is not None and float(_os.environ.get('VHUMAN_FILL_DETAIL', '1')) > 0:
+        # Border detail (mh-texsource.md, 2026-12-20): per-region photographed high-pass on prior-filled texels, after
+        # feather (which would blur it). The ear band keeps fill_ear_band's own detail.
+        from .skin_prior import synthesize_detail
+        tgt = ~measured if ear_report is None else ~measured & (ear_dist > .013)
+        completed, detail_report = synthesize_detail(neutral_points, neutral_normals, completed, measured, np.clip(weight, 0, 1), tgt,
+                                                     gain=float(_os.environ.get('VHUMAN_FILL_DETAIL', '1')))
+        completion_report = dict(completion_report, fill_detail=detail_report)
     color[yy,xx] = completed
+    if _os.environ.get('VHUMAN_BAKE_DEBUG'):
+        np.savez_compressed(_os.path.join(_os.environ['VHUMAN_BAKE_DEBUG'], 'complete.npz'), yy=yy, xx=xx, res=res,
+                            measured=measured, measured_raw=measured_raw, weight=np.clip(weight, 0, 1), completed=completed,
+                            stage_prior=stage_prior, stage_prefeather=stage_prefeather, stage_feather=stage_feather, stage_lf=stage_lf,
+                            points=neutral_points)
     observed = np.zeros((res,res), bool)
     observed[yy[measured],xx[measured]] = True
     # UV gutter padding only. Covered hidden skin was completed in metric space.
@@ -983,15 +1013,27 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     orm = np.tile(np.array([255,round(roughness*255),0],np.uint8),(res,res,1))
     normal = np.tile(np.array([128,128,255],np.uint8),(res,res,1))
     normal_report = dict(status='flat')
+    ref_xy = None             # prior detail (+ pores): the normal written when nothing photographed adds detail
     if normal_prior is not None:
-        from .normal_prior import NormalPrior, encode as encode_normal
+        from .normal_prior import NormalPrior, DETAIL_GAIN
         np_ = normal_prior if isinstance(normal_prior, NormalPrior) else NormalPrior(normal_prior)
-        normal = encode_normal(np_.normal(res, normal_prior_map, normal_prior_gain))
+        if normal_prior_gain is None:
+            normal_prior_gain = DETAIL_GAIN if normal_prior_map == 'detail_xy' else 1.
+        ref_xy = np_.xy(res, normal_prior_map, normal_prior_gain)
         normal_report = dict(status='prior', path=str(np_.path), map=normal_prior_map, gain=float(normal_prior_gain),
                              convention=np_.convention)
+    if normal_pores is not None and normal_pores_gain:
+        from .normal_prior import PoreLayer
+        pl = normal_pores if isinstance(normal_pores, PoreLayer) else PoreLayer(normal_pores)
+        ref_xy = (ref_xy if ref_xy is not None else 0.)+pl.xy(res, normal_pores_gain)
+        normal_report = dict(normal_report, pores=dict(path=str(pl.path), gain=float(normal_pores_gain), band_texels=pl.band,
+                                                       exemplars=pl.n, status='synthetic MetaHuman pores, not measured'))
+    if ref_xy is not None:
+        from .normal_prior import to_normal, encode as encode_normal
+        normal = encode_normal(to_normal(ref_xy))
     if detail_views:
         from . import detail_normal
-        prior_xy = np_.xy(res, normal_prior_map, normal_prior_gain) if normal_prior is not None else np.zeros((res, res, 2))
+        prior_xy = ref_xy if ref_xy is not None else np.zeros((res, res, 2))
         gate = np.zeros((res, res), np.float32); gate[yy, xx] = measured
         num = sum(d[0]*d[1][..., None] for d in detail_views); den = sum(d[1] for d in detail_views)
         dxy = num/np.maximum(den, 1e-6)[..., None]; dw = np.clip(den, 0, 1)*gate
@@ -1008,7 +1050,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         sp = skin_prior if isinstance(skin_prior, SkinPrior) else SkinPrior(skin_prior)
         if sp.cavity_mean is not None and sp.res % res == 0:
             cav_img, cavity_report = predict_cavity(sp, normal, covered, res,
-                                                   prior_xy=np_.xy(res, normal_prior_map, normal_prior_gain) if normal_prior is not None else None)
+                                                   prior_xy=ref_xy)
     if spatial is not None:
         orm[yy,xx,1]=np.uint8(np.clip(local_material[:,0],0,1)*255+.5)
         spec[yy,xx]=np.uint8(np.clip(local_material[:,1]/.04,0,1)*255+.5)

@@ -203,5 +203,36 @@ class SkinTests(unittest.TestCase):
             self.assertEqual(fallback['lips'], [0.,1.05,.4,.16])
 
 
+class BorderFillTests(unittest.TestCase):
+    """reconstruction.skin_prior border LF match + per-region detail (mh-texsource.md "Border detail")."""
+    def setUp(self):
+        g = np.arange(0, .06, .0004)
+        x, y = np.meshgrid(g, g)
+        self.p = np.stack([x.ravel(), y.ravel(), np.zeros(x.size)], 1)
+        self.n = np.tile([0., 0., 1.], (len(self.p), 1))
+        self.m = self.p[:, 0] < .03
+        rng = np.random.default_rng(1)
+        self.c = np.where(self.m[:, None], .30*np.exp(rng.normal(0, .05, (len(self.p), 1))), .45)*np.ones((1, 3))
+
+    def test_lf_match_removes_step_and_keeps_observed(self):
+        from .reconstruction.skin_prior import match_border_lf
+        out, rep = match_border_lf(self.p, self.n, self.c, self.m, ~self.m)
+        self.assertEqual(rep['status'], 'applied')
+        np.testing.assert_array_equal(out[self.m], self.c[self.m])
+        edge = ~self.m & (self.p[:, 0] < .0306)
+        self.assertLess(abs(np.log(out[edge, 0]).mean() - np.log(.30)), .1)
+        far = self.p[:, 0] > .04
+        np.testing.assert_allclose(out[far], self.c[far])
+
+    def test_detail_matches_observed_std(self):
+        from .reconstruction.skin_prior import synthesize_detail
+        out, rep = synthesize_detail(self.p, self.n, self.c, self.m, np.ones(len(self.p)), ~self.m)
+        self.assertEqual(rep['status'], 'applied')
+        np.testing.assert_array_equal(out[self.m], self.c[self.m])
+        added = np.log(out[~self.m, 0]) - np.log(.45)
+        self.assertGreater(added.std(), .2*rep['obs_hf_std'])
+        self.assertLess(added.std(), 1.5*rep['obs_hf_std'])
+
+
 if __name__ == "__main__":
     unittest.main()

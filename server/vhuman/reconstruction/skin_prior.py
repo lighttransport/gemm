@@ -237,3 +237,104 @@ def complete_with_prior(prior, res, yy, xx, fused, weight, measured, points, nor
                   limitations=['prior is the MetaHuman synthesized-albedo distribution, not this subject',
                                'residual completion only corrects low-frequency offsets near observed skin'])
     return completed, confidence, report
+
+
+def synthesize_detail(points, normals, colors, measured, weight, target, *, min_weight=.5, lowpass=.0012, patch=.006,
+                      region_k=2048, gain=1., clip=2.5, seed=0):
+    """Per-region high-frequency detail for prior-filled texels (2026-12-20, mh-texsource.md "Border detail").
+
+    The completion (prior LF + harmonic residual, then texture_completion.feather) is smooth: next to pore-detailed
+    photographed skin it reads as a blurred patch (HF std of filled texels ~.1-.3x the observed side, s1..s6 and
+    wild photos). For every ~`patch` surface cell of `target` texels:
+      1. region statistics: the `region_k` nearest well-observed texels (measured, weight >= min_weight) give the
+         per-channel robust std of the log high-pass (log - Gaussian surface low-pass of radius `lowpass`);
+      2. exemplar: the high-pass of a random texel of that region set is copied with the cell's rigid offset
+         (ear_texture.exemplar_residual, but seeded from the same region instead of the whole face);
+      3. the copied field is scaled to sqrt(max(s_obs^2 - s_fill^2, 0)) per channel, s_fill the detail the fill
+         already has (prior HF modes), and clipped to +-clip x s_obs, so filled texels never exceed observed detail.
+    Returns (colors with detail on target texels, report). Non-target texels are unchanged byte for byte."""
+    from scipy.spatial import cKDTree
+    from .ear_texture import surface_lowpass
+    points = np.asarray(points, float); colors = np.asarray(colors, float)
+    src = np.asarray(measured, bool) & (np.asarray(weight, float) >= min_weight)
+    target = np.asarray(target, bool) & ~np.asarray(measured, bool)
+    if src.sum() < 256 or not target.any():
+        return colors, dict(status='skipped', source_texels=int(src.sum()), target_texels=int(target.sum()))
+    rng = np.random.default_rng(seed)
+    log = np.log(np.maximum(colors, 1e-4))
+    sp = points[src]
+    hp_src = log[src] - surface_lowpass(sp, log[src], lowpass, k=32)
+    hp_src -= np.median(hp_src, 0)
+    tp = points[target]
+    hp_tgt = log[target] - surface_lowpass(tp, log[target], lowpass, k=32)
+    cells = np.floor(tp/patch).astype(np.int64)
+    _, cell_id = np.unique(cells, axis=0, return_inverse=True); cell_id = cell_id.ravel()
+    nc = cell_id.max()+1; cnt = np.bincount(cell_id, minlength=nc)
+    centres = np.stack([np.bincount(cell_id, tp[:, c], nc) for c in range(3)], 1)/np.maximum(cnt[:, None], 1)
+    tree = cKDTree(sp)
+    k = min(region_k, len(sp))
+    _, near = tree.query(centres, k=k)
+    near = near.reshape(nc, -1)
+    s_obs = 1.4826*np.median(np.abs(hp_src[near]), 1)                               # (nc,3) robust region std
+    pick = near[np.arange(nc), rng.integers(0, near.shape[1], nc)]
+    query = sp[pick][cell_id] + (tp - centres[cell_id])
+    d, j = tree.query(query)
+    hp_clip = np.clip(hp_src, -clip*s_obs.max(0), clip*s_obs.max(0))
+    field = hp_clip[j]*(d < patch)[:, None]
+    smooth = surface_lowpass(tp, field, patch*.18, normals=np.asarray(normals, float)[target], k=16)
+    field = field*.6 + smooth*.4                                                      # soften cell borders
+    def cell_std(x):
+        return np.sqrt(np.stack([np.bincount(cell_id, x[:, c]**2, nc) for c in range(3)], 1)/np.maximum(cnt[:, None], 1))
+    s_fill = cell_std(hp_tgt); s_field = cell_std(field)
+    want = np.sqrt(np.maximum(s_obs**2 - s_fill**2, 0))
+    scale = gain*want/np.maximum(s_field, 1e-6)
+    add = np.clip(field*scale[cell_id], -clip*s_obs[cell_id], clip*s_obs[cell_id])
+    out = colors.copy()
+    out[target] = np.clip(np.exp(log[target] + add), 0, 1)
+    return out, dict(status='applied', method='per-region exemplar high-pass (region = nearest observed skin)',
+                     source_texels=int(src.sum()), target_texels=int(target.sum()), cells=int(nc), patch_m=patch,
+                     lowpass_m=lowpass, region_k=k, gain=gain, obs_hf_std=float(np.median(s_obs)),
+                     fill_hf_std_before=float(np.median(s_fill)), added_hf_std=float(np.median(cell_std(add))),
+                     evidence='photographed skin statistics, not observed detail at these texels')
+
+
+def match_border_lf(points, normals, colors, measured, target, *, radius=.003, band=.006, k=256, min_side=.15, max_step=.5):
+    """Low-frequency match of filled texels to the observed side of the observed->filled border (2026-12-20,
+    mh-texsource.md "Border detail"). A gradient-domain blend in metric surface space (crosses UV seams/islands):
+    every target texel within `band` of observed skin gets the log-RGB offset o = LF_obs - LF_fill, both Gaussian
+    (sigma `radius`) means over normal-compatible neighbours of that side, faded to 0 over `band` (smoothstep of the
+    distance to the nearest observed texel). The offset field is itself surface-smoothed so it carries no texel
+    noise. Measured texels are unchanged; |o| <= max_step (log). Returns (colors, report)."""
+    from scipy.spatial import cKDTree
+    from .ear_texture import surface_lowpass
+    points = np.asarray(points, float); normals = np.asarray(normals, float); colors = np.asarray(colors, float)
+    measured = np.asarray(measured, bool)
+    target = np.asarray(target, bool) & ~measured
+    if measured.sum() < 64 or not target.any():
+        return colors, dict(status='skipped')
+    dist, _ = cKDTree(points[measured]).query(points[target])
+    near = np.flatnonzero(target)[dist < band]
+    if not len(near):
+        return colors, dict(status='skipped', reason='no target texel near observed skin')
+    log = np.log(np.maximum(colors, 1e-4))
+    d, j = cKDTree(points).query(points[near], k=min(k, len(points)))
+    g = np.exp(-.5*(d/radius)**2)*((normals[near, None]*normals[j]).sum(-1) > .7)
+    side = measured[j]
+    wo = (g*side).sum(1); wf = (g*~side).sum(1)
+    lo = ((g*side)[..., None]*log[j]).sum(1)/np.maximum(wo, 1e-9)[:, None]
+    lf = ((g*~side)[..., None]*log[j]).sum(1)/np.maximum(wf, 1e-9)[:, None]
+    tot = wo + wf
+    ok = (wo > min_side*tot) & (wf > min_side*tot)
+    off = np.where(ok[:, None], np.clip(lo - lf, -max_step, max_step), 0.)
+    wgt = ok.astype(float)
+    # spread the offset to band texels whose own window saw only one side, and remove texel noise
+    num = surface_lowpass(points[near], off*wgt[:, None], radius, normals=normals[near], k=64)
+    den = surface_lowpass(points[near], wgt[:, None], radius, normals=normals[near], k=64)
+    off = num/np.maximum(den, 1e-3)*(den > 1e-3)
+    t = np.clip(dist[dist < band]/band, 0, 1); fade = 1 - t*t*(3 - 2*t)
+    out = colors.copy()
+    out[near] = np.clip(np.exp(log[near] + fade[:, None]*off), 0, 1)
+    lum = off @ np.array([.2126, .7152, .0722])
+    return out, dict(status='applied', method='surface gradient-domain LF match of fill to observed border', radius_m=radius,
+                     band_m=band, texels=int(len(near)), offset_lum_median=float(np.median(lum[ok])) if ok.any() else 0.,
+                     offset_lum_p90_abs=float(np.percentile(np.abs(lum[ok]), 90)) if ok.any() else 0.)
