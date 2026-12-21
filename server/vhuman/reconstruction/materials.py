@@ -1120,9 +1120,9 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         accum = lifted_rim*weight[:,None]
         shadow_report = dict(shadow_report or {}, rim=rim_report)
     shade_report = None
-    if skin_prior is not None and _os.environ.get('VHUMAN_SHADE_CHROMA', '0') not in ('', '0') and measured.any():
+    if skin_prior is not None and _os.environ.get('VHUMAN_SHADE_CHROMA', '1') not in ('', '0') and measured.any():
         # Orange shade blotches (mh-texsource.md "Orange shade blotches", 2026-12-21): photographed shade keeps its warm
-        # chroma after the luminance lifts. Opt-in VHUMAN_SHADE_CHROMA=1 (value = strength; bench +-40 albedo LPIPS .0301 -> .0305;
+        # chroma after the luminance lifts. Default on, VHUMAN_SHADE_CHROMA=0 off (value = strength); deadband .1 keeps the bench level (front/40/90 .0271/.0303/.0301);
         # _START, _FULL, _MAX, _DEADBAND tune).
         from .skin_prior import SkinPrior
         _sp = skin_prior if isinstance(skin_prior, SkinPrior) else SkinPrior(skin_prior)
@@ -1133,9 +1133,9 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         shaded, shade_report = shade_chroma(fused_now, weight, measured, _sp, yy, xx, res, neutral_points, raw_log_lum,
                                             start=float(_os.environ.get('VHUMAN_SHADE_CHROMA_START', '.05')),
                                             full=float(_os.environ.get('VHUMAN_SHADE_CHROMA_FULL', '.25')),
-                                            strength=float(_os.environ.get('VHUMAN_SHADE_CHROMA', '0')),
+                                            strength=float(_os.environ.get('VHUMAN_SHADE_CHROMA', '1')),
                                             max_chroma=float(_os.environ.get('VHUMAN_SHADE_CHROMA_MAX', '.4')),
-                                            deadband=float(_os.environ.get('VHUMAN_SHADE_CHROMA_DEADBAND', '.06')))
+                                            deadband=float(_os.environ.get('VHUMAN_SHADE_CHROMA_DEADBAND', '.1')))
         accum = shaded*weight[:,None]
         shadow_report = dict(shadow_report or {}, shade_chroma=shade_report)
     obs_lf_report = None
