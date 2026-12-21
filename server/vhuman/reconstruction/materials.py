@@ -797,6 +797,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     lighting = []
     observations, normals, directions, confidences, albedos = [], [], [], [], []
     guide_gains, guide_cap = [], None   # per-view texel gain of the relight shadow guide (flat_guide), 1 = unguided
+    relight_ref = None                  # (delit relight albedo, valid) of the first relit view, for fix_observed_lf
     detail_views = []
     near_foreign = np.zeros(len(p), bool); have_foreign = False
     for vi, (view, cam) in enumerate(zip(views, cameras)):
@@ -928,6 +929,19 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         observations.append(srgb_to_linear(sampled/255.) / (calibration.get("exposure",1) if calibration else 1))
         normals.append(n);directions.append(viewdir);confidences.append(conf)
         albedos.append(rgb)
+        if relight_ref is None and skin_prior is not None and _os.environ.get('VHUMAN_OBS_LF_FIX', '0') == '1':
+            rpath = view.get('relight_path')
+            if not rpath and view.get('flat_gain_path'):
+                cand = _os.path.join(_os.path.dirname(view['flat_gain_path']), f'relight_{vi}.png')
+                rpath = cand if _os.path.isfile(cand) else None
+            if rpath and _os.path.isfile(rpath):
+                rimg = Image.open(rpath).convert('RGBA')
+                if rimg.size != (w, h):
+                    rimg = rimg.resize((w, h), Image.LANCZOS)
+                rs, rsup = sample_portrait(np.asarray(rimg), pixels, mask)
+                rvalid = (conf > .2) & (rsup > .9)
+                # same SH delight as the bake, so only albedo differences remain (the relight keeps soft form shading)
+                relight_ref = (estimate_sh9(rs, n, conf*(rsup > .9))[0], rvalid, _os.path.basename(rpath))
         if view.get('flat_gain_path'):
             _gm = np.load(view['flat_gain_path'])
             guide_gains.append(_gm[np.clip(iy, 0, h-1), np.clip(ix, 0, w-1)].astype(float))
@@ -939,7 +953,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         lighting.append(light)
         if _os.environ.get('VHUMAN_BAKE_DEBUG'):
             np.savez(_os.path.join(_os.environ['VHUMAN_BAKE_DEBUG'], f'view{vi}.npz'), yy=yy, xx=xx, sampled=sampled, albedo=rgb,
-                     conf=conf, agree=agree, normals=n, points=p, neutral_points=neutral_points, res=res)
+                     conf=conf, agree=agree, normals=n, points=p, neutral_points=neutral_points, res=res, pixels=pixels)
     gains = None
     if gain_match and len(albedos) > 1:
         gains = [[1., 1., 1.]]
@@ -1041,6 +1055,29 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         rim_report.pop('lift', None); rim_report.pop('rim_ids', None)
         accum = lifted_rim*weight[:,None]
         shadow_report = dict(shadow_report or {}, rim=rim_report)
+    obs_lf_report = None
+    if relight_ref is not None and measured.any():
+        # Photographed LF blotch fix (mh-texsource.md "Photographed LF blotch fix", 2026-12-21): band-pass log ratio of the
+        # observed albedo to the delit Qwen relight, soft-thresholded, outside lips/brows/eyelids. Before the completion
+        # so the prior fit and the border stages see the corrected skin. Opt-in VHUMAN_OBS_LF_FIX=1 (bench regressed front albedo).
+        from .skin_prior import fix_observed_lf, feature_protect_vertices, _coarse_blur
+        prot = None
+        try:
+            pv = feature_protect_vertices()
+            if len(pv) == len(neutral):
+                prot = (pv[triangles[t]]*b).sum(1)
+                prot = np.clip(2*_coarse_blur(neutral_points, neutral_normals, prot[:, None], np.ones(len(prot)), .004)[0][:, 0], 0, 1)
+        except Exception:
+            prot = None
+        fixed, obs_lf_report = fix_observed_lf(neutral_points, neutral_normals, accum/np.maximum(weight[:,None],1e-9), measured,
+                                               relight_ref[0], relight_ref[1], protect=prot,
+                                               sigma=float(_os.environ.get('VHUMAN_OBS_LF_SIGMA', '.006')),
+                                               trend=float(_os.environ.get('VHUMAN_OBS_LF_TREND', '0')),
+                                               tau=float(_os.environ.get('VHUMAN_OBS_LF_TAU', '.03')),
+                                               max_corr=float(_os.environ.get('VHUMAN_OBS_LF_MAX', '.3')))
+        obs_lf_report = dict(obs_lf_report, reference=relight_ref[2], protect='lips/brows/eyelids' if prot is not None else 'none')
+        if obs_lf_report.get('status') == 'applied':
+            accum = np.where(measured[:, None], fixed*weight[:, None], accum)
     if not measured.any():
         raise ValueError('no visible skin texels; check camera and winding')
     color = np.zeros((res,res,3), float)
@@ -1242,7 +1279,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
                     f0=dict(value=f0,status=reflectance['status']), sss=dict(enabled=False,radii_m=[.0012,.0006,.0003],
                     status='authored profile, not measured anatomy'),
                     normal=normal_report, cavity=cavity_report, region_materials=region_report,
-                    skin_gate=skin_gate_report, shadow_lift=shadow_report,
+                    skin_gate=skin_gate_report, shadow_lift=shadow_report, observed_lf_fix=obs_lf_report,
                     observed_texels=int(observed.sum()),covered_texels=int(covered.sum()),
                     completion=completion_report,seam_cleanup=seam_report,
                     synthetic_inputs=front_report,

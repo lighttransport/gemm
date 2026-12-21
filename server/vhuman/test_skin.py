@@ -280,6 +280,33 @@ class BorderFillTests(unittest.TestCase):
         self.assertLess(abs(lo - lf), .25*abs(np.log(.45/.30)))
         np.testing.assert_allclose(out[self.p[:, 0] > .037], self.c[self.p[:, 0] > .037])
 
+    def test_observed_lf_fix_removes_blotch_keeps_clean_and_protected(self):
+        from .reconstruction.skin_prior import fix_observed_lf
+        p, n = self.p, self.n
+        m = np.ones(len(p), bool)
+        rng = np.random.default_rng(2)
+        hf = np.exp(rng.normal(0, .05, (len(p), 1)))
+        ref = np.tile([.42, .30, .22], (len(p), 1))                       # shadow-free reference: other exposure / tint
+        clean = np.clip(np.array([.5, .33, .25])*hf, 0, 1)
+        out, rep = fix_observed_lf(p, n, clean, m, ref, m)                  # no defect: byte-identical
+        np.testing.assert_array_equal(out, clean)
+        r2 = ((p[:, :2] - [.02, .03])**2).sum(1)
+        f = np.exp(-r2/(2*.008**2))[:, None]
+        blotch = np.exp(.35*f)*np.array([[1.25, 1., .8]])**f
+        bad = np.clip(clean*blotch, 0, 1)
+        prot = (np.abs(p[:, 0] - .045) < .006).astype(float)               # a "lip" strip
+        bad[prot > 0] *= 1.4
+        out, rep = fix_observed_lf(p, n, bad, m, ref, m, protect=prot)
+        self.assertEqual(rep['status'], 'applied')
+        core = r2 < .003**2
+        before = np.abs(np.log(bad[core]/clean[core])).mean(); after = np.abs(np.log(out[core]/clean[core])).mean()
+        self.assertLess(after, .6*before)
+        hp = lambda x: np.log(x[core, 1]) - np.log(x[core, 1]).mean()
+        self.assertGreater(np.corrcoef(hp(out), hp(bad))[0, 1], .9)          # photographed detail kept
+        far = (r2 > .03**2) & (prot == 0) & (np.abs(p[:, 0] - .045) > .02)
+        np.testing.assert_array_equal(out[far], bad[far])
+        np.testing.assert_array_equal(out[prot > 0], bad[prot > 0])         # protected features untouched
+
 
 if __name__ == "__main__":
     unittest.main()

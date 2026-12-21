@@ -489,3 +489,75 @@ def blend_observed_fill(points, normals, colors, measured, closed, target, *, lf
                      observed_changed=int((ob & (w_lf < 1)).sum()), fill_changed=int((~ob & (w_lf > 0)).sum()),
                      lf_step_lum_median=float(np.median(step[ok])) if ok.any() else 0.,
                      lf_step_lum_p90_abs=float(np.percentile(np.abs(step[ok]), 90)) if ok.any() else 0.)
+
+
+def fix_observed_lf(points, normals, colors, measured, ref, ref_valid, *, protect=None, sigma=.006, trend=0., tau=.03,
+                    max_corr=.3, feather=.003, min_density=.3):
+    """Remove low-frequency blotches (residual shading/tint) from photographed texels using a shadow-free reference
+    (2026-12-21, mh-texsource.md "Photographed LF blotch fix"): the flat guide's Qwen relight sampled per texel.
+
+    d = log(colors) - log(ref) per channel over texels both observed and valid in the reference. The relight's own
+    colour/brightness/soft-shading differences are smooth, so they live in the wide trend D_L (surface Gaussian sigma
+    `trend`); a blotch is the band-pass dev = D_s - D_L (D_s: sigma `sigma`, several mm). The correction is the
+    soft-thresholded dev (|dev| - tau, clipped to max_corr in log), negated, surface-smoothed again (sigma `feather`),
+    weighted by the reference density and 1 - protect (feathered region mask for brows/lips/eyes, where feature
+    misalignment between photo and relight would read as a blotch). It is a smooth multiplicative field, so the photo's
+    high-frequency detail is kept; texels with |dev| < tau (no defect) are unchanged byte for byte.
+    Returns (colors, report)."""
+    points = np.asarray(points, float); normals = np.asarray(normals, float); colors = np.asarray(colors, float)
+    measured = np.asarray(measured, bool); ref_valid = np.asarray(ref_valid, bool) & measured
+    if ref_valid.sum() < 256:
+        return colors, dict(status='skipped', reason='no reference texels')
+    sub = np.flatnonzero(measured)
+    lc = np.log(np.maximum(colors[sub], 1e-4)); lr = np.log(np.maximum(np.asarray(ref, float)[sub], 1e-4))
+    w = ref_valid[sub].astype(float)
+    if protect is not None:                 # features do not enter the ratio statistics either
+        w = w*(np.asarray(protect, float)[sub] < .5)
+    d = (lc - lr)*w[:, None]
+    ps, ns = points[sub], normals[sub]
+    ds, dens = _coarse_blur(ps, ns, d, w, sigma)
+    if trend > 0:
+        dl, _ = _coarse_blur(ps, ns, d, w, trend)
+    else:                                   # global gauge: one robust offset (relight exposure / colour)
+        # (mode-seeking: re-take the median over texels whose LF ratio is near it, so a large blotch does not bias it)
+        ok = (w > 0) & (dens > min_density)
+        dl = np.median(ds[ok], 0)
+        for _ in range(4):
+            inl = ok & (np.abs(ds - dl).max(1) < 2*tau)
+            if inl.sum() < 64:
+                break
+            dl = np.median(ds[inl], 0)
+        dl = dl[None]
+    dev = ds - dl
+    mag = np.abs(dev)
+    corr = -np.sign(dev)*np.clip(mag - tau, 0, max_corr)
+    gate = np.clip((dens - min_density)/(1 - min_density), 0, 1)
+    if protect is not None:
+        gate = gate*(1 - np.clip(np.asarray(protect, float)[sub], 0, 1))
+    corr = corr*gate[:, None]
+    if feather > 0 and np.abs(corr).max() > 0:
+        corr, _ = _coarse_blur(ps, ns, corr, np.ones(len(sub)), feather)
+        if protect is not None:
+            corr = corr*(1 - np.clip(np.asarray(protect, float)[sub], 0, 1))[:, None]
+    corr = np.where(np.abs(corr) < 1e-3, 0., corr)
+    out = colors.copy()
+    changed = np.abs(corr).max(1) > 0
+    idx = sub[changed]
+    out[idx] = np.clip(np.exp(lc[changed] + corr[changed]), 0, 1)
+    lum = corr @ np.array([.2126, .7152, .0722])
+    return out, dict(status='applied', method='band-pass log(bake/relight) soft-threshold LF correction', sigma_m=sigma,
+                     trend_m=trend, tau=tau, max_corr=max_corr, texels=int(changed.sum()), observed=int(len(sub)),
+                     corr_lum_p99_abs=float(np.percentile(np.abs(lum), 99)), corr_max_abs=float(np.abs(corr).max()))
+
+
+PROTECT_GROUPS = ('upper_lip', 'lower_lip', 'left_brow_region', 'right_brow_region', 'left_orbital_region', 'right_orbital_region')
+
+
+def feature_protect_vertices(groups=PROTECT_GROUPS):
+    """Per GNM skin_exterior vertex 0/1: identity features (lips, brows, eyelids) that fix_observed_lf must not touch."""
+    from ..rig.gnm_model import GNMModel
+    model = GNMModel(); exterior = model.group('skin_exterior')
+    m = np.zeros(int(exterior.sum()), bool)
+    for g in groups:
+        m |= model.group(g)[exterior] > .5
+    return m.astype(float)
