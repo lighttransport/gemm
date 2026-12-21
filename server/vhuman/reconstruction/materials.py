@@ -929,7 +929,8 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         observations.append(srgb_to_linear(sampled/255.) / (calibration.get("exposure",1) if calibration else 1))
         normals.append(n);directions.append(viewdir);confidences.append(conf)
         albedos.append(rgb)
-        if relight_ref is None and skin_prior is not None and _os.environ.get('VHUMAN_OBS_LF_FIX', '0') == '1':
+        if (relight_ref is None and skin_prior is not None and _os.environ.get('VHUMAN_OBS_LF_FIX', '0') == '1'
+                and _os.environ.get('VHUMAN_OBS_LF_REF', 'relight') != 'prior'):
             rpath = view.get('relight_path')
             if not rpath and view.get('flat_gain_path'):
                 cand = _os.path.join(_os.path.dirname(view['flat_gain_path']), f'relight_{vi}.png')
@@ -1056,6 +1057,25 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         accum = lifted_rim*weight[:,None]
         shadow_report = dict(shadow_report or {}, rim=rim_report)
     obs_lf_report = None
+    if (relight_ref is None and skin_prior is not None and measured.any() and _os.environ.get('VHUMAN_OBS_LF_FIX', '0') == '1'
+            and _os.environ.get('VHUMAN_OBS_LF_REF', 'relight') == 'prior' and res % 8 == 0):
+        # Reference = the skin prior's LF fitted to this subject (robust: two passes, texels far from the first fit
+        # down-weighted). The PCA LF can follow the subject's hue/brightness layout but not a local blotch, so the
+        # blotch is the residual. VHUMAN_OBS_LF_REF=prior (default 'relight').
+        from .skin_prior import SkinPrior
+        _sp = skin_prior if isinstance(skin_prior, SkinPrior) else SkinPrior(skin_prior)
+        if res % _sp.lf_res == 0:
+            fused_now = accum/np.maximum(weight[:,None],1e-9)
+            li = np.zeros((res, res, 3), np.float32); wi = np.zeros((res, res), np.float32)
+            li[yy, xx] = np.log(np.maximum(fused_now, 1e-3)); wi[yy, xx] = np.clip(weight, 0, 1)*measured
+            ridge = float(_os.environ.get('VHUMAN_OBS_LF_RIDGE', '4'))
+            for _ in range(2):
+                co = _sp.fit_coefficients(li, wi, ridge=ridge, hf=False)
+                lf = _sp.reconstruct(dict(co, hf=None), res) - _sp.resampled(res)[1]   # LF only (drop the mean HF)
+                r = np.abs(li[yy, xx] - lf[yy, xx]).max(1)
+                wi[yy, xx] = np.clip(weight, 0, 1)*measured*np.clip(1.5 - r/.15, 0, 1)
+            pmask = _sp.resampled(res)[0][yy, xx]
+            relight_ref = (np.exp(lf[yy, xx]), pmask & measured, 'skin prior LF fit')
     if relight_ref is not None and measured.any():
         # Photographed LF blotch fix (mh-texsource.md "Photographed LF blotch fix", 2026-12-21): band-pass log ratio of the
         # observed albedo to the delit Qwen relight, soft-thresholded, outside lips/brows/eyelids. Before the completion
