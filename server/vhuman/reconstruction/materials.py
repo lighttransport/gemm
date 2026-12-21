@@ -1101,6 +1101,16 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         completed, detail_report = synthesize_detail(neutral_points, neutral_normals, completed, measured, np.clip(weight, 0, 1), tgt,
                                                      gain=float(_os.environ.get('VHUMAN_FILL_DETAIL', '1')))
         completion_report = dict(completion_report, fill_detail=detail_report)
+    if skin_prior is not None:
+        from . import qwen_complete
+        if qwen_complete.enabled():
+            # Opt-in render / Qwen inpaint / project-back completion of the fill and a 10 mm photographed border band
+            # (mh-texsource.md "Qwen border completion", 2026-12-21); skipped when the torch-free runner is missing.
+            excl = (ear_dist < .02) if ear_report is not None else np.zeros(len(completed), bool)
+            completed, qc_report = qwen_complete.complete(vertices[0] if vertices.ndim == 3 else vertices, triangles, triangle_uvs,
+                                                          t, b, yy, xx, res, completed, measured, closed, excl, cameras[0],
+                                                          out/'qwen_complete', **qwen_complete.env_kwargs())
+            completion_report = dict(completion_report, qwen_complete=qc_report)
     if fill_blend:
         # Two-sided two-band observed/fill composite (mh-texsource.md "Observed -> fill compositing", 2026-12-21);
         # on top of the fill-side match_border_lf (VHUMAN_FILL_BLEND=0: that alone). After detail so the fill carries HF.

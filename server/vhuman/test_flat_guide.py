@@ -112,5 +112,45 @@ class FlatGuideTest(unittest.TestCase):
         self.assertTrue(new[100:].all())
         self.assertEqual(rep['guide_dark_seeds'], 100)
 
+
+class QwenCompleteTest(unittest.TestCase):
+    """reconstruction/qwen_complete.py: masked projection back with a fake editor (no GPU)."""
+
+    def test_projection_only_touches_masked_texels(self):
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from server.vhuman.reconstruction import qwen_complete as qc
+        from server.vhuman.reconstruction.reference import Camera
+        from server.vhuman.rig import bake
+        # a 6 cm square facing +Z, two triangles, UV = xy
+        v = np.array([[-.03, -.03, 0], [.03, -.03, 0], [.03, .03, 0], [-.03, .03, 0]], float)
+        tri = np.array([[0, 1, 2], [0, 2, 3]])
+        tuv = (v[tri][..., :2]/.06 + .5)
+        res = 64
+        uv = tuv.reshape(-1, 2); ids, bary = bake.rasterize_uv(uv, np.arange(len(uv)).reshape(-1, 3), res)
+        yy, xx = np.nonzero(ids >= 0); t, b = ids[yy, xx], bary[yy, xx]
+        p = (v[tri[t]]*b[..., None]).sum(1)
+        colors = np.full((len(p), 3), .2)
+        measured = p[:, 0] < 0                      # left half photographed, right half fill
+        cam = Camera(800., 128., 128., np.array([0, 0, .5]), np.eye(3))
+
+        def editor(srcs, outs):
+            Image.new('RGB', (128, 128), (200, 100, 50)).save(outs[0]); return [{}]
+        with tempfile.TemporaryDirectory() as d:
+            out, rep = qc.complete(v, tri, tuv, t, b, yy, xx, res, colors, measured, np.zeros(len(p), bool),
+                                   np.zeros(len(p), bool), cam, Path(d), yaws=(0,), band=.01, size=128, editor=editor)
+        self.assertEqual(rep['status'], 'applied')
+        far = measured & (p[:, 0] < -.012)          # photographed, beyond the 10 mm band: byte-identical
+        self.assertTrue(np.array_equal(out[far], colors[far]))
+        fill = ~measured & (p[:, 0] > .005) & (np.abs(p).max(1) < .02)
+        self.assertGreater(np.abs(out[fill] - colors[fill]).max(), .05)
+
+    def test_disabled_by_default(self):
+        import os
+        from server.vhuman.reconstruction import qwen_complete as qc
+        os.environ.pop('VHUMAN_QWEN_COMPLETE', None)
+        self.assertFalse(qc.enabled())
+
 if __name__ == '__main__':
     unittest.main()
