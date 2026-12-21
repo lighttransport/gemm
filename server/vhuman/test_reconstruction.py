@@ -622,6 +622,17 @@ class TestForeignBoundaryMask(unittest.TestCase):
         ex, rep = foreign_boundary_mask(np.zeros((32, 32, 3), np.uint8), np.ones((32, 32), int), np.ones((32, 32)), 20.)
         self.assertFalse(ex.any()); self.assertEqual(rep['status'], 'skipped')
 
+    def test_open_mouth_guard(self):
+        from .reconstruction.pipeline import open_mouth_guard
+        labels = np.ones((100, 100), int); conf = np.ones((100, 100))
+        self.assertFalse(open_mouth_guard(labels, conf, 100.).any())   # closed mouth: no-op
+        labels[45:55, 30:70] = 13; labels[48:52, 35:65] = 11          # lips around a cavity
+        m = open_mouth_guard(labels, conf, 100., .06)
+        self.assertTrue(m[48:52, 35:65].all())                         # cavity
+        self.assertTrue(m[46, 50] and m[50, 30])                       # inner lip / corner within 6 px
+        self.assertFalse(m[40, 50] or m[50, 20])                       # beyond the radius
+        self.assertFalse(open_mouth_guard(labels, conf, 100., 0.).any())
+
     def test_gate_edge_drops_dark_rim_only(self):
         from .reconstruction.materials import gate_edge
         res = 64

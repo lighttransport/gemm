@@ -270,6 +270,30 @@ class BorderFillTests(unittest.TestCase):
         np.testing.assert_allclose(np.log(out[m]/out[m][:, [1]]), np.log(rgb[m]/rgb[m][:, [1]]), atol=1e-6)   # chroma kept
         np.testing.assert_array_equal(out[~m], rgb[~m])
 
+    def test_shade_chroma_neutralises_warm_shade_and_keeps_lit_skin(self):
+        from .reconstruction.materials import shade_chroma
+
+        class FlatPrior:
+            lf_res = 16
+            lf_mean = np.zeros(16*16*3, np.float32); lf_basis = np.zeros((1, 16*16*3), np.float32)
+            def fit_coefficients(self, *a, **k): return dict(lf=np.zeros(1, np.float32))
+            def upsample(self, lf, res): return np.repeat(np.repeat(lf, res//16, 0), res//16, 1)
+        res = 64
+        yy, xx = [a.ravel() for a in np.mgrid[0:res, 0:res]]
+        p = np.stack([xx*.001, yy*.001, np.zeros(len(xx))], 1)
+        m = np.ones(len(xx), bool)
+        shade = (xx >= 40).astype(float)                         # photographed shade: 2x darker, R/G +.2
+        skin = np.array([.5, .35, .3])
+        rgb = skin*np.exp(np.outer(shade, [.2, 0, -.05]))         # after the luminance lifts: same luminance, warm hue
+        raw = np.log(rgb.mean(1)) - .7*shade
+        out, rep = shade_chroma(rgb, np.ones(len(xx)), m, FlatPrior(), yy, xx, res, p, raw, sigma_m=.002, deadband=0.)
+        rg = lambda a: np.log(a[:, 0]/a[:, 1])
+        lit = xx < 30; deep = xx >= 48
+        np.testing.assert_allclose(out[lit], rgb[lit], atol=1e-6)
+        self.assertLess(abs(np.median(rg(out[deep])) - rg(skin[None])[0]), .03)
+        self.assertGreater(np.median(rg(rgb[deep])) - rg(skin[None])[0], .15)
+        np.testing.assert_allclose(np.log(out[deep]).mean(1), np.log(rgb[deep]).mean(1), atol=1e-6)   # luminance kept
+
     def test_two_sided_blend_keeps_far_observed_and_meets_at_border(self):
         from .reconstruction.skin_prior import blend_observed_fill
         out, rep = blend_observed_fill(self.p, self.n, self.c, self.m, np.zeros(len(self.p), bool), ~self.m)

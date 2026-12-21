@@ -441,6 +441,69 @@ def lift_shadows(fused, weight, measured, prior, yy, xx, res, points, *, sigma_m
                                     max_applied=float(lift.max()))
 
 
+def shade_chroma(fused, weight, measured, prior, yy, xx, res, points, raw_log_lum, *, sigma_m=.002, chroma_sigma_m=.001,
+                 start=.05, full=.25, strength=1., max_chroma=.4, deadband=.06, ridge=16., exclude=None):
+    """Chroma of photographed shade (2026-12-21, mh-texsource.md "Orange shade blotches").
+
+    In a shaded or penumbral region of the photo (sun terminator, brow/nose shadow) the skin is warmer than in direct
+    light (subsurface scattering, warm bounce): log R/G +.19 over the face on s6_blond. The guide, the SH delight and the
+    shadow lifts restore its luminance but keep its chroma, so it bakes as an orange blotch. raw_log_lum: per-texel log
+    luminance of the photo before any lift (guide gain divided out). s = smoothed (sigma_m) total lift
+    log Y(fused) - raw_log_lum, gauged to its median on the measured face. Where s > start, the LF log-chromaticity
+    residual to the prior LF (fitted to the measured texels) is moved toward its median over texels with s < start,
+    by strength x smoothstep((s - start)/(full - start)) after a soft threshold of deadband on |difference|, |shift| <= max_chroma; the chroma is smoothed by
+    chroma_sigma_m only, as the warmest band is the thin penumbra. Luminance and the luminance detail are kept."""
+    from scipy.ndimage import gaussian_filter
+    if res % prior.lf_res or measured.sum() < 1000:
+        return fused, dict(status='skipped')
+    lin = np.clip(fused, 1e-4, None)
+    w = (np.clip(weight, 0, 1)*measured).astype(np.float32)
+    log_img = np.zeros((res, res, 3), np.float32); w_img = np.zeros((res, res), np.float32)
+    log_img[yy, xx] = np.log(lin); w_img[yy, xx] = w
+    coeffs = prior.fit_coefficients(log_img, w_img, ridge=ridge, hf=False)['lf']
+    lf = (prior.lf_mean.reshape(-1, 3)+(coeffs @ prior.lf_basis).reshape(-1, 3)).reshape(prior.lf_res, prior.lf_res, 3)
+    res3 = np.log(lin) - prior.upsample(lf, res)[yy, xx]
+    chrom = res3 - res3.mean(1, keepdims=True)
+    grid = np.full((res, res, 3), np.nan); grid[yy, xx] = points
+    texel_m = float(np.nanmedian(np.linalg.norm(grid[:, 1:]-grid[:, :-1], axis=-1)))
+    sig = max(sigma_m/max(texel_m, 1e-6), 1.)
+    ok = measured & np.isfinite(raw_log_lum) & (w > 0)
+    wo = np.where(ok, w, 0.)
+    den = np.zeros((res, res)); den[yy, xx] = wo; den = np.maximum(gaussian_filter(den, sig), 1e-6)
+    smooth = lambda v: (gaussian_filter(_scatter(v*wo, yy, xx, res), sig)/den)[yy, xx]
+    s = smooth(np.where(ok, np.log(lin).mean(1) - raw_log_lum, 0.))
+    s = s - np.median(s[ok])
+    sig = max(chroma_sigma_m/max(texel_m, 1e-6), .5)
+    den = np.zeros((res, res)); den[yy, xx] = wo; den = np.maximum(gaussian_filter(den, sig), 1e-6)
+    c = np.stack([smooth(np.where(ok, chrom[:, k], 0.)) for k in range(3)], 1)
+    lit = ok & (s < start)
+    if lit.sum() < 500:
+        return fused, dict(status='skipped: no lit reference')
+    ref = np.median(c[lit], 0)
+    x = np.clip((s - start)/max(full - start, 1e-6), 0, 1); fade = x*x*(3-2*x)*strength*ok
+    if exclude is not None:
+        fade = fade*~np.asarray(exclude, bool)
+    d = ref - c
+    if deadband > 0:                                             # MetaHuman shade drifts < deadband; real warm shade ~.2
+        dn = np.linalg.norm(d - d.mean(1, keepdims=True), axis=1, keepdims=True)
+        d = d*np.maximum(dn - deadband, 0)/np.maximum(dn, 1e-9)
+    shift = np.clip(d*fade[:, None], -max_chroma, max_chroma)
+    shift -= shift.mean(1, keepdims=True)
+    shift *= (shift[:, 0] - shift[:, 1] < 0)[:, None]          # one-sided: shade is only ever warmer (never adds red)
+    out = fused.copy()
+    out[ok] = fused[ok]*np.exp(shift[ok])
+    sel = fade > .05
+    return np.clip(out, 0, 1), dict(method='shade-depth-weighted LF chroma toward lit skin (prior-LF residual)', sigma_m=sigma_m,
+                                    start=start, full=full, strength=strength, max_chroma=max_chroma, texels=int(sel.sum()),
+                                    mean_abs_shift=float(np.abs(shift[sel]).mean()) if sel.any() else 0.,
+                                    p95_shade=float(np.percentile(s[ok], 95)))
+
+
+def _scatter(v, yy, xx, res):
+    img = np.zeros((res, res)); img[yy, xx] = v
+    return img
+
+
 def lift_rim(fused, weight, measured, prior, yy, xx, res, points, *, band=.015, sigma_m=.003, ref_width=.010, ref_radius=.025,
              k=96, threshold=.02, max_lift=.7, ridge=16., hole_frac=.01, exclude=None, chroma=1., max_chroma=.15):
     """Border-local shadow lift of the photographed rim (2026-12-21, mh-texsource.md "Photographed rim darkening").
@@ -1056,6 +1119,25 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         rim_report.pop('lift', None); rim_report.pop('rim_ids', None)
         accum = lifted_rim*weight[:,None]
         shadow_report = dict(shadow_report or {}, rim=rim_report)
+    shade_report = None
+    if skin_prior is not None and _os.environ.get('VHUMAN_SHADE_CHROMA', '0') not in ('', '0') and measured.any():
+        # Orange shade blotches (mh-texsource.md "Orange shade blotches", 2026-12-21): photographed shade keeps its warm
+        # chroma after the luminance lifts. Opt-in VHUMAN_SHADE_CHROMA=1 (value = strength; bench +-40 albedo LPIPS .0301 -> .0305;
+        # _START, _FULL, _MAX, _DEADBAND tune).
+        from .skin_prior import SkinPrior
+        _sp = skin_prior if isinstance(skin_prior, SkinPrior) else SkinPrior(skin_prior)
+        cw = np.asarray(confidences); obs_y = np.asarray(observations).mean(-1)/np.maximum(np.asarray(guide_gains), 1e-6)
+        raw_log_lum = (np.log(np.maximum(obs_y, 1e-5))*cw).sum(0)/np.maximum(cw.sum(0), 1e-9)
+        raw_log_lum = np.where(cw.sum(0) > 1e-6, raw_log_lum, np.nan)
+        fused_now = accum/np.maximum(weight[:,None],1e-9)
+        shaded, shade_report = shade_chroma(fused_now, weight, measured, _sp, yy, xx, res, neutral_points, raw_log_lum,
+                                            start=float(_os.environ.get('VHUMAN_SHADE_CHROMA_START', '.05')),
+                                            full=float(_os.environ.get('VHUMAN_SHADE_CHROMA_FULL', '.25')),
+                                            strength=float(_os.environ.get('VHUMAN_SHADE_CHROMA', '0')),
+                                            max_chroma=float(_os.environ.get('VHUMAN_SHADE_CHROMA_MAX', '.4')),
+                                            deadband=float(_os.environ.get('VHUMAN_SHADE_CHROMA_DEADBAND', '.06')))
+        accum = shaded*weight[:,None]
+        shadow_report = dict(shadow_report or {}, shade_chroma=shade_report)
     obs_lf_report = None
     if (relight_ref is None and skin_prior is not None and measured.any() and _os.environ.get('VHUMAN_OBS_LF_FIX', '0') == '1'
             and _os.environ.get('VHUMAN_OBS_LF_REF', 'relight') == 'prior' and res % 8 == 0):

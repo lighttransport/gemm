@@ -104,6 +104,7 @@ MASK_BAND_IPD = .16     # colour test band around hair/clothing, x IPD (~24 px)
 MASK_REF_SIGMA_IPD = .2 # local skin reference: normalised Gaussian over skin beyond the band
 MASK_DARK_L = 9.        # band pixel rejected when CIELAB L* is this far below the local skin reference
 MASK_CHROMA = 11.       # ... or its a*b* differs from the local reference by more than this
+MOUTH_GUARD_IPD = .06   # open-mouth guard: photo pixels within this of the parser's mouth cavity (11), x IPD; VHUMAN_MOUTH_GUARD
 EDGE_FOREIGN_IPD = .35  # materials.gate_edge only gates rims projecting within this of hair/hat/clothes/necklace, x IPD
 
 
@@ -276,6 +277,18 @@ def foreign_proximity_mask(labels, confidence, ipd, radius_ipd=EDGE_FOREIGN_IPD)
     return distance_transform_edt(~foreign) <= radius_ipd*max(float(ipd), 8.)
 
 
+def open_mouth_guard(labels, confidence, ipd, radius_ipd=MOUTH_GUARD_IPD):
+    """Pixels within radius_ipd x IPD of the parser's mouth cavity (label 11: teeth, tongue, dark cavity), lips and
+    corners included. An open smile is fitted with a reduced expression (fold-safe GMR scale), so the mesh's lip and
+    commissure texels land on the photo's inner lip edge and mouth corners; occlusion.mouth_mask only removes the
+    cavity plus 1 px. Closed mouths (no label 11) are untouched. 2026-12-21, mh-texsource.md "Open-smile mouth guard"."""
+    from scipy.ndimage import distance_transform_edt
+    cavity = (np.asarray(labels) == 11) & (np.asarray(confidence) > .5)
+    if not cavity.any() or radius_ipd <= 0 or ipd <= 0:
+        return np.zeros(cavity.shape, bool)
+    return distance_transform_edt(~cavity) <= radius_ipd*ipd
+
+
 def background_exclusions(views, out, guard=SKIN_PRIOR_BG_GUARD_PX, foreign_boundary=True):
     """Remove the photo background (face parser) from the skin bake so backdrop pixels at the head's
     outline are refilled by the texture prior instead of baked in as grey or white patches.
@@ -294,6 +307,9 @@ def background_exclusions(views, out, guard=SKIN_PRIOR_BG_GUARD_PX, foreign_boun
             excluded = skin_bake_mask(labels, confidence)
             excluded |= binary_dilation(np.isin(labels, [0, 16, 17, 18]) & (confidence >= .5), iterations=guard)
             report = None
+            mouth_guard = float(os.environ.get('VHUMAN_MOUTH_GUARD', MOUTH_GUARD_IPD))
+            if mouth_guard > 0:
+                excluded |= open_mouth_guard(labels, confidence, _view_ipd(view, labels, confidence), mouth_guard)
             if foreign_boundary:
                 extra, report = foreign_boundary_mask(rgb, labels, confidence, _view_ipd(view, labels, confidence))
                 excluded |= extra
