@@ -115,3 +115,15 @@ The denoise rate of 12.9–13.1 s/step matches the torch-hosted GGUF path in `re
 Its CFG maths, scheduler and modulation lookup cost under 0.1 s per step.
 
 The outputs are in `tmp/skinprior/qdelight_native/<subject>/flat_0.png`, with each run's log in `run.log` next to it.
+
+## GPU safety (2026-12-21)
+Two runs at once on the 16 GB RX 9070 XT ran out of VRAM; an unchecked `hipMalloc` left a NULL buffer and the next
+kernel faulted the GPU (amdgpu page fault near address 0), which forced a reboot. Now:
+- `qimg_edit_torchfree.py` takes a system-wide lock (`~/.cache/vhuman/qwen-gpu.lock`, `QIMG_GPU_LOCK`), so only one
+  Qwen edit uses the GPU at a time, and waits until `QIMG_MIN_FREE_MB` (default 10240) is free. It gives up with
+  exit code 75 after `QIMG_VRAM_WAIT_S` (default 1800 s); `flat_guide` and `qwen_complete` treat that as "skipped".
+- `qimg_vae_enc.c` checks every allocation and weight upload and returns an error instead of launching on NULL.
+- Measured on one 1024 px edit: process peak 8.2 GB (prompt encode), device peak 9.8 GB above the desktop baseline
+  (denoise), 24.6 s/step, 545 s total.
+- Not covered: GPU users that don't take the lock (the other session's torch/HIP runners, Blender, browsers) can
+  still start mid-run; the free-VRAM check only happens at start.

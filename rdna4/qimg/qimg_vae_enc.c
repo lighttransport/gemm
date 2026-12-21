@@ -26,6 +26,20 @@ static const char enc_src[] =
 "  int x = (int)(i % Wo); long t = i / Wo; int y = (int)(t % Ho); int c = (int)(t / Ho);\n"
 "  dst[i] = src[((long)c*H + 2*y+1)*W + 2*x+1]; }\n";
 
+/* Checked device allocation: an unchecked hipMalloc failure (OOM next to another GPU user) left a NULL buffer that
+ * the next kernel wrote through -> amdgpu page fault at a low address and a hung GPU (2026-12-21). */
+static void *qe_alloc(size_t n) {
+    void *p = NULL;
+    hipError_t e = hipMalloc(&p, n);
+    if (e != hipSuccess || !p) {
+        size_t fr = 0, tot = 0; hipMemGetInfo(&fr, &tot);
+        fprintf(stderr, "qimg_vae_enc: hipMalloc(%zu MB) failed: hip error %d (free %zu / %zu MB)\n", n >> 20,
+                (int)e, fr >> 20, tot >> 20);
+        return NULL;
+    }
+    return p;
+}
+
 static int enc_kernels(void) {
     if (g_fn_sub_odd) return 0;
     int dev = 0; hipGetDevice(&dev);
@@ -51,11 +65,13 @@ static void *enc_resblock(hip_qimg_runner *r, st_context *st, const char *pfx, v
     snprintf(nm, sizeof nm, "%s.norm2.gamma", pfx); void *n2 = qimg_st_upload_f32(st, nm);
     snprintf(nm, sizeof nm, "%s.conv2.weight", pfx); void *c2w = enc_conv(st, nm, NULL, NULL);
     snprintf(nm, sizeof nm, "%s.conv2.bias", pfx); void *c2b = qimg_st_upload_f32(st, nm);
+    if (!n1 || !c1w || !c1b || !n2 || !c2w || !c2b) { fprintf(stderr, "qimg_vae_enc: upload failed in %s\n", pfx); return NULL; }
     void *scw = NULL, *scb = NULL;
     snprintf(nm, sizeof nm, "%s.conv_shortcut.weight", pfx);
     if (safetensors_find(st, nm) >= 0) {
         scw = enc_conv(st, nm, NULL, NULL);
         snprintf(nm, sizeof nm, "%s.conv_shortcut.bias", pfx); scb = qimg_st_upload_f32(st, nm);
+        if (!scw || !scb) { fprintf(stderr, "qimg_vae_enc: upload failed in %s\n", pfx); return NULL; }
     }
     void *y = vae_resblock_gpu(r, x, n1, c1w, c1b, n2, c2w, c2b, scw, scb, *c, co, h, w);
     hipFree(n1); hipFree(c1w); hipFree(c1b); hipFree(n2); hipFree(c2w); hipFree(c2b);
@@ -73,18 +89,19 @@ static void *enc_attn(hip_qimg_runner *r, st_context *st, const char *pfx, void 
     snprintf(nm, sizeof nm, "%s.to_qkv.bias", pfx); void *qb = qimg_st_upload_f32(st, nm);
     snprintf(nm, sizeof nm, "%s.proj.weight", pfx); void *pw = qimg_st_upload_f32(st, nm);
     snprintf(nm, sizeof nm, "%s.proj.bias", pfx); void *pb = qimg_st_upload_f32(st, nm);
-    void *nrm = NULL; hipMalloc(&nrm, (size_t)c * sp * 4);
+    if (!g || !qw || !qb || !pw || !pb) { fprintf(stderr, "qimg_vae_enc: upload failed in %s\n", pfx); return NULL; }
+    void *nrm = qe_alloc((size_t)c * sp * 4); if (!nrm) return NULL;
     vae_op_gn(r, nrm, d_x, g, c, sp);
-    void *qkv = NULL; hipMalloc(&qkv, (size_t)3 * c * sp * 4);
+    void *qkv = qe_alloc((size_t)3 * c * sp * 4); if (!qkv) return NULL;
     vae_op_conv2d(r, qkv, nrm, qw, qb, c, h, w, 3 * c, 1, 1, 0);
     hipFree(nrm);
-    void *att = NULL; hipMalloc(&att, (size_t)c * sp * 4);
+    void *att = qe_alloc((size_t)c * sp * 4); if (!att) return NULL;
     if (!r->fn_vae_self_attn_qb) { fprintf(stderr, "qimg_vae_enc: no vae attention kernel\n"); return NULL; }
     { int QB = 8, BKV = 16; size_t smem = (size_t)2 * BKV * c * 4; unsigned grid = (unsigned)((sp + QB - 1) / QB);
       void *args[] = {&att, &qkv, &sp, &c};
       hipModuleLaunchKernel(r->fn_vae_self_attn_qb, grid, 1, 1, (unsigned)(QB * 32), 1, 1, smem, NULL, args, NULL); }
     hipFree(qkv);
-    void *po = NULL; hipMalloc(&po, (size_t)c * sp * 4);
+    void *po = qe_alloc((size_t)c * sp * 4); if (!po) return NULL;
     vae_op_conv2d(r, po, att, pw, pb, c, h, w, c, 1, 1, 0);
     hipFree(att);
     int n = c * sp; float one = 1.0f;
@@ -100,11 +117,12 @@ int hip_qimg_vae_encode(hip_qimg_runner *r, const char *vae_path, const float *r
     st_context *st = safetensors_open(vae_path);
     if (!st) return -1;
     int c = 3, h = H, w = W, co, ci;
-    void *x = NULL; hipMalloc(&x, (size_t)3 * h * w * 4);
+    void *x = qe_alloc((size_t)3 * h * w * 4); if (!x) return -1;
     hipMemcpy(x, rgb, (size_t)3 * h * w * 4, hipMemcpyHostToDevice);
 
     void *wt = enc_conv(st, "encoder.conv_in.weight", &co, &ci), *bs = qimg_st_upload_f32(st, "encoder.conv_in.bias");
-    void *y = NULL; hipMalloc(&y, (size_t)co * h * w * 4);
+    if (!wt || !bs) return -1;
+    void *y = qe_alloc((size_t)co * h * w * 4); if (!y) return -1;
     vae_op_conv2d(r, y, x, wt, bs, ci, h, w, co, 3, 3, 0);
     hipFree(x); hipFree(wt); hipFree(bs); x = y; c = co;
 
@@ -112,37 +130,42 @@ int hip_qimg_vae_encode(hip_qimg_runner *r, const char *vae_path, const float *r
         char nm[160], pfx[96];
         snprintf(pfx, sizeof pfx, "encoder.down_blocks.%d", i);
         snprintf(nm, sizeof nm, "%s.conv1.weight", pfx);
-        if (safetensors_find(st, nm) >= 0) { x = enc_resblock(r, st, pfx, x, &c, h, w); continue; }
+        if (safetensors_find(st, nm) >= 0) { x = enc_resblock(r, st, pfx, x, &c, h, w); if (!x) return -1; continue; }
         snprintf(nm, sizeof nm, "%s.resample.1.weight", pfx);
         wt = enc_conv(st, nm, &co, &ci);
         snprintf(nm, sizeof nm, "%s.resample.1.bias", pfx); bs = qimg_st_upload_f32(st, nm);
-        if (!wt) return -1;
-        void *full = NULL; hipMalloc(&full, (size_t)co * h * w * 4);
+        if (!wt || !bs) return -1;
+        void *full = qe_alloc((size_t)co * h * w * 4); if (!full) return -1;
         vae_op_conv2d(r, full, x, wt, bs, c, h, w, co, 3, 3, 0);
         hipFree(x); hipFree(wt); hipFree(bs);
         int n = co * (h / 2) * (w / 2);
-        void *sub = NULL; hipMalloc(&sub, (size_t)n * 4);
+        void *sub = qe_alloc((size_t)n * 4); if (!sub) return -1;
         { void *a[] = {&sub, &full, &co, &h, &w};
           hipModuleLaunchKernel(g_fn_sub_odd, (unsigned)((n + 255) / 256), 1, 1, 256, 1, 1, 0, NULL, a, NULL); }
         hipFree(full); x = sub; c = co; h /= 2; w /= 2;
     }
     x = enc_resblock(r, st, "encoder.mid_block.resnets.0", x, &c, h, w);
+    if (!x) return -1;
     x = enc_attn(r, st, "encoder.mid_block.attentions.0", x, c, h, w);
     if (!x) return -1;
     x = enc_resblock(r, st, "encoder.mid_block.resnets.1", x, &c, h, w);
+    if (!x) return -1;
 
     int sp = h * w;
     void *g = qimg_st_upload_f32(st, "encoder.norm_out.gamma");
-    void *t = NULL; hipMalloc(&t, (size_t)c * sp * 4);
+    if (!g) return -1;
+    void *t = qe_alloc((size_t)c * sp * 4); if (!t) return -1;
     vae_op_gn(r, t, x, g, c, sp);
     vae_op_silu(r, t, c * sp);
     hipFree(g); hipFree(x);
     wt = enc_conv(st, "encoder.conv_out.weight", &co, &ci); bs = qimg_st_upload_f32(st, "encoder.conv_out.bias");
-    void *z = NULL; hipMalloc(&z, (size_t)co * sp * 4);
+    if (!wt || !bs) return -1;
+    void *z = qe_alloc((size_t)co * sp * 4); if (!z) return -1;
     vae_op_conv2d(r, z, t, wt, bs, c, h, w, co, 3, 3, 0);
     hipFree(t); hipFree(wt); hipFree(bs);
     wt = enc_conv(st, "quant_conv.weight", &co, &ci); bs = qimg_st_upload_f32(st, "quant_conv.bias");
-    void *q = NULL; hipMalloc(&q, (size_t)co * sp * 4);
+    if (!wt || !bs) return -1;
+    void *q = qe_alloc((size_t)co * sp * 4); if (!q) return -1;
     vae_op_conv2d(r, q, z, wt, bs, ci, h, w, co, 1, 1, 0);
     hipFree(z); hipFree(wt); hipFree(bs);
     hipDeviceSynchronize();

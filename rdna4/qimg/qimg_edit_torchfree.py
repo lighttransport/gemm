@@ -71,6 +71,118 @@ def calculate_dimensions(target_area, ratio):
     return round(width / 32) * 32, round(height / 32) * 32
 
 
+# ----------------------------------------------------------------------------------------------- GPU guard
+# 2026-12-21: two of these runs at once (~8-9 GB each on the 16 GB RX 9070 XT) ran out of VRAM; an unchecked
+# allocation then faulted the GPU (amdgpu page fault at a near-NULL address) and the machine had to reboot.
+# Every run therefore (1) holds a system-wide lock, so only one Qwen edit uses the GPU at a time, and (2) waits
+# until the device has QIMG_MIN_FREE_MB free (default 10240, ~the 8.2 GB peak plus headroom) and gives up
+# (exit 75) rather than start short of memory.
+GPU_LOCK = os.environ.get('QIMG_GPU_LOCK', os.path.expanduser('~/.cache/vhuman/qwen-gpu.lock'))
+EXIT_NO_VRAM = 75
+
+
+def _vram_free_mb():
+    for d in sorted(glob.glob('/sys/class/drm/card*/device')):
+        try:
+            tot = int(open(f'{d}/mem_info_vram_total').read()); used = int(open(f'{d}/mem_info_vram_used').read())
+        except OSError:
+            continue
+        if tot > 8 << 30:
+            return (tot - used) >> 20
+    return None
+
+
+def gpu_guard(need_mb=None, wait_s=None, log=print):
+    """Take the system-wide Qwen GPU lock, then wait for need_mb free VRAM. Returns the open lock file (keep it)."""
+    import fcntl
+    need_mb = int(os.environ.get('QIMG_MIN_FREE_MB', need_mb or 10240))
+    wait_s = float(os.environ.get('QIMG_VRAM_WAIT_S', wait_s if wait_s is not None else 1800))
+    os.makedirs(os.path.dirname(GPU_LOCK), exist_ok=True)
+    fh = open(GPU_LOCK, 'a+')
+    t0 = time.time()
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.time() - t0 > wait_s:
+                log(f'gpu_guard: another Qwen run holds {GPU_LOCK} after {wait_s:.0f}s; giving up')
+                sys.exit(EXIT_NO_VRAM)
+            time.sleep(5)
+    while True:
+        free = _vram_free_mb()
+        if free is None or free >= need_mb:
+            log(f'gpu_guard: lock held, VRAM free {free} MB (need {need_mb})')
+            return fh
+        if time.time() - t0 > wait_s:
+            log(f'gpu_guard: only {free} MB VRAM free (need {need_mb}) after {wait_s:.0f}s; giving up')
+            sys.exit(EXIT_NO_VRAM)
+        time.sleep(10)
+
+
+def wait_vram(need_mb, stage, log=print, ckpt_note=''):
+    """Between stages: another GPU user may have started since gpu_guard. Wait (up to QIMG_VRAM_WAIT_S) for need_mb
+    free before allocating; exit 75 rather than allocate short of memory (the step checkpoint, if any, is kept)."""
+    wait_s = float(os.environ.get('QIMG_VRAM_WAIT_S', 1800)); t0 = time.time()
+    while True:
+        free = _vram_free_mb()
+        if free is None or free >= need_mb:
+            return free
+        if time.time() - t0 > wait_s:
+            log(f'gpu_guard: before {stage}: only {free} MB VRAM free (need {need_mb}); giving up{ckpt_note}')
+            sys.exit(EXIT_NO_VRAM)
+        log(f'gpu_guard: before {stage}: {free} MB free < {need_mb}; waiting')
+        time.sleep(10)
+
+
+# ----------------------------------------------------------------------------------------------- resumable caches
+# Stage results are cached on disk, keyed by everything that determines them, so a rerun after a crash, a reboot or
+# an exit 75 skips finished work: prompt encoding (also the 8.2 GB VRAM peak), the VAE encodes, and denoise progress
+# (latent checkpoint after every step). QIMG_NO_CACHE=1 disables the caches; QIMG_CACHE_DIR moves them.
+CACHE_VERSION = 'v1'
+
+
+def _cache_dir(kind):
+    d = Path(os.environ.get('QIMG_CACHE_DIR', CACHE / 'stage_cache')) / kind
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _file_id(path):
+    try:
+        st = Path(path).stat(); return f'{path}:{st.st_size}:{int(st.st_mtime)}'
+    except OSError:
+        return str(path)
+
+
+def image_hash(img):
+    h = hashlib.sha256(); h.update(f'{img.mode}{img.size}'.encode()); h.update(img.tobytes()); return h.hexdigest()
+
+
+def _key(*parts):
+    return hashlib.sha256(json.dumps([CACHE_VERSION, *parts], sort_keys=True, default=str).encode()).hexdigest()[:32]
+
+
+def cache_load(kind, key):
+    if os.environ.get('QIMG_NO_CACHE') == '1':
+        return None
+    f = _cache_dir(kind) / f'{key}.npz'
+    if not f.is_file():
+        return None
+    try:
+        with np.load(f, allow_pickle=False) as z:
+            return {k: z[k] for k in z.files}
+    except Exception:          # a torn write from a crash: recompute
+        f.unlink(missing_ok=True); return None
+
+
+def cache_save(kind, key, **arrays):
+    if os.environ.get('QIMG_NO_CACHE') == '1':
+        return
+    f = _cache_dir(kind) / f'{key}.npz'; tmpf = f.with_suffix('.tmp.npz')
+    np.savez(tmpf, **arrays); os.replace(tmpf, f)      # atomic: never leaves a half-written cache file
+
+
 # ----------------------------------------------------------------------------------------------- VRAM monitor
 class VramMonitor:
     """Peak VRAM of this process (KFD sysfs vram_<gpu>) and of the whole device (includes other users)."""
@@ -514,8 +626,10 @@ def t_model(t):
 
 # ----------------------------------------------------------------------------------------------- pipeline
 def edit(image, prompt, negative=' ', *, steps=20, cfg=4.0, seed=0, loras=(), size=None, noise=None,
-         device=0, log=print, dump=None, mrope='3d'):
-    """image: PIL RGB. Returns (PIL image, info dict)."""
+         device=0, log=print, dump=None, mrope='3d', strength=1.0, ckpt=None):
+    """image: PIL RGB. Returns (PIL image, info dict).
+    strength < 1: partial denoise (img2img): start at schedule step round(steps*(1-strength)) from the flow-matching
+    interpolation (1-s) x0 + s noise, x0 = the input image's latent at the output size (opt-in; 1 = full edit)."""
     timing, vram = {}, VramMonitor()
     info = dict(timing=timing, mrope=mrope, device_vram_baseline_mb=round(vram.base / 2**20))
     t0 = time.time()
@@ -532,20 +646,37 @@ def edit(image, prompt, negative=' ', *, steps=20, cfg=4.0, seed=0, loras=(), si
     vw, vh = calculate_dimensions(VAE_IMAGE_SIZE, image.width / image.height)
 
     t = time.time()
-    pe = PromptEncoder(device=device)
-    vis, grid = pe.vision(PromptEncoder.condition_image(image))
-    pos = pe.encode(prompt, vis, grid, mrope)
-    neg = pe.encode(negative, vis, grid, mrope) if cfg > 1 else None
-    pe.close()
-    del pe
+    ih = image_hash(image)
+    pkey = _key('prompt', ih, prompt, negative if cfg > 1 else None, mrope, _file_id(TE_PACK), TEMPLATE, DROP_IDX)
+    hit = cache_load('prompt', pkey)
+    if hit is not None:
+        pos = hit['pos']; neg = hit['neg'] if hit['neg'].size else None
+        info['prompt_cache'] = 'hit'
+    else:
+        wait_vram(9216, 'prompt encode', log)
+        pe = PromptEncoder(device=device)
+        vis, grid = pe.vision(PromptEncoder.condition_image(image))
+        pos = pe.encode(prompt, vis, grid, mrope)
+        neg = pe.encode(negative, vis, grid, mrope) if cfg > 1 else None
+        pe.close()
+        del pe
+        cache_save('prompt', pkey, pos=pos, neg=neg if neg is not None else np.zeros(0, np.float32))
+        info['prompt_cache'] = 'miss'
     mark('prompt_encode', t)
 
     t = time.time()
     mean, std = vae_stats()
-    vae = NativeVAE(device=device)
-    mu = vae.encode(preprocess(image, vw, vh))
+    vkey = _key('vae', ih, vw, vh, _file_id(VAE_FILE))
+    hit = cache_load('vae', vkey)
+    if hit is not None:
+        mu = hit['mu']
+    else:
+        wait_vram(4096, 'vae encode', log)
+        vae = NativeVAE(device=device)
+        mu = vae.encode(preprocess(image, vw, vh))
+        vae.close()
+        cache_save('vae', vkey, mu=mu)
     ref = pack((mu - mean) / std)
-    vae.close()
     mark('vae_encode', t)
 
     t = time.time()
@@ -565,7 +696,11 @@ def edit(image, prompt, negative=' ', *, steps=20, cfg=4.0, seed=0, loras=(), si
 
     t = time.time()
     os.environ['QIMG_HOST_MOD'] = '1'
-    os.environ.setdefault('QIMG_DIT_VRAM_MB', '6144')
+    if 'QIMG_DIT_VRAM_MB' not in os.environ:
+        # stream budget: 6 GB normally, less if another GPU user appeared since the lock was taken (min 3 GB)
+        free = wait_vram(3072 + 2048, 'dit load', log)
+        budget = 6144 if free is None else max(3072, min(6144, free - 2048))
+        os.environ['QIMG_DIT_VRAM_MB'] = str(budget); info['dit_vram_budget_mb'] = budget
     dit = NativeDiT(GGUF, 'gguf', device=device)
     dit.set_layout([(1, lh // 2, lw // 2), (1, vh // 16, vw // 16)], True)
     mark('dit_load', t)
@@ -574,7 +709,30 @@ def edit(image, prompt, negative=' ', *, steps=20, cfg=4.0, seed=0, loras=(), si
     if noise is None:
         noise = np.random.default_rng(seed).standard_normal((16, lh, lw), dtype=np.float32)
     lat = pack(noise.astype(np.float32))
+    start = 0
+    if strength < 1.0:
+        start = min(max(int(round(steps * (1.0 - strength))), 0), steps - 1)
+        if (vw, vh) != (W, H):
+            wait_vram(4096, 'vae encode (strength)', log)
+        vae = NativeVAE(device=device)
+        x0 = ref if (vw, vh) == (W, H) else pack((vae.encode(preprocess(image, W, H)) - mean) / std)
+        vae.close()
+        lat = ((1.0 - sig[start]) * x0 + sig[start] * lat).astype(np.float32)
+        info.update(strength=float(strength), start_step=start, start_sigma=float(sig[start]))
+    ckey = _key('ckpt', ih, prompt, negative, steps, cfg, seed, [str(x) for x in loras], W, H, mrope, strength,
+                _file_id(GGUF), None if noise is None else hashlib.sha256(np.ascontiguousarray(noise).tobytes()).hexdigest())
+    if ckpt:
+        ckpt = Path(ckpt)
+        try:
+            with np.load(ckpt, allow_pickle=False) as z:
+                if str(z['key']) == ckey and int(z['next']) > start:
+                    lat = z['lat'].astype(np.float32); start = int(z['next'])
+                    info['resumed_from_step'] = start; log(f'  resuming denoise at step {start + 1}/{steps} from {ckpt}')
+        except (OSError, KeyError, ValueError):
+            pass
     for i, tt in enumerate(ts):
+        if i < start:
+            continue
         tm = t_model(tt)
         dit.set_mod(*mods(tm))
         tok = np.concatenate([lat, ref], 0)
@@ -586,14 +744,20 @@ def edit(image, prompt, negative=' ', *, steps=20, cfg=4.0, seed=0, loras=(), si
         else:
             pred = dit.step(tok, pos, tm * 1000.0)[:n_img]
         lat = (lat + (sig[i + 1] - sig[i]) * pred).astype(np.float32)
+        if not np.isfinite(lat).all():
+            raise RuntimeError(f'non-finite latent at step {i + 1} (GPU fault?)')
+        if ckpt:
+            tmpf = ckpt.with_name(ckpt.name + '.tmp.npz')
+            np.savez(tmpf, key=np.array(ckey), next=np.array(i + 1), lat=lat); os.replace(tmpf, ckpt)
         log(f'  step {i + 1}/{steps} t={tt:.1f} {time.time() - t:.1f}s')
     dit.close()
     del dit
     mark('denoise', t)
-    info['s_per_step'] = round(timing['denoise'] / steps, 2)
+    info['s_per_step'] = round(timing['denoise'] / max(steps - start, 1), 2)
 
     t = time.time()
     z = unpack(lat, lh, lw) * std + mean
+    wait_vram(4096, 'vae decode', log, f' (denoise checkpoint kept: {ckpt})' if ckpt else '')
     vae = NativeVAE(device=device)
     rgb = vae.decode(z)
     vae.close()
@@ -602,6 +766,8 @@ def edit(image, prompt, negative=' ', *, steps=20, cfg=4.0, seed=0, loras=(), si
         np.savez(dump, pos=pos, neg=neg if neg is not None else np.zeros(0), ref=ref, mu=mu, noise=noise, lat=lat, rgb=rgb)
     img = Image.fromarray((np.clip(rgb / 2 + 0.5, 0, 1).transpose(1, 2, 0) * 255).round().astype(np.uint8))
     timing['total'] = round(time.time() - t0, 2)
+    if ckpt and Path(ckpt).exists():
+        Path(ckpt).unlink()
     info['vram_peak_mb'] = round(vram.peak / 2**20)
     info['device_vram_peak_mb'] = round(vram.dev_peak / 2**20)
     vram._stop = True
@@ -623,17 +789,39 @@ def main():
     ap.add_argument('--mrope', choices=('3d', '1d'), default='3d',
                     help="prompt-encoder image positions: 3d = Qwen2.5-VL M-RoPE; 1d = the installed diffusers/transformers-5 torch path")
     ap.add_argument('--dump', help='npz with intermediates (single image)')
+    ap.add_argument('--strength', type=float, default=1.0,
+                    help='partial denoise (img2img): start at step round(steps*(1-strength)); 1 = full edit (default)')
     a = ap.parse_args()
     if len(a.image) != len(a.out):
         raise SystemExit('--image and --out need the same count')
+    # resumable batches: an output already written with the same inputs and settings is skipped, before touching
+    # the GPU (no lock, no VRAM wait when everything is done)
+    todo = []
     for src, dst in zip(a.image, a.out):
         img = Image.open(src).convert('RGB')
+        job = _key('job', image_hash(img), a.prompt, a.negative, a.lora, a.steps, a.cfg, a.seed, a.size, a.mrope,
+                   a.strength, _file_id(GGUF))
+        meta = Path(dst).with_suffix('.json')
+        if Path(dst).is_file() and meta.is_file() and os.environ.get('QIMG_FORCE') != '1':
+            try:
+                if json.loads(meta.read_text()).get('job_key') == job:
+                    print(json.dumps(dict(skipped=dst, reason='done with identical inputs'))); continue
+            except (OSError, ValueError):
+                pass
+        todo.append((src, dst, img, job))
+    if not todo:
+        return
+    lock = gpu_guard(log=lambda m: print(m, file=sys.stderr, flush=True))  # noqa: F841 (held until exit)
+    for src, dst, img, job in todo:
+        ck = Path(dst).with_name(Path(dst).name + '.ckpt.npz')
+        ck.parent.mkdir(parents=True, exist_ok=True)
         out, info = edit(img, a.prompt, a.negative, steps=a.steps, cfg=a.cfg, seed=a.seed, loras=a.lora,
-                         size=(a.size, a.size), dump=a.dump, mrope=a.mrope)
+                         size=(a.size, a.size), dump=a.dump, mrope=a.mrope, strength=a.strength, ckpt=ck)
+        info['job_key'] = job
         Path(dst).parent.mkdir(parents=True, exist_ok=True)
         out.save(dst)
         Path(dst).with_suffix('.json').write_text(json.dumps(dict(source=src, prompt=a.prompt, negative=a.negative,
-                                                                 loras=a.lora, steps=a.steps, cfg=a.cfg, seed=a.seed, **info),
+                                                                 loras=a.lora, steps=a.steps, cfg=a.cfg, seed=a.seed, **dict(dict(strength=a.strength), **info)),
                                                             indent=1))
         print(json.dumps(info))
 
