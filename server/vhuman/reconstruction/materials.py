@@ -1074,7 +1074,8 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
                                                sigma=float(_os.environ.get('VHUMAN_OBS_LF_SIGMA', '.006')),
                                                trend=float(_os.environ.get('VHUMAN_OBS_LF_TREND', '0')),
                                                tau=float(_os.environ.get('VHUMAN_OBS_LF_TAU', '.03')),
-                                               max_corr=float(_os.environ.get('VHUMAN_OBS_LF_MAX', '.3')))
+                                               max_corr=float(_os.environ.get('VHUMAN_OBS_LF_MAX', '.3')),
+                                               chroma_only=_os.environ.get('VHUMAN_OBS_LF_CHROMA', '0') == '1')
         obs_lf_report = dict(obs_lf_report, reference=relight_ref[2], protect='lips/brows/eyelids' if prot is not None else 'none')
         if obs_lf_report.get('status') == 'applied':
             accum = np.where(measured[:, None], fixed*weight[:, None], accum)

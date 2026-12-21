@@ -492,7 +492,7 @@ def blend_observed_fill(points, normals, colors, measured, closed, target, *, lf
 
 
 def fix_observed_lf(points, normals, colors, measured, ref, ref_valid, *, protect=None, sigma=.006, trend=0., tau=.03,
-                    max_corr=.3, feather=.003, min_density=.3):
+                    max_corr=.3, feather=.003, min_density=.3, chroma_only=False):
     """Remove low-frequency blotches (residual shading/tint) from photographed texels using a shadow-free reference
     (2026-12-21, mh-texsource.md "Photographed LF blotch fix"): the flat guide's Qwen relight sampled per texel.
 
@@ -503,6 +503,8 @@ def fix_observed_lf(points, normals, colors, measured, ref, ref_valid, *, protec
     weighted by the reference density and 1 - protect (feathered region mask for brows/lips/eyes, where feature
     misalignment between photo and relight would read as a blotch). It is a smooth multiplicative field, so the photo's
     high-frequency detail is kept; texels with |dev| < tau (no defect) are unchanged byte for byte.
+    chroma_only: drop the luminance part of the log difference (the per-texel channel mean) before thresholding, so
+    only hue/tint blotches are corrected and brightness (shading, which the relight models only approximately) is kept.
     Returns (colors, report)."""
     points = np.asarray(points, float); normals = np.asarray(normals, float); colors = np.asarray(colors, float)
     measured = np.asarray(measured, bool); ref_valid = np.asarray(ref_valid, bool) & measured
@@ -514,6 +516,8 @@ def fix_observed_lf(points, normals, colors, measured, ref, ref_valid, *, protec
     if protect is not None:                 # features do not enter the ratio statistics either
         w = w*(np.asarray(protect, float)[sub] < .5)
     d = (lc - lr)*w[:, None]
+    if chroma_only:
+        d = d - d.mean(1, keepdims=True)
     ps, ns = points[sub], normals[sub]
     ds, dens = _coarse_blur(ps, ns, d, w, sigma)
     if trend > 0:
@@ -539,13 +543,16 @@ def fix_observed_lf(points, normals, colors, measured, ref, ref_valid, *, protec
         corr, _ = _coarse_blur(ps, ns, corr, np.ones(len(sub)), feather)
         if protect is not None:
             corr = corr*(1 - np.clip(np.asarray(protect, float)[sub], 0, 1))[:, None]
+    if chroma_only:                         # feathering keeps zero channel mean, but re-centre against rounding
+        corr = corr - corr.mean(1, keepdims=True)
     corr = np.where(np.abs(corr) < 1e-3, 0., corr)
     out = colors.copy()
     changed = np.abs(corr).max(1) > 0
     idx = sub[changed]
     out[idx] = np.clip(np.exp(lc[changed] + corr[changed]), 0, 1)
     lum = corr @ np.array([.2126, .7152, .0722])
-    return out, dict(status='applied', method='band-pass log(bake/relight) soft-threshold LF correction', sigma_m=sigma,
+    return out, dict(status='applied', method='band-pass log(bake/relight) soft-threshold LF correction'
+                     + (' (chroma only)' if chroma_only else ''), sigma_m=sigma,
                      trend_m=trend, tau=tau, max_corr=max_corr, texels=int(changed.sum()), observed=int(len(sub)),
                      corr_lum_p99_abs=float(np.percentile(np.abs(lum), 99)), corr_max_abs=float(np.abs(corr).max()))
 
