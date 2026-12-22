@@ -331,7 +331,7 @@ def complete_with_prior(prior, res, yy, xx, fused, weight, measured, points, nor
 
 
 def synthesize_detail(points, normals, colors, measured, weight, target, *, min_weight=.5, lowpass=.0012, patch=.006,
-                      region_k=2048, gain=1., clip=2.5, seed=0):
+                      region_k=2048, gain=1., clip=2.5, seed=0, source=None):
     """Per-region high-frequency detail for prior-filled texels (2026-12-20, mh-texsource.md "Border detail").
 
     The completion (prior LF + harmonic residual, then texture_completion.feather) is smooth: next to pore-detailed
@@ -343,11 +343,14 @@ def synthesize_detail(points, normals, colors, measured, weight, target, *, min_
          (ear_texture.exemplar_residual, but seeded from the same region instead of the whole face);
       3. the copied field is scaled to sqrt(max(s_obs^2 - s_fill^2, 0)) per channel, s_fill the detail the fill
          already has (prior HF modes), and clipped to +-clip x s_obs, so filled texels never exceed observed detail.
+    source: optional bool mask of measured texels allowed as statistics/exemplar (keeps stubble out); ignored if it leaves < 256.
     Returns (colors with detail on target texels, report). Non-target texels are unchanged byte for byte."""
     from scipy.spatial import cKDTree
     from .ear_texture import surface_lowpass
     points = np.asarray(points, float); colors = np.asarray(colors, float)
     src = np.asarray(measured, bool) & (np.asarray(weight, float) >= min_weight)
+    if source is not None and (src & source).sum() >= 256:
+        src &= np.asarray(source, bool)
     target = np.asarray(target, bool) & ~np.asarray(measured, bool)
     if src.sum() < 256 or not target.any():
         return colors, dict(status='skipped', source_texels=int(src.sum()), target_texels=int(target.sum()))

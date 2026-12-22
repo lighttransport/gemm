@@ -712,6 +712,45 @@ def anchor_tone(colors, measured, reference, *, strength=1., deadband=.02):
     return out, report
 
 
+def fine_contrast(colors, weight, measured, yy, xx, res, points, raw_log_lum, *, sigma_m=.0015):
+    """Fine-detail contrast of the photographed skin (2026-12-22, mh-texsource.md "Rough shaded skin").
+
+    Returns (hf, e, ref): the log-RGB high-pass (surface scale sigma_m), its local luminance std e (window 2 sigma_m), and
+    ref, the median e over the face's own smooth lit skin (brighter part of the photo, away from shadow borders)."""
+    from scipy.ndimage import gaussian_filter
+    ok = np.asarray(measured, bool) & (np.asarray(weight) > 0)
+    grid = np.full((res, res, 3), np.nan); grid[yy, xx] = points
+    texel_m = float(np.nanmedian(np.linalg.norm(grid[:, 1:]-grid[:, :-1], axis=-1)))
+    lg = np.log(np.clip(colors, 1e-4, None))
+    def smooth(v, sel, sig):
+        den = gaussian_filter(_scatter(sel.astype(float), yy, xx, res), sig)
+        return (gaussian_filter(_scatter(np.where(sel, v, 0.), yy, xx, res), sig)/np.maximum(den, 1e-6))[yy, xx]*sel
+    sig = max(sigma_m/max(texel_m, 1e-6), .7)
+    hf = np.stack([(lg[:, k] - smooth(lg[:, k], ok, sig))*ok for k in range(3)], 1)
+    e = np.sqrt(smooth((hf @ np.array([.2126, .7152, .0722]))**2, ok, 2*sig))
+    lit = ok & np.isfinite(raw_log_lum)
+    lf = smooth(np.where(lit, raw_log_lum, 0.), lit, max(.004/max(texel_m, 1e-6), 1.))
+    grad = np.hypot(*np.gradient(_scatter(lf, yy, xx, res)))[yy, xx]
+    if lit.sum() < 1000:
+        return hf, e, None
+    sel = lit & (lf > np.percentile(lf[lit], 60)) & (grad < np.percentile(grad[lit], 60))
+    return hf, e, (float(np.median(e[sel])) if sel.sum() >= 300 else None)
+
+
+def cap_fine_contrast(colors, hf, e, ref, measured, *, ratio=1.3, floor=.06, protect=None):
+    """Shaded skin under a skimming key carries relief shadows and lit stubble hairs as albedo grain (s6_blond 2.3x its lit
+    skin). Scale the high-pass by limit/e where e > limit = max(ratio*ref, floor); low frequencies are unchanged and
+    texels under the limit or protected (0..1) stay as they are."""
+    limit = max(ratio*ref, floor)
+    drop = np.where(np.asarray(measured, bool), 1 - np.minimum(1., limit/np.maximum(e, 1e-9)), 0.)
+    if protect is not None:
+        drop = drop*(1 - np.clip(protect, 0, 1))
+    out = np.array(colors, float); sel = drop > 0
+    out[sel] = np.clip(out[sel]*np.exp(-drop[sel, None]*hf[sel]), 0, 1)
+    return out, dict(status='applied', ratio=ratio, floor=floor, ref=ref, limit=float(limit), texels=int((drop > .05).sum()),
+                     fraction=float((drop > .05).sum()/max(np.count_nonzero(measured), 1)))
+
+
 def _scatter(v, yy, xx, res):
     img = np.zeros((res, res)); img[yy, xx] = v
     return img
@@ -1412,7 +1451,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         rim_report.pop('lift', None); rim_report.pop('rim_ids', None)
         accum = lifted_rim*weight[:,None]
         shadow_report = dict(shadow_report or {}, rim=rim_report)
-    shade_report = tone_before = None
+    shade_report = tone_before = raw_log_lum = None
     if skin_prior is not None and _os.environ.get('VHUMAN_SHADE_CHROMA', '1') not in ('', '0') and measured.any():
         # Orange shade blotches (mh-texsource.md "Orange shade blotches", 2026-12-21): photographed shade keeps its warm
         # chroma after the luminance lifts. Default on, VHUMAN_SHADE_CHROMA=0 off (value = strength); deadband .1 keeps the bench level (front/40/90 .0271/.0303/.0301);
@@ -1504,6 +1543,26 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         toned, tone_report = anchor_tone(accum/np.maximum(weight[:,None],1e-9), measured, tone_before, strength=tone_strength)
         accum = np.where(measured[:, None], toned*weight[:, None], accum)
         shadow_report = dict(shadow_report or {}, tone_anchor=tone_report)
+    fine_source = None
+    fine_cap, fine_src = (float(_os.environ.get(k, '1.3') or 0) for k in ('VHUMAN_FINE_CAP', 'VHUMAN_FINE_SRC'))
+    if raw_log_lum is not None and (fine_cap > 0 or fine_src > 0):
+        # Rough shaded skin (mh-texsource.md, 2026-12-22; default on, 0 = off). Values are ratios to the face's smooth lit skin,
+        # VHUMAN_FINE_FLOOR an absolute log std floor. VHUMAN_FINE_CAP limits photographed fine contrast; VHUMAN_FINE_SRC keeps
+        # rougher skin (stubble) out of the fill detail.
+        fused_now = accum/np.maximum(weight[:,None],1e-9)
+        hf_, e_, ref_ = fine_contrast(fused_now, weight, measured, yy, xx, res, neutral_points, raw_log_lum)
+        floor_ = float(_os.environ.get('VHUMAN_FINE_FLOOR', '.06'))
+        if ref_ is not None and fine_src > 0:
+            fine_source = e_ <= max(fine_src*ref_, floor_)
+        if ref_ is not None and fine_cap > 0:
+            from .skin_prior import feature_protect_vertices, _coarse_blur
+            pv = feature_protect_vertices(); prot = None
+            if len(pv) == len(neutral):
+                prot = (pv[triangles[t]]*b).sum(1)
+                prot = np.clip(2*_coarse_blur(neutral_points, neutral_normals, prot[:, None], np.ones(len(prot)), .004)[0][:, 0], 0, 1)
+            capped, cap_report = cap_fine_contrast(fused_now, hf_, e_, ref_, measured, ratio=fine_cap, floor=floor_, protect=prot)
+            accum = np.where(measured[:, None], capped*weight[:, None], accum)
+            shadow_report = dict(shadow_report or {}, fine_cap=cap_report)
     if not measured.any():
         raise ValueError('no visible skin texels; check camera and winding')
     color = np.zeros((res,res,3), float)
@@ -1584,7 +1643,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         from .skin_prior import synthesize_detail
         tgt = ~measured if ear_report is None else ~measured & (ear_dist > .013)
         completed, detail_report = synthesize_detail(neutral_points, neutral_normals, completed, measured, np.clip(weight, 0, 1), tgt,
-                                                     gain=float(_os.environ.get('VHUMAN_FILL_DETAIL', '1')))
+                                                     gain=float(_os.environ.get('VHUMAN_FILL_DETAIL', '1')), source=fine_source)
         completion_report = dict(completion_report, fill_detail=detail_report)
     if skin_prior is not None:
         from . import qwen_complete

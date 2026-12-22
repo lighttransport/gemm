@@ -538,5 +538,43 @@ class ToneAnchorTest(unittest.TestCase):
             np.testing.assert_array_equal(anchor_tone(other, measured, ref)[0], other)
 
 
+class FineContrastTest(unittest.TestCase):
+    def setUp(self):
+        self.res = 128; yy, xx = np.mgrid[0:self.res, 0:self.res]; self.yy, self.xx = yy.ravel(), xx.ravel()
+        self.p = np.stack([self.xx*.0005, self.yy*.0005, 0*self.xx], 1)
+        rng = np.random.default_rng(0)
+        self.shade = self.xx >= 80
+        self.grain = rng.normal(0, 1, len(self.p))*np.where(self.shade, .2, .06)
+        self.rgb = np.array([.45, .28, .2])*np.exp(self.grain)[:, None]
+        self.raw = np.where(self.shade, -2., 0.)
+        self.m = np.ones(len(self.p), bool)
+
+    def test_caps_only_rough_shade(self):
+        from server.vhuman.reconstruction.materials import fine_contrast, cap_fine_contrast
+        a = (self.rgb, np.ones(len(self.p)), self.m, self.yy, self.xx, self.res, self.p, self.raw)
+        hf, e, ref = fine_contrast(*a)
+        protect = (self.yy < 20).astype(float)
+        out, rep = cap_fine_contrast(self.rgb, hf, e, ref, self.m, ratio=1.3, floor=.01, protect=protect)
+        e2 = fine_contrast(out, *a[1:])[1]
+        core = (self.xx > 90) & (self.yy > 30)
+        self.assertLess(np.median(e2[core]), 1.45*ref)
+        self.assertGreater(np.median(e[core]), 2.5*ref)
+        np.testing.assert_array_equal(out[protect > 0], self.rgb[protect > 0])
+        np.testing.assert_array_equal(out[self.xx < 60], self.rgb[self.xx < 60])                 # lit pores untouched
+        self.assertLess(abs(np.log(out[core]/self.rgb[core]).mean()), .01)                       # low frequencies kept
+        self.assertGreater(np.corrcoef(np.log(out[core, 1]), self.grain[core])[0, 1], .9)
+        np.testing.assert_array_equal(cap_fine_contrast(self.rgb, hf, e, ref, self.m, floor=1.)[0], self.rgb)
+
+    def test_fill_detail_source_mask(self):
+        from server.vhuman.reconstruction.skin_prior import synthesize_detail
+        measured = self.xx < 110; rgb = self.rgb.copy(); rgb[~measured] = [.45, .28, .2]
+        n = np.tile([0., 0., 1.], (len(rgb), 1)); w = np.ones(len(rgb))
+        rough, _ = synthesize_detail(self.p, n, rgb, measured, w, ~measured)
+        calm, _ = synthesize_detail(self.p, n, rgb, measured, w, ~measured, source=~self.shade)
+        std = lambda c: np.log(c[~measured, 1]).std()
+        self.assertLess(std(calm), .6*std(rough))
+        np.testing.assert_array_equal(calm[measured], rgb[measured])
+
+
 if __name__ == "__main__":
     unittest.main()
