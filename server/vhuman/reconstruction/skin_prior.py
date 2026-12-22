@@ -38,6 +38,7 @@ class SkinPrior:
         self.sha256 = file_sha256(self.path)
         if expected_sha256 and expected_sha256 != self.sha256:
             raise ValueError('skin prior hash mismatch')
+        self._gaps = {}
         z = np.load(self.path)
         self.res = int(z['res']); self.lf_res = int(z['lf_res'])
         self.mask = z['mask'].astype(bool)
@@ -50,6 +51,8 @@ class SkinPrior:
         self.hf_std = z['hf_std'].astype(np.float32) if 'hf_std' in z.files else None
         self.normal_mean = z['normal_mean'].astype(np.float32) if 'normal_mean' in z.files else None
         self.cavity_mean = z['cavity_mean'].astype(np.float32) if 'cavity_mean' in z.files else None
+        if self.cavity_mean is not None:
+            self.cavity_mean = self.close_gaps(self.cavity_mean, self.res)
         report = self.path.with_name(self.path.stem + '.report.json')
         self.report = json.loads(report.read_text()) if report.is_file() else {}
 
@@ -137,7 +140,21 @@ class SkinPrior:
         img = img + hf_mean
         if coeffs.get('hf') is not None and res == self.res:
             img = img + (coeffs['hf'] @ self.hf_basis).reshape(res, res, 3)
-        return img.astype(np.float32)
+        return self.close_gaps(img.astype(np.float32), res)
+
+    def close_gaps(self, img, res):
+        """Texels without prior data (the line between the lips, parts of the ears) take the nearest texel that has some.
+        Their stored log value is 0, which is white: it was painted as a bright bar into every mouth (2026-12-22). The cavity
+        map had the same hole."""
+        if res not in self._gaps:
+            from scipy.ndimage import distance_transform_edt
+            mask = self.resampled(res)[0]
+            gap = np.nonzero(~mask)
+            near = distance_transform_edt(~mask, return_distances=False, return_indices=True) if mask.any() else None
+            self._gaps[res] = (gap, tuple(n[gap] for n in near) if near is not None else gap)
+        gap, near = self._gaps[res]
+        img[gap] = img[near]
+        return img
 
     def coefficient_norms(self, coeffs):
         out = dict(lf=float(np.sqrt(np.mean((coeffs['lf'] / np.maximum(self.lf_sigma, 1e-6)) ** 2))))
@@ -331,7 +348,7 @@ def complete_with_prior(prior, res, yy, xx, fused, weight, measured, points, nor
 
 
 def synthesize_detail(points, normals, colors, measured, weight, target, *, min_weight=.5, lowpass=.0012, patch=.006,
-                      region_k=2048, gain=1., clip=2.5, seed=0, source=None):
+                      region_k=2048, gain=1., clip=2.5, seed=0, source=None, density=1.):
     """Per-region high-frequency detail for prior-filled texels (2026-12-20, mh-texsource.md "Border detail").
 
     The completion (prior LF + harmonic residual, then texture_completion.feather) is smooth: next to pore-detailed
@@ -344,9 +361,10 @@ def synthesize_detail(points, normals, colors, measured, weight, target, *, min_
       3. the copied field is scaled to sqrt(max(s_obs^2 - s_fill^2, 0)) per channel, s_fill the detail the fill
          already has (prior HF modes), and clipped to +-clip x s_obs, so filled texels never exceed observed detail.
     source: optional bool mask of measured texels allowed as statistics/exemplar (keeps stubble out); ignored if it leaves < 256.
+    density: texels per texel of the 1024 atlas (ear_texture.thin).
     Returns (colors with detail on target texels, report). Non-target texels are unchanged byte for byte."""
     from scipy.spatial import cKDTree
-    from .ear_texture import surface_lowpass
+    from .ear_texture import surface_lowpass, thin
     points = np.asarray(points, float); colors = np.asarray(colors, float)
     src = np.asarray(measured, bool) & (np.asarray(weight, float) >= min_weight)
     if source is not None and (src & source).sum() >= 256:
@@ -357,25 +375,25 @@ def synthesize_detail(points, normals, colors, measured, weight, target, *, min_
     rng = np.random.default_rng(seed)
     log = np.log(np.maximum(colors, 1e-4))
     sp = points[src]
-    hp_src = log[src] - surface_lowpass(sp, log[src], lowpass, k=32)
+    hp_src = log[src] - surface_lowpass(sp, log[src], lowpass, k=32, density=density)
     hp_src -= np.median(hp_src, 0)
     tp = points[target]
-    hp_tgt = log[target] - surface_lowpass(tp, log[target], lowpass, k=32)
+    hp_tgt = log[target] - surface_lowpass(tp, log[target], lowpass, k=32, density=density)
     cells = np.floor(tp/patch).astype(np.int64)
     _, cell_id = np.unique(cells, axis=0, return_inverse=True); cell_id = cell_id.ravel()
     nc = cell_id.max()+1; cnt = np.bincount(cell_id, minlength=nc)
     centres = np.stack([np.bincount(cell_id, tp[:, c], nc) for c in range(3)], 1)/np.maximum(cnt[:, None], 1)
     tree = cKDTree(sp)
-    k = min(region_k, len(sp))
-    _, near = tree.query(centres, k=k)
-    near = near.reshape(nc, -1)
+    pool = thin(len(sp), density); k = min(region_k, len(pool))
+    _, near = (tree if len(pool) == len(sp) else cKDTree(sp[pool])).query(centres, k=k)
+    near = pool[near.reshape(nc, -1)]
     s_obs = 1.4826*np.median(np.abs(hp_src[near]), 1)                               # (nc,3) robust region std
     pick = near[np.arange(nc), rng.integers(0, near.shape[1], nc)]
     query = sp[pick][cell_id] + (tp - centres[cell_id])
     d, j = tree.query(query)
     hp_clip = np.clip(hp_src, -clip*s_obs.max(0), clip*s_obs.max(0))
     field = hp_clip[j]*(d < patch)[:, None]
-    smooth = surface_lowpass(tp, field, patch*.18, normals=np.asarray(normals, float)[target], k=16)
+    smooth = surface_lowpass(tp, field, patch*.18, normals=np.asarray(normals, float)[target], k=16, density=density)
     field = field*.6 + smooth*.4                                                      # soften cell borders
     def cell_std(x):
         return np.sqrt(np.stack([np.bincount(cell_id, x[:, c]**2, nc) for c in range(3)], 1)/np.maximum(cnt[:, None], 1))
@@ -393,7 +411,7 @@ def synthesize_detail(points, normals, colors, measured, weight, target, *, min_
 
 
 def match_border_lf(points, normals, colors, measured, target, *, radius=.003, band=.006, k=256, min_side=.15, max_step=.5,
-                    obs_ref=None):
+                    obs_ref=None, density=1.):
     """Low-frequency match of filled texels to the observed side of the observed->filled border (2026-12-20,
     mh-texsource.md "Border detail"). A gradient-domain blend in metric surface space (crosses UV seams/islands):
     every target texel within `band` of observed skin gets the log-RGB offset o = LF_obs - LF_fill, both Gaussian
@@ -401,33 +419,36 @@ def match_border_lf(points, normals, colors, measured, target, *, radius=.003, b
     distance to the nearest observed texel). The offset field is itself surface-smoothed so it carries no texel
     noise. Measured texels are unchanged; |o| <= max_step (log). obs_ref (N,3, optional): colours the observed-side mean
     is read from instead of `colors` (robust_rim-corrected rim, so the fill is not pulled to a contaminated fringe).
-    Returns (colors, report)."""
+    density: texels per texel of the 1024 atlas (ear_texture.thin). Returns (colors, report)."""
     from scipy.spatial import cKDTree
-    from .ear_texture import surface_lowpass
+    from .ear_texture import surface_lowpass, thin
     points = np.asarray(points, float); normals = np.asarray(normals, float); colors = np.asarray(colors, float)
     measured = np.asarray(measured, bool)
     target = np.asarray(target, bool) & ~measured
     if measured.sum() < 64 or not target.any():
         return colors, dict(status='skipped')
-    dist, _ = cKDTree(points[measured]).query(points[target])
+    dist, _ = cKDTree(points[measured]).query(points[target], distance_upper_bound=band)      # unbounded: minutes for the back of the head
     near = np.flatnonzero(target)[dist < band]
     if not len(near):
         return colors, dict(status='skipped', reason='no target texel near observed skin')
     log = np.log(np.maximum(colors, 1e-4))
-    d, j = cKDTree(points).query(points[near], k=min(k, len(points)))
-    g = np.exp(-.5*(d/radius)**2)*((normals[near, None]*normals[j]).sum(-1) > .7)
-    side = measured[j]
-    wo = (g*side).sum(1); wf = (g*~side).sum(1)
     log_o = log if obs_ref is None else np.log(np.maximum(np.asarray(obs_ref, float), 1e-4))
-    lo = ((g*side)[..., None]*log_o[j]).sum(1)/np.maximum(wo, 1e-9)[:, None]
-    lf = ((g*~side)[..., None]*log[j]).sum(1)/np.maximum(wf, 1e-9)[:, None]
+    pool = thin(len(points), density); tree = cKDTree(points[pool]); wo = np.empty(len(near)); wf = np.empty(len(near)); lo = np.empty((len(near), 3)); lf = np.empty((len(near), 3))
+    for s in range(0, len(near), 2048):                                 # small chunks: the k = 256 window of all texels is gigabytes
+        q = slice(s, s+2048)
+        d, j = tree.query(points[near[q]], k=min(k, len(pool)), workers=search_threads()); j = pool[j]
+        g = np.exp(-.5*(d/radius)**2)*((normals[near[q], None]*normals[j]).sum(-1) > .7)
+        side = measured[j]; go = g*side; gf = g*~side
+        wo[q] = go.sum(1); wf[q] = gf.sum(1)
+        lo[q] = (go[..., None]*log_o[j]).sum(1)/np.maximum(wo[q], 1e-9)[:, None]
+        lf[q] = (gf[..., None]*log[j]).sum(1)/np.maximum(wf[q], 1e-9)[:, None]
     tot = wo + wf
     ok = (wo > min_side*tot) & (wf > min_side*tot)
     off = np.where(ok[:, None], np.clip(lo - lf, -max_step, max_step), 0.)
     wgt = ok.astype(float)
     # spread the offset to band texels whose own window saw only one side, and remove texel noise
-    num = surface_lowpass(points[near], off*wgt[:, None], radius, normals=normals[near], k=64)
-    den = surface_lowpass(points[near], wgt[:, None], radius, normals=normals[near], k=64)
+    num = surface_lowpass(points[near], off*wgt[:, None], radius, normals=normals[near], k=64, density=density)
+    den = surface_lowpass(points[near], wgt[:, None], radius, normals=normals[near], k=64, density=density)
     off = num/np.maximum(den, 1e-3)*(den > 1e-3)
     t = np.clip(dist[dist < band]/band, 0, 1); fade = 1 - t*t*(3 - 2*t)
     out = colors.copy()
@@ -446,8 +467,9 @@ def _texel_spacing(points, n=4096, seed=0):
     return float(np.median(d[:, 1]))
 
 
-def _components(points, mask, radius):
-    """Connected components of the masked texels on the surface (radius graph in metric space: crosses UV seams)."""
+def _components(points, mask, radius, links=None):
+    """Connected components of the masked texels on the surface (radius graph in metric space: crosses UV seams).
+    links (M,2): further pairs of texels that belong together at any distance, see _atlas_cells."""
     from scipy.spatial import cKDTree
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
@@ -455,12 +477,33 @@ def _components(points, mask, radius):
     if not len(ids):
         return ids, np.zeros(0, int), 0
     pairs = cKDTree(np.asarray(points, float)[ids]).query_pairs(radius, output_type='ndarray')
+    if links is not None:
+        links = links[mask[links].all(1)]
+        pairs = np.concatenate([pairs, np.searchsorted(ids, links)])
     g = coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(len(ids), len(ids)))
     n, lab = connected_components(g, directed=False)
     return ids, lab, n
 
 
-def clean_observed_mask(points, measured, *, normals=None, majority_sigma=.0015, hole_m2=3e-6, island_m2=2e-6, eligible=None):
+def _atlas_cells(points, uv, max_link=.004):
+    """Neighbouring texels of the atlas (M,2) and the relative size of every texel (N,), 1 = typical.
+    The atlas is stretched on the nose, the lips and the chin: at 1K their texels are .8-.9 mm apart, cheek texels .5 mm.
+    max_link (m): texels of different charts may touch in the atlas but are far apart on the head."""
+    yy, xx, res = uv
+    points = np.asarray(points, float)
+    grid = np.full((res, res), -1, np.int64); grid[yy, xx] = np.arange(len(points))
+    links = []; step = []
+    for right in (grid[np.clip(yy+1, 0, res-1), xx], grid[yy, np.clip(xx+1, 0, res-1)]):
+        i = np.arange(len(points)); ok = (right >= 0) & (right != i)
+        d = np.full((len(points), 3), np.nan); d[ok] = points[right[ok]]-points[ok]
+        ok[ok] = np.linalg.norm(d[ok], axis=1) < max_link
+        links.append(np.stack([i[ok], right[ok]], 1)); step.append(np.where(ok[:, None], d, np.nan))
+    area = np.linalg.norm(np.cross(step[0], step[1]), axis=1)
+    typical = np.nanmedian(area) if np.isfinite(area).any() else 1.
+    return np.concatenate(links), np.where(np.isfinite(area), area/max(typical, 1e-12), 1.)
+
+
+def clean_observed_mask(points, measured, *, normals=None, majority_sigma=.0015, hole_m2=3e-6, island_m2=2e-6, eligible=None, uv=None):
     """Morphological clean-up of the observed mask on the surface (2026-12-21, mh-texsource.md "Observed -> fill
     compositing"). The gates drop scattered texels inside photographed skin; the fill then shows through many tiny
     holes (mottling). All operations are in metric surface space (voxel-splat Gaussian / radius graph), so UV seams are
@@ -472,10 +515,15 @@ def clean_observed_mask(points, measured, *, normals=None, majority_sigma=.0015,
     Interior holes (`closed`) are still completed by the fill (no photo value exists for them); the compositing treats
     them as part of the observed region, so no per-hole border transition is carved around them. Regions much larger
     than sigma are never changed. `eligible` (bool) restricts which unobserved texels may be closed.
+    uv=(yy, xx, res): atlas neighbours always belong together and every texel counts with its own area. Without it, texels
+    farther apart than 1.5 x the median spacing have no neighbour: every texel of the lips and the nose tip was dropped
+    as an island (2026-12-22).
     Returns (measured, closed, report); closed is disjoint from measured."""
     points = np.asarray(points, float); measured = np.asarray(measured, bool)
     elig = np.ones(len(points), bool) if eligible is None else np.asarray(eligible, bool)
-    h = _texel_spacing(points); area = h*h; r = 1.5*h
+    h = _texel_spacing(points); r = 1.5*h
+    links, area = _atlas_cells(points, uv) if uv is not None else (None, np.ones(len(points)))
+    area = area*h*h
     closed = np.zeros(len(points), bool); maj_drop = maj_close = 0
     if majority_sigma > 0:
         nrm = np.zeros_like(points) + [0, 0, 1.] if normals is None else np.asarray(normals, float)
@@ -485,20 +533,27 @@ def clean_observed_mask(points, measured, *, normals=None, majority_sigma=.0015,
         drop = measured & (frac < .5); maj_drop = int(drop.sum())
         measured = measured & ~drop
         c = ~measured & elig & (frac >= .5); maj_close = int(c.sum()); closed |= c
-    ids, lab, n = _components(points, measured, r)
-    cnt = np.bincount(lab, minlength=n) if n else np.zeros(0, int)
-    small = cnt*area < island_m2
+    ids, lab, n = _components(points, measured, r, links)
+    small = np.bincount(lab, area[ids], n) < island_m2 if n else np.zeros(0, bool)
     drop = np.zeros(len(points), bool); drop[ids[small[lab]]] = True
     out = measured & ~drop
     closed &= ~out
-    ids, lab, n = _components(points, ~out & ~closed & elig, r)
-    cnt = np.bincount(lab, minlength=n) if n else np.zeros(0, int)
-    hole = cnt*area < hole_m2
+    ids, lab, n = _components(points, ~out & ~closed & elig, r, links)
+    hole = np.bincount(lab, area[ids], n) < hole_m2 if n else np.zeros(0, bool)
     closed[ids[hole[lab]]] = True
     return out, closed, dict(method='surface majority filter + radius-graph components (1.5 texel spacings)', texel_m=h,
                              majority_sigma_m=majority_sigma, majority_dropped=maj_drop, majority_closed=maj_close,
                              hole_m2=hole_m2, island_m2=island_m2, islands_dropped=int(small.sum()),
                              island_texels=int(drop.sum()), holes_closed=int(hole.sum()), closed_texels=int(closed.sum()))
+
+
+def search_threads():
+    """Threads of one nearest-neighbour search: OMP_NUM_THREADS when set, else 4. Results do not depend on it."""
+    import os
+    try:
+        return max(int(os.environ.get('OMP_NUM_THREADS', '4').split(',')[0]), 1)
+    except ValueError:
+        return 4
 
 
 def _coarse_blur(points, normals, values, weights, sigma, *, k=48, normal_dot=.5):
@@ -510,17 +565,22 @@ def _coarse_blur(points, normals, values, weights, sigma, *, k=48, normal_dot=.5
     points = np.asarray(points, float); normals = np.asarray(normals, float)
     values = np.asarray(values, float); weights = np.asarray(weights, float)
     cell = sigma/2
-    key = np.floor(points/cell).astype(np.int64)
-    _, vid = np.unique(key, axis=0, return_inverse=True); vid = vid.ravel(); nv = vid.max()+1
+    key = np.floor(points/cell).astype(np.int64); key -= key.min(0); span = key.max(0)+1
+    _, vid = np.unique((key[:, 0]*span[1]+key[:, 1])*span[2]+key[:, 2], return_inverse=True); vid = vid.ravel(); nv = vid.max()+1
     acc = lambda x: np.stack([np.bincount(vid, x[:, c], nv) for c in range(x.shape[1])], 1)
     cnt = np.bincount(vid, minlength=nv).astype(float)
     cen = acc(points)/cnt[:, None]
     nrm = acc(normals); nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-9)
     ws = np.bincount(vid, weights, nv); vs = acc(values*weights[:, None])
-    d, j = cKDTree(cen).query(points, k=min(k, nv))
-    g = np.exp(-.5*(d/sigma)**2)*((normals[:, None]*nrm[j]).sum(-1) > normal_dot)
-    num = np.einsum('nk,nkc->nc', g, vs[j]); den = (g*ws[j]).sum(1); full = (g*cnt[j]).sum(1)
-    return num/np.maximum(den, 1e-12)[:, None], den/np.maximum(full, 1e-12)
+    tree = cKDTree(cen); out = np.empty((len(points), values.shape[1])); density = np.empty(len(points))
+    for s in range(0, len(points), 4096):                               # small chunks keep the k-neighbour arrays in the cache
+        q = slice(s, s+4096)
+        d, j = tree.query(points[q], k=min(k, nv), workers=search_threads())
+        d = d.reshape(len(d), -1); j = j.reshape(len(j), -1)
+        g = np.exp(-.5*(d/sigma)**2)*((normals[q][:, None]*nrm[j]).sum(-1) > normal_dot)
+        num = np.einsum('nk,nkc->nc', g, vs[j]); den = (g*ws[j]).sum(1); full = (g*cnt[j]).sum(1)
+        out[q] = num/np.maximum(den, 1e-12)[:, None]; density[q] = den/np.maximum(full, 1e-12)
+    return out, density
 
 
 def blend_observed_fill(points, normals, colors, measured, closed, target, *, lf_sigma=.003, lf_width=.006, min_density=.05,

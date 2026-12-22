@@ -203,6 +203,48 @@ class SkinTests(unittest.TestCase):
             self.assertEqual(fallback['lips'], [0.,1.05,.4,.16])
 
 
+class LipGateTest(unittest.TestCase):
+    """The colour gate drops hair and cloth remnants, not the lips (materials.gate_skin protect)."""
+    def test_lips_keep_shine_and_lose_only_the_line_between_them(self):
+        from .reconstruction.materials import gate_skin
+        yy, xx = [a.ravel() for a in np.mgrid[0:80, 0:80]]
+        p = np.stack([xx*.0005, yy*.0005, np.zeros(len(xx))], 1)
+        skin = np.tile([.45, .28, .2], (len(p), 1))
+        lips = (yy >= 30) & (yy < 50) & (xx >= 15) & (xx < 65)                  # 10 mm high
+        skin[lips] = [.35, .14, .13]
+        line = lips & (yy >= 39) & (yy < 41); skin[line] = [.03, .012, .012]   # the shadow between them
+        shine = lips & (yy == 34) & (xx > 30) & (xx < 40); skin[shine] = [.6, .56, .55]
+        cloth = (yy < 6) & (xx < 20); skin[cloth] = [.02, .02, .02]
+        w = np.ones(len(p)); m = np.ones(len(p), bool)
+        out, _ = gate_skin(skin, w, m, p, edge_m=0, protect=lips)
+        self.assertFalse(out[line].any()); self.assertFalse(out[cloth].any())
+        self.assertTrue(out[shine].all())
+        self.assertGreater(out[lips].mean(), .85)
+        self.assertFalse(out[(yy == 7) & (xx < 20)].any())                        # cloth still takes its rim with it
+        old, _ = gate_skin(skin, w, m, p, edge_m=0)
+        self.assertLess(old[lips].mean(), .5)
+
+
+    def test_border_between_closed_lips_follows_the_dark_line(self):
+        from .reconstruction.materials import LIP_LOWER, LIP_UPPER, other_lip
+        from .reconstruction.pipeline import lip_mask
+        rgb = np.full((120, 160, 3), 150, np.uint8); lab = np.ones((120, 160), int); sure = np.ones((120, 160))
+        lab[40:60, 30:130] = 12; lab[60:82, 30:130] = 13                        # the parser's border: row 60
+        line = 63+np.round(1.5*np.sin(np.arange(160)/20)).astype(int)            # the photo's: about row 63
+        for x in range(30, 130):
+            rgb[line[x]-1:line[x]+1, x] = 40
+        old, new = lip_mask(lab, sure), lip_mask(lab, sure, rgb, 180.)
+        self.assertEqual(set(np.unique(new)), {0, LIP_UPPER, LIP_LOWER})
+        np.testing.assert_array_equal(old > 0, new > 0)                          # only the border between them moves
+        found = np.array([np.flatnonzero(new[:, x] == LIP_LOWER).min() for x in range(35, 125)])
+        self.assertLessEqual(np.abs(found-line[35:125]).max(), 1)
+        lab[56:66, 30:130] = 11                                                  # open mouth: the parser's borders stay
+        np.testing.assert_array_equal(lip_mask(lab, sure, rgb, 180.), lip_mask(lab, sure))
+        upper, lower = np.array([1., 1., 0., 0., 0.]), np.array([0., 0., 1., 1., 0.])
+        seen = np.array([LIP_UPPER, LIP_LOWER, LIP_UPPER, LIP_LOWER, LIP_LOWER])
+        np.testing.assert_array_equal(other_lip(seen, upper, lower), [False, True, True, False, False])
+
+
 class BorderFillTests(unittest.TestCase):
     """reconstruction.skin_prior border LF match + per-region detail (mh-texsource.md "Border detail")."""
     def setUp(self):
@@ -245,6 +287,42 @@ class BorderFillTests(unittest.TestCase):
         self.assertFalse((closed & out).any())
         np.testing.assert_array_equal(out[self.p[:, 0] < .028], m[self.p[:, 0] < .028])            # large regions kept
         self.assertFalse(out[self.p[:, 0] > .032].any() or closed[self.p[:, 0] > .032].any())
+
+    def test_mask_clean_keeps_stretched_skin(self):
+        """The atlas is stretched on the lips and the nose: texels .9 mm apart instead of .5 are still one piece of skin."""
+        from .reconstruction.skin_prior import clean_observed_mask
+        res = 120
+        yy, xx = [a.ravel() for a in np.mgrid[0:res, 0:res]]
+        along = np.cumsum(np.where((np.arange(res) > 70) & (np.arange(res) < 95), .0009, .0005))
+        p = np.stack([along[xx], along[yy], np.zeros(len(xx))], 1); n = np.tile([0., 0., 1.], (len(p), 1))
+        lips = (yy > 72) & (yy < 93) & (xx > 72) & (xx < 93)
+        m = np.ones(len(p), bool)
+        spot = (abs(yy-83) < 2) & (abs(xx-83) < 2); m[spot] = False                          # a 3 x 3 hole, 7 mm^2 here
+        speck = (yy//2 == 10) & (xx//2 == 10)                                                 # 1 mm^2 of cheek
+        m[(abs(yy-20) < 9) & (abs(xx-20) < 9) & ~speck] = False
+        out, closed, _ = clean_observed_mask(p, m, normals=n, uv=(yy, xx, res), majority_sigma=0)
+        np.testing.assert_array_equal(out[lips], m[lips])
+        self.assertFalse(closed[spot].any())                                                  # too big for a pinhole
+        self.assertFalse(out[speck].any())
+        old, _, _ = clean_observed_mask(p, m, normals=n, majority_sigma=0)
+        self.assertLess(old[lips].mean(), .1)                                                 # what the plain radius did
+
+    def test_prior_has_no_white_gaps(self):
+        """Texels the prior has no data for take the colour next to them, not log value 0 = white."""
+        import tempfile
+        from .reconstruction.skin_prior import SkinPrior
+        res, lf = 64, 16
+        mask = np.ones((res, res), bool); mask[30:33, 10:50] = False
+        level = np.full((lf, lf, 3), np.log(.1), np.float32); level[7:9, 2:13] = np.log(.3)    # a coarse cell half without data
+        hf = (np.log(.1)-SkinPrior.upsample(level, res))*mask[..., None]
+        with tempfile.TemporaryDirectory() as tmp:
+            np.savez(tmp+'/p.npz', res=res, lf_res=lf, mask=mask, lf_mean=level, lf_basis=np.zeros((1, lf*lf*3), np.float32),
+                     lf_sigma=np.ones(1, np.float32), hf_mean=hf, cavity_mean=.2*mask)
+            prior = SkinPrior(tmp+'/p.npz')
+        np.testing.assert_allclose(prior.cavity_mean, .2)
+        for _ in range(2):
+            image = np.exp(prior.reconstruct(dict(lf=np.zeros(1, np.float32), hf=None, res=res)))
+            np.testing.assert_allclose(image, .1, rtol=1e-4)
 
     def test_rim_lift_removes_border_darkening_and_keeps_interior(self):
         from .reconstruction.materials import lift_rim

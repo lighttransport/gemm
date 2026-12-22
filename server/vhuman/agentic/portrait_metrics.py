@@ -10,6 +10,8 @@ All values x100 except lf_* and hf. Lower is better except hf (fill/observed det
   dipL/dipC      photographed rim (0-4 mm from the fill) vs interior (12-24 mm), prior-relative lum / chroma
   warm/cool      p95 of 3-texel-smoothed prior-relative log R/G (log B/G) over its face median, measured texels
   asymL/asymC    median |left - right| of 6 mm-smoothed log-lum / log-chroma between mirrored observed texels
+  lum            median linear luminance of the photographed face texels (plain value, neither x100 nor lower-is-better)
+  tone           its percentile among 167 MetaHuman base colours: 100 = brighter than any real skin tone in that set
 """
 import json
 import os
@@ -22,6 +24,7 @@ from scipy.spatial import cKDTree
 
 LUM = np.array([.2126, .7152, .0722])
 _PRIOR = {}
+MH_TONE = np.array([(0, .015), (1, .019), (5, .023), (50, .139), (95, .359), (99, .389), (100, .41)])      # (percentile, face luminance)
 
 
 def _mb(x, m, s):
@@ -110,15 +113,17 @@ def measure(dump, key='completed', prior=None):
     out['asymL'] = float(np.median(np.abs(d @ LUM)))*100 if both.sum() > 500 else float('nan')
     out['asymC'] = float(np.median(np.hypot(d[:, 0] - d[:, 1], d[:, 2] - d[:, 1])))*100 if both.sum() > 500 else float('nan')
     out['observed'] = float(m.mean())*100
+    out['lum'] = float(np.median((b @ LUM)[fm])) if fm.any() else float('nan')
+    out['tone'] = float(np.interp(np.log(max(out['lum'], 1e-4)), np.log(MH_TONE[:, 1]), MH_TONE[:, 0])) if fm.any() else float('nan')
     return out
 
 
-COLS = ('lf_med', 'lf_p90', 'hf', 'mott', 'dchrR', 'dipL', 'dipC', 'warm', 'cool', 'asymL', 'asymC', 'observed')
+COLS = ('lf_med', 'lf_p90', 'hf', 'mott', 'dchrR', 'dipL', 'dipC', 'warm', 'cool', 'asymL', 'asymC', 'observed', 'lum', 'tone')
 
 
 def table(results):
     """Markdown table for {name: metrics}."""
-    fmt = lambda k, v: f'{v:.3f}' if k.startswith('lf') else f'{v:.2f}'
+    fmt = lambda k, v: f'{v:.3f}' if k.startswith('l') else f'{v:.2f}'
     lines = ['| portrait | ' + ' | '.join(COLS) + ' |', '|' + '---|'*(len(COLS) + 1)]
     for n, q in results.items():
         lines.append(f'| {n} | ' + ' | '.join(fmt(k, q[k]) for k in COLS) + ' |')

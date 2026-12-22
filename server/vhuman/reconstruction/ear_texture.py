@@ -37,12 +37,18 @@ def atlas_surface(points, triangles, triangle_uvs, resolution, normals=None):
     return ids, valid, texel_points, texel_normals, bary[valid].astype(float)
 
 
-def surface_lowpass(points, values, radius, *, normals=None, weights=None, normal_dot=.5, k=48):
+def thin(n, density, seed=0):
+    """Indices of a random 1/density share of n texels (all of them up to density 1). Neighbour counts were tuned on the 1024 atlas;
+    on a finer one (density = texels per 1024-atlas texel) searching only this share makes the same count reach equally far."""
+    return np.arange(n) if density <= 1 else np.flatnonzero(np.random.default_rng(seed).random(n) < 1/density)
+
+
+def surface_lowpass(points, values, radius, *, normals=None, weights=None, normal_dot=.5, k=48, density=1.):
     """Gaussian surface-neighbourhood average (k nearest, normal-compatible)."""
     points, values = np.asarray(points, float), np.asarray(values, float)
     w0 = np.ones(len(points)) if weights is None else np.asarray(weights, float)
-    tree = cKDTree(points)
-    d, j = tree.query(points, k=min(k, len(points)))
+    pool = thin(len(points), density)
+    d, j = cKDTree(points[pool]).query(points, k=min(k, len(pool))); j = pool[j]
     g = np.exp(-(d/radius)**2)*w0[j]
     if normals is not None:
         g *= ((normals[:, None]*normals[j]).sum(-1) > normal_dot)
@@ -83,7 +89,7 @@ def half_illumination(normals, lighting):
 
 
 def exemplar_residual(target_points, target_normals, source_points, source_log, *, radius=.0012, seed=0,
-                      patch=.006, clip=2.):
+                      patch=.006, clip=2., density=1.):
     """Transfer high-pass log-RGB residual from photographed source skin.
 
     Target texels are grouped into ~``patch``-sized surface cells; each cell
@@ -92,7 +98,7 @@ def exemplar_residual(target_points, target_normals, source_points, source_log, 
     """
     rng = np.random.default_rng(seed)
     source_points = np.asarray(source_points, float)
-    low = surface_lowpass(source_points, source_log, radius)
+    low = surface_lowpass(source_points, source_log, radius, density=density)
     residual = source_log-low
     residual -= np.median(residual, 0)
     # Pore-scale only: clip creases/wrinkle lines (heavy tails) at 2 robust sigma.
@@ -110,7 +116,7 @@ def exemplar_residual(target_points, target_normals, source_points, source_log, 
     d, j = tree.query(query)
     out = residual[j]*(d < patch)[:, None]
     # Blend cell borders by a light surface low-pass of the transferred field.
-    smooth = surface_lowpass(np.asarray(target_points), out, patch*.18, normals=target_normals, k=16)
+    smooth = surface_lowpass(np.asarray(target_points), out, patch*.18, normals=target_normals, k=16, density=density)
     return out*.6+smooth*.4
 
 

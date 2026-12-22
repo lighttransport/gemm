@@ -14,6 +14,14 @@ import numpy as np
 DETAIL_GAIN = 1.1
 
 
+def enlarge(x, k):
+    """Bilinear enlargement of (H, W[, C]) by the integer k, texel centres aligned."""
+    from scipy.ndimage import map_coordinates
+    h, w = x.shape[:2]; yy, xx = np.mgrid[:h*k, :w*k].astype(np.float32); at = [(yy+.5)/k-.5, (xx+.5)/k-.5]
+    f = lambda a: map_coordinates(a.astype(np.float32), at, order=1, mode='nearest')
+    return f(x) if x.ndim == 2 else np.stack([f(x[..., c]) for c in range(x.shape[-1])], -1)
+
+
 class NormalPrior:
     def __init__(self, path):
         self.path = Path(path)
@@ -24,13 +32,17 @@ class NormalPrior:
         self.convention = str(z['convention'])
 
     def xy(self, res, which='detail_xy', gain=1.):
-        """(res,res,2) tangent xy at a power-of-two divisor of the prior res; zero (flat) outside the prior mask."""
+        """(res,res,2) tangent xy at a power-of-two divisor or an integer multiple of the prior res; zero (flat) outside the
+        prior mask. Slopes do not change with the texture size; a larger map is smoother than its texels, not sharper."""
         x = self.maps[which]*gain
         m = self.mask.astype(np.float32)
         f = self.res//res
-        if f*res != self.res:
-            raise ValueError(f'bake res {res} must divide the normal prior res {self.res}')
-        if f > 1:
+        if res > self.res and res % self.res == 0:
+            k = res//self.res; den = enlarge(m, k)
+            x = enlarge(x*m[..., None], k)/np.maximum(den, 1e-6)[..., None]; x[den < .5] = 0
+        elif f*res != self.res:
+            raise ValueError(f'bake res {res} must divide the normal prior res {self.res} or be a multiple of it')
+        elif f > 1:
             num = (x*m[..., None]).reshape(res, f, res, f, 2).sum((1, 3))
             den = m.reshape(res, f, res, f).sum((1, 3))
             x = num/np.maximum(den, 1e-6)[..., None]
@@ -66,8 +78,10 @@ class PoreLayer:
 
     def xy(self, res, gain=1.):
         f = self.res//res
+        if res > self.res and res % self.res == 0:
+            return enlarge(self.xy_, res//self.res)*gain
         if f*res != self.res:
-            raise ValueError(f'bake res {res} must divide the pore layer res {self.res}')
+            raise ValueError(f'bake res {res} must divide the pore layer res {self.res} or be a multiple of it')
         x = self.xy_ if f == 1 else self.xy_.reshape(res, f, res, f, 2).mean((1, 3))
         return x*gain
 

@@ -18,10 +18,12 @@ from .uika_compare import IDS
 from .uika_predict import ROOT
 from ..face_parsing import FaceParser
 from ..reconstruction import ab_metrics as metrics
-from ..reconstruction.reference import Camera
+from ..reconstruction.reference import Camera, rasterize
 
 VIEWS = ('yaw_m90', 'yaw_m40', 'front', 'yaw_p40', 'yaw_p90')
 MODES = ('gmr', 'uika', 'uika-flame', 'gmr-uika')
+FINE_VIEWS, FINE_SIZE = ('yaw_m40', 'front', 'yaw_p40'), 1024    # fine-detail score: views and projection size
+LUM = np.array([.2126, .7152, .0722])
 
 
 def register_avatar(gs, z, reg):
@@ -69,6 +71,12 @@ def projections(root, sid, cameras, out, size, device):
             Image.fromarray(np.dstack([rgb, inside.astype(np.uint8)*255])).save(out/f'{mode}_{name}_rgba.png')
             rgb[~inside] = 128
             Image.fromarray(rgb).save(out/f'{mode}_{name}.png')
+            if name in FINE_VIEWS:
+                # per-triangle loop: seconds at 1024 px, where the PyTorch3D CPU rasteriser above takes ~2 minutes
+                tid, bary, _ = rasterize(v, f, camera.scaled(FINE_SIZE/size), (FINE_SIZE, FINE_SIZE))
+                coords = (uv[np.maximum(tid, 0)]*bary[..., None]).sum(-2)*np.array(texture.shape[:2][::-1])-.5
+                rgb = cv2.remap(texture, coords.astype(np.float32), None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                Image.fromarray(np.dstack([rgb, (tid >= 0).astype(np.uint8)*255])).save(out/f'{mode}_{name}_fine.png')
     if 'uika' not in MODES:
         return
     for name, camera in cameras.items():
@@ -105,6 +113,60 @@ def grey_fraction(image, mask):
     lab = cv2.cvtColor((img/255.)[None].astype(np.float32), cv2.COLOR_RGB2LAB)[0]
     far = np.linalg.norm(lab-np.median(lab, 0), axis=1) > 15
     return float(((sat < .12) | far).mean())
+
+
+def tone_scores(ref, image, mask):
+    """Skin tone against the base colour without the front-view gain: what a viewer sees under a known light.
+    lum: median luminance over the reference's (1 = right); rg, bg: |log| error of the median R/G and B/G; de_abs: CIE76."""
+    m = mask & (np.abs(image.astype(int)-128).max(-1) > 0)
+    if m.sum() < 64:
+        return dict.fromkeys(('lum', 'rg', 'bg', 'de_abs'), float('nan'))
+    a, b = (np.maximum(np.median(_lin(x)[m], 0), 1e-4) for x in (image, ref))
+    return dict(lum=float((a @ LUM)/(b @ LUM)), rg=float(abs(np.log(a[0]/a[1])-np.log(b[0]/b[1]))),
+                bg=float(abs(np.log(a[2]/a[1])-np.log(b[2]/b[1]))), de_abs=metrics.lab_delta(ref, image, mask)['mean'])
+
+
+def fine_scores(ref, image, mask, px_mm, *, band=(.35, 1.5), search=3):
+    """Fine pigment detail: contrast ratio (image/ref std) and correlation of the log-luminance band-pass (sigmas in mm).
+    ref, image linear RGB. One whole-view shift of at most `search` px absorbs the registration error of the fitted head."""
+    lo, hi = (max(b/px_mm, .3) for b in band)
+    inner = cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=int(np.ceil(2*hi))+search) > 0
+    if inner.sum() < 2000:
+        return dict(fine_c=float('nan'), fine_r=float('nan'))
+    def bandpass(x):
+        y = np.log(np.maximum(np.asarray(x, np.float32) @ LUM.astype(np.float32), 1e-3))
+        w = mask.astype(np.float32)
+        blur = lambda s: cv2.GaussianBlur(np.where(mask, y, 0.).astype(np.float32), (0, 0), s)/np.maximum(cv2.GaussianBlur(w, (0, 0), s), 1e-4)
+        return blur(lo)-blur(hi)
+    a, b = bandpass(image), bandpass(ref)
+    lim = np.percentile(np.abs(b[inner]), 98)                            # moles stay, brow and nostril edges do not dominate
+    use = inner & (np.abs(b) <= 2*lim)
+    best = max(float(np.corrcoef(np.roll(a, (dy, dx), (0, 1))[use], b[use])[0, 1])
+               for dy in range(-search, search+1) for dx in range(-search, search+1))
+    spread = lambda v: 1.4826*np.median(np.abs(v-np.median(v)))
+    return dict(fine_c=float(spread(a[use])/max(spread(b[use]), 1e-6)), fine_r=best)
+
+
+def face_distances(cameras, front=.1):
+    """Metres from each camera to the face surface: distance to the point where the optical axes meet, less `front`."""
+    axes = {k: -np.asarray(c.rotation)[2] for k, c in cameras.items()}
+    planes = {k: np.eye(3)-np.outer(d, d) for k, d in axes.items()}
+    centre = np.linalg.lstsq(sum(planes.values()), sum(planes[k] @ np.asarray(c.origin) for k, c in cameras.items()), rcond=None)[0]
+    return {k: float(np.linalg.norm(np.asarray(c.origin)-centre))-front for k, c in cameras.items()}
+
+
+def fine_view(out, mode, sid, view, mask, camera, distance):
+    path = out/f'{mode}_{view}_fine.png'
+    if not path.is_file():
+        return dict(fine_c=float('nan'), fine_r=float('nan'))
+    from .ear_bench import V1
+    from ..metahuman.images import read_exr
+    rgba = np.asarray(Image.open(path)); n = rgba.shape[0]
+    ref = np.asarray(read_exr(V1/'samples'/sid/'renders'/f'{view}__basecolor.exr'), np.float32)[..., :3]
+    ref = cv2.resize(ref, (n, n), interpolation=cv2.INTER_AREA)
+    skin = cv2.resize(mask.astype(np.uint8), (n, n), interpolation=cv2.INTER_NEAREST) > 0
+    return fine_scores(ref, _lin(rgba[..., :3]), skin & (rgba[..., 3] > 0) & (ref.sum(-1) > 1e-3),
+                       1000*distance/(camera.focal*n/(2*camera.cx)))
 
 
 def albedo_reference(sid, view, size):
@@ -153,15 +215,22 @@ def apply_gain(image, gain):
 
 
 def summarize(rows):
-    lines = ['| Mode | View | N | LPIPS | DISTS | CIE76 | grey |',
-             '|---|---|---:|---:|---:|---:|---:|']
+    extra = any('de_abs' in r for r in rows)
+    lines = ['| Mode | View | N | LPIPS | DISTS | CIE76 | grey |'+(' lum x | R/G | B/G | dE abs | fine c | fine r |' if extra else ''),
+             '|---|---|---:|---:|---:|---:|---:|'+('---:|'*6 if extra else '')]
     for mode in (*MODES, *(('native',) if 'uika' in MODES else ())):
         for angle in ('front', '40', '90'):
             selected = [r for r in rows if r['view'].endswith(angle) and r['mode'] == mode]
             if not selected:
                 continue
             values = [np.nanmean([float(r.get(k, 'nan')) for r in selected]) for k in ('lpips', 'dists', 'delta_e', 'grey')]
-            lines.append(f'| {mode} | {angle} | {len(selected)} | {values[0]:.4f} | {values[1]:.4f} | {values[2]:.2f} | {values[3]:.3f} |')
+            line = f'| {mode} | {angle} | {len(selected)} | {values[0]:.4f} | {values[1]:.4f} | {values[2]:.2f} | {values[3]:.3f} |'
+            if extra:       # lum x: geometric mean brightness error factor (1 = right)
+                got = lambda k: np.array([float(r.get(k, 'nan')) for r in selected])
+                mean = lambda v: float(np.nanmean(v)) if np.isfinite(v).any() else float('nan')
+                line += (f" {np.exp(mean(np.abs(np.log(got('lum'))))):.2f} | {mean(got('rg')):.3f} | {mean(got('bg')):.3f} | {mean(got('de_abs')):.2f} |"
+                         f" {mean(got('fine_c')):.2f} | {mean(got('fine_r')):.2f} |")
+            lines.append(line)
     return '\n'.join(lines)+'\n'
 
 
@@ -201,6 +270,7 @@ def main():
         data = json.loads((fixture/'fixture.json').read_text())
         cameras = {v['camera_id']: Camera.from_dict(v['camera']).scaled(size/(2*v['camera']['cx']))
                    for v in data['views'] if v['camera_id'] in VIEWS}
+        distance = face_distances(cameras)
         out = a.out/sid
         out.mkdir(parents=True, exist_ok=True)
         if not a.score_only:
@@ -228,7 +298,7 @@ def main():
                     raise ValueError(f'No reference skin in {sid}/{name}')
                 draw.text((col*size+5, 4), name)
                 sheet.paste(Image.fromarray(ref), (col*size, 24))
-                images = []
+                images, extras = [], []
                 for index, mode in enumerate(modes, 1):
                     image = Image.open(out/f'{mode}_{name}.png')
                     if image.size != (size, size):
@@ -237,11 +307,13 @@ def main():
                     draw.text((col*size+5, y+4), mode)
                     sheet.paste(image, (col*size, y+24))
                     image = np.asarray(image)
+                    if a.target == 'albedo':
+                        extras.append(dict(tone_scores(ref, image, mask), **fine_view(out, mode, sid, name, mask, cameras[name], distance[name])))
                     if mode in gains:
                         image = apply_gain(image, gains[mode])
                     images.append(image)
-                for mode, values in zip(modes, score(ref, images, mask, box, networks)):
-                    rows.append(dict(subject=sid, view=name, mode=mode, pixels=int(mask.sum()), **values))
+                for k, (mode, values) in enumerate(zip(modes, score(ref, images, mask, box, networks))):
+                    rows.append(dict(subject=sid, view=name, mode=mode, pixels=int(mask.sum()), **values, **(extras[k] if extras else {})))
                 print(sid, name, flush=True)
         sheet.save(out/'appearance.png')
     if rows:

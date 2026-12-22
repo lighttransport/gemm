@@ -12,8 +12,9 @@ def harmonic(points,normals,colors,measured,max_distance=.02):
     if points.shape!=normals.shape or colors.shape!=points.shape or measured.shape!=(len(points),) or not np.isfinite(np.r_[points.ravel(),normals.ravel(),colors.ravel()]).all():raise ValueError('invalid surface completion arrays')
     output=complete_surface(points,normals,colors,measured,max_distance)
     visible=np.flatnonzero(measured)
-    nearest,local=cKDTree(points[visible]).query(points,k=min(8,len(visible)))
-    nearest,local=nearest.reshape(len(points),-1),local.reshape(len(points),-1)
+    # Bounded search (nothing past max_distance is used): a head's far side would otherwise take minutes.
+    nearest,local=cKDTree(points[visible]).query(points,k=min(8,len(visible)),distance_upper_bound=max_distance)
+    nearest,local=nearest.reshape(len(points),-1),np.minimum(local.reshape(len(points),-1),len(visible)-1)
     agreement=(normals[:,None]*normals[visible[local]]).sum(-1)
     distance=np.min(np.where(agreement>.7,nearest,np.inf),axis=1)
     confidence=np.where(measured,1.,np.clip(1-distance/max_distance,0,1)*.5)

@@ -5,6 +5,11 @@ the front view, taken to world, then expressed in the texel's tangent frame on t
 (metahuman.normal_map.corner_frames / texel_frames; Blender convention, green = +V up). The mesh normal is (0,0,1) in
 that frame, so the tangent xy is the network's deviation from the mesh. Its low frequencies (network bias, mesh misfit,
 expression) are removed with a masked Gaussian in UV, leaving pores, wrinkles and creases only.
+
+Two ways in. detail/combine: the network relief is added to the average MetaHuman map (Sapiens: weak and noisy).
+relief/swap: relief finer than a few mm is taken from the photo instead of the average map (the skin estimator, whose normals
+belong to this person). With perfect normals on five test heads, seen from the front: relief correlates .82 with the truth at
+.87 of its strength, against .64 and .78 when added, and .23 and .44 with the average map alone (2026-12-23).
 """
 import numpy as np
 from scipy.ndimage import gaussian_filter
@@ -42,6 +47,12 @@ def masked_blur(img, mask, sigma):
     return num/np.maximum(gaussian_filter(m, sigma), 1e-6)[..., None]
 
 
+def texel_size_mm(p, yy, xx, res):
+    """Median distance on the head between horizontal neighbours in the atlas."""
+    grid = np.full((res, res, 3), np.nan); grid[yy, xx] = p
+    return float(np.nanmedian(np.linalg.norm(grid[:, 1:]-grid[:, :-1], axis=-1)))*1e3
+
+
 def detail(surface, triangles, triangle_uvs, t, b, yy, xx, res, cam, normals, conf, *, sigma_mm=4., texel_mm=None,
            min_conf=.3):
     """Tangent-space detail xy (res,res,2) and weight (res,res) from one view's network normals.
@@ -58,10 +69,7 @@ def detail(surface, triangles, triangle_uvs, t, b, yy, xx, res, cam, normals, co
     xy = np.zeros((res, res, 2), np.float32); wt = np.zeros((res, res), np.float32)
     xy[yy, xx] = loc[:, :2]; wt[yy, xx] = w
     if texel_mm is None:
-        # metres per texel: mean 3D distance between horizontally adjacent covered texels
-        grid = np.full((res, res, 3), np.nan); grid[yy, xx] = p
-        d = np.linalg.norm(grid[:, 1:]-grid[:, :-1], axis=-1)
-        texel_mm = float(np.nanmedian(d))*1e3
+        texel_mm = texel_size_mm(p, yy, xx, res)
     sigma = max(sigma_mm/max(texel_mm, 1e-6), 1.)
     hp = (xy-masked_blur(xy, wt > 0, sigma))*(wt > 0)[..., None]
     return hp, wt, dict(texel_mm=texel_mm, sigma_texels=sigma, texels=int((wt > 0).sum()))
@@ -78,6 +86,67 @@ def combine(prior_xy, detail_xy, weight, *, gain=1., feather=2., mode='replace')
         xy = prior_xy*(1-w[..., None])+detail_xy*gain*w[..., None]
     else:
         raise ValueError(mode)
+    return unit(xy)
+
+
+def unit(xy):
+    """Tangent xy -> unit normals (H,W,3), at most 72 degrees off the surface."""
     r = np.linalg.norm(xy, axis=-1, keepdims=True)
     xy = xy*np.minimum(1, .95/np.maximum(r, 1e-9))
     return np.concatenate([xy, np.sqrt(np.clip(1-(xy**2).sum(-1, keepdims=True), 0, 1))], -1)
+
+
+def _ramp(x, lo, hi):
+    x = np.clip((x-lo)/(hi-lo), 0, 1)
+    return x*x*(3-2*x)
+
+
+def relief(surface, triangles, triangle_uvs, t, b, yy, xx, res, cam, normals, conf, *, keep=None, texel_mm=None, trust=(.05, .3),
+           agree_deg=(20., 35.), step=.35, step_reach_mm=2., step_grow_mm=2.):
+    """Tangent-space normal xy (res,res,2) of one view, how far to trust it (res,res) and a report.
+
+    conf: the view's texel confidence, trusted between the two `trust` values. Two checks, because the fitted head is a few mm off:
+    texels whose normal, averaged over 1.5 mm, turns away from the mesh by more than agree_deg show another part of the head; and
+    where the normal changes by more than `step` across 2 x step_reach_mm, one part ends in front of another (jaw over neck). Left
+    in, that edge became a second jaw line below the first. keep: texels exempt from the second check (lips, which meet there)."""
+    from ..metahuman.normal_map import corner_frames, texel_frames
+    p = (surface[triangles[t]]*b[..., None]).sum(1)
+    frames = texel_frames(corner_frames(surface, triangles, triangle_uvs), t, b.astype(np.float64))
+    pixels, z = cam.project(p)
+    net, ok = sample(normals, pixels)
+    loc = tangent_xy(world_normals(net, cam), frames)
+    grid = lambda v: _on_grid(v, yy, xx, res)
+    xy = grid(loc[:, :2].astype(np.float32)); conf = grid(np.where(ok & (z > 0), conf, 0).astype(np.float32)); seen = conf > .02
+    if texel_mm is None:
+        texel_mm = texel_size_mm(p, yy, xx, res)
+    texels = lambda mm: max(mm/max(texel_mm, 1e-6), 1.)
+    weight = _ramp(conf, *trust)
+    turn = np.degrees(np.arcsin(np.clip(np.linalg.norm(masked_blur(xy, seen, texels(1.5)), axis=-1), 0, 1)))
+    weight = weight*(1-_ramp(turn, *agree_deg))
+    from scipy.ndimage import distance_transform_edt
+    low = masked_blur(xy, seen, max(1./max(texel_mm, 1e-6), .5)); k = int(round(texels(step_reach_mm))); edge = np.zeros(seen.shape, bool)
+    for axis in (0, 1):
+        both = np.roll(seen, k, axis) & np.roll(seen, -k, axis)
+        edge |= both & (np.linalg.norm(np.roll(low, k, axis)-np.roll(low, -k, axis), axis=-1) > step)
+    if edge.any():
+        near = distance_transform_edt(~edge) <= texels(step_grow_mm)
+        if keep is not None:
+            near &= ~grid(np.asarray(keep, bool))
+        weight = np.where(near, 0., weight)
+    return xy, weight.astype(np.float32), dict(texel_mm=texel_mm, texels=int((weight > .5).sum()), edge_texels=int(edge.sum()))
+
+
+def swap(prior_xy, xy, weight, texel_mm, *, band_mm=8., feather_mm=1.1, gain=1.):
+    """Unit normals (res,res,3): the average map, with its relief finer than band_mm replaced by the photographed one where that is
+    trusted. The broad shape of either map stays out of it: the mesh has that, and the average map brings what the mesh lacks."""
+    s = max(band_mm/max(texel_mm, 1e-6), 1.); f = feather_mm/max(texel_mm, 1e-6)
+    seen = weight > .02
+    w = np.clip(np.minimum(gaussian_filter(weight.astype(np.float32), f), weight), 0, 1)[..., None]    # fades in, never beyond the trusted texels
+    fine = (xy-masked_blur(xy, seen, s))*seen[..., None]
+    average = prior_xy-masked_blur(prior_xy, np.ones(seen.shape, bool), s)
+    return unit(prior_xy+w*(gain*fine-average))
+
+
+def _on_grid(v, yy, xx, res):
+    out = np.zeros((res, res)+v.shape[1:], v.dtype); out[yy, xx] = v
+    return out

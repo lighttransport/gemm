@@ -98,6 +98,8 @@ SKIN_PRIOR_BG_GUARD_PX = 3   # parser background/clothes/hair removal plus this 
 
 
 MASK_FOREIGN_LABELS = (15, 16, 17, 18)   # necklace, clothes, hair, hat (face_parsing.LABELS)
+LIP_LABELS = (12, 13)   # upper and lower lip: the bake's colour gate has its own rule for them (materials.gate_skin protect)
+LIP_LINE_IPD = .03       # search range for the dark line between closed lips, around the parser's border (1.9 mm)
 MASK_PROTECTED_LABELS = (2, 3, 4, 5, 10, 11, 12, 13)   # brows, eyes, nose, mouth, lips: never guarded or colour-tested
 MASK_GUARD_IPD = .06    # hard guard around hair/clothing, x IPD (~9 px at IPD 150)
 MASK_BAND_IPD = .16     # colour test band around hair/clothing, x IPD (~24 px)
@@ -289,6 +291,32 @@ def open_mouth_guard(labels, confidence, ipd, radius_ipd=MOUTH_GUARD_IPD):
     return distance_transform_edt(~cavity) <= radius_ipd*ipd
 
 
+def lip_mask(labels, confidence, rgb=None, ipd=None):
+    """uint8 mask of the lips: materials.LIP_UPPER / LIP_LOWER, 0 elsewhere. With rgb and ipd (pixels between the pupils) the border
+    between closed lips moves to the dark line in the photo; the parser puts it up to 1.4 mm too high (2026-12-23)."""
+    from scipy.ndimage import gaussian_filter, median_filter
+    from .materials import LIP_LOWER, LIP_UPPER
+    sure = confidence >= .5
+    upper, lower = (sure & (labels == k) for k in LIP_LABELS)
+    mask = np.where(upper, LIP_UPPER, np.where(lower, LIP_LOWER, 0)).astype(np.uint8)
+    cols = np.flatnonzero(upper.any(0) & lower.any(0))
+    if rgb is None or not ipd or len(cols) < 8:
+        return mask
+    h = len(mask); rows = np.arange(h)
+    end = h-1-upper[::-1, cols].argmax(0); start = lower[:, cols].argmax(0)        # last upper row, first lower row
+    closed = np.abs(start-end-1) <= 2                                             # an open mouth keeps the parser's borders
+    if closed.sum() < 8:
+        return mask
+    cols, start = cols[closed], start[closed]
+    dark = gaussian_filter(np.asarray(rgb, np.float32)@np.float32([.2126, .7152, .0722]), max(.004*ipd, .6))
+    window = np.arange(-(r := max(int(round(LIP_LINE_IPD*ipd)), 2)), r+1)
+    line = start+window[dark[np.clip(start+window[:, None], 0, h-1), cols].argmin(0)]
+    line = median_filter(line, size=2*max(int(.03*ipd), 1)+1, mode='nearest')
+    side = np.where(rows[:, None] < line, LIP_UPPER, LIP_LOWER)
+    mask[:, cols] = np.where(mask[:, cols] > 0, side, 0)
+    return mask
+
+
 def background_exclusions(views, out, guard=SKIN_PRIOR_BG_GUARD_PX, foreign_boundary=True):
     """Remove the photo background (face parser) from the skin bake so backdrop pixels at the head's
     outline are refilled by the texture prior instead of baked in as grey or white patches.
@@ -319,7 +347,10 @@ def background_exclusions(views, out, guard=SKIN_PRIOR_BG_GUARD_PX, foreign_boun
             Image.fromarray(excluded.astype(np.uint8)*255).save(path)
             fpath = Path(out)/f'foreign_near_{i}.png'
             Image.fromarray(foreign_proximity_mask(labels, confidence, _view_ipd(view, labels, confidence)).astype(np.uint8)*255).save(fpath)
-            result.append(dict(view, exclusion_mask_path=str(path), foreign_mask_path=str(fpath), **({'foreign_boundary': report} if report else {})))
+            lpath = Path(out)/f'lips_{i}.png'
+            Image.fromarray(lip_mask(labels, confidence, rgb, _view_ipd(view, labels, confidence))).save(lpath)
+            result.append(dict(view, exclusion_mask_path=str(path), foreign_mask_path=str(fpath), lip_mask_path=str(lpath),
+                               **({'foreign_boundary': report} if report else {})))
     return result
 
 
@@ -330,11 +361,17 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
         res=512, iterations=400, build_rig=False, rig_iters=80, depth_installation=None,
         gaussian_count=0, run_id=None, roughness=.55, f0=.028, detail_um=0., spatial_materials=False, auto_exclusions=False,
         occlusion_mode='manual', texture_res=None, input_provenance=None, fit_seed=None,
-        fixed_pose_views=(), protect_front=False, front_gate=None, threads=16, texture_images=None, head_init='surface', uika_image=None, skin_prior=None, flat_guide=None):
+        fixed_pose_views=(), protect_front=False, front_gate=None, threads=16, texture_images=None, head_init='surface', uika_image=None, skin_prior=None, flat_guide=None,
+        full_image=None, skin_tone=None, skin_estimator=None):
     """texture_images: optional {requested_yaw_deg(str): image path} of delit copies used ONLY for texture baking;
     landmarks, cameras and geometry keep the original photographs (stage 2a of the quality study).
     flat_guide: lift cast shadows in the front bake view with a torch-free Qwen-Image-Edit-2511 shadow-free relight
-    (reconstruction/flat_guide.py); default on with skin_prior, off with VHUMAN_FLAT_GUIDE=0."""
+    (reconstruction/flat_guide.py); default on with skin_prior, off with VHUMAN_FLAT_GUIDE=0.
+    full_image: optional crop of the front photo with the portrait's framing but more pixels (reconstruction/framing.py). Only
+    the texture bake samples it, at most texture_res px wide; fitting, parsing and the relight stay at the portrait's size.
+    skin_tone: overall atlas brightness, see reconstruction/skin_tone.py (None: soft limit when skin_prior is given).
+    skin_estimator: weights of the trained skin-colour model (reconstruction/learned_colour.py); replaces the relight guide, the
+    light fit and the shading rules of the bake. Needs skin_prior."""
     folder = Path(folder)
     if occlusion_mode not in ('auto','manual','strict_skin'):
         raise ValueError('occlusion mode must be auto, strict_skin or manual')
@@ -513,30 +550,44 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
         bake_views=[dict(v,image_path=v.get('texture_image_path',v['image_path'])) for v in doc['views']]
         if skin_prior:
             bake_views=background_exclusions(bake_views,staging)
-        guide_report=None
+        guide_report=learned_report=None
+        learned=bool(skin_estimator and skin_prior)
         if flat_guide is None:
             import os
             flat_guide=bool(skin_prior) and os.environ.get('VHUMAN_FLAT_GUIDE','1')!='0'
-        if flat_guide:
+        if flat_guide and not learned:
             from . import flat_guide as fg
             bake_views,guide_report=fg.guide_views(bake_views,staging)
-        material = materials.bake_portrait(captured,src.triangles,src.triangle_uvs,bake_views,cams,staging,res=texture_res,roughness=roughness,f0=f0,spatial_materials=spatial_materials,
+        bake_cams,full_report=list(cams),None
+        if full_image and texture_res>=1.1*Image.open(bake_views[0]['image_path']).size[0]:
+            from .framing import enlarge_view
+            bake_views=list(bake_views)
+            bake_views[0],bake_cams[0]=enlarge_view(bake_views[0],cams[0],full_image,doc['views'][0]['image_path'],staging,0,max_side=texture_res)
+            full_report=dict(bake_views[0]['full_resolution'],source_sha256=observations.sha256(full_image),use='texture sampling of the front view only')
+        if learned:                                                       # after the enlargement: the model reads the photo at the size it is baked from
+            from . import learned_colour
+            bake_views,learned_report=learned_colour.learned_views(bake_views,staging,skin_estimator)
+        material = materials.bake_portrait(captured,src.triangles,src.triangle_uvs,bake_views,bake_cams,staging,res=texture_res,roughness=roughness,f0=f0,spatial_materials=spatial_materials,
                                           protect_front=protect_front,skin_prior=skin_prior,
                                           # With a texture prior, grazing front-view texels (highlight and background bleed) are refilled.
                                           min_facing=SKIN_PRIOR_MIN_FACING if skin_prior else 0.,
-                                          delight='sh9' if skin_prior else 'sh1',
+                                          delight='learned' if learned_report else 'sh9' if skin_prior else 'sh1',
                                           ear_points=ear_points if skin_prior else None,
                                           # plan-tex.md step 2/5 (gated 2026-12-19): MetaHuman normal-prior detail on skin_normal,
                                           # region roughness/F0 (artist prior) modulated by the prior cavity
                                           normal_prior=_normal_prior_for(skin_prior),region_materials=bool(skin_prior),
                                           # 2026-12-19 (mh-texsource.md, shadow removal): whole-surface saturation gate and
                                           # prior-referenced cast-shadow lift; albedo LPIPS front/40/90 .063/.065/.056 -> .045/.047/.041
-                                          skin_gate=bool(skin_prior),shadow_lift=bool(skin_prior))
+                                          skin_gate=bool(skin_prior),shadow_lift=bool(skin_prior),skin_tone=skin_tone)
         if guide_report:
             material['flat_guide']=guide_report
             sm=Path(staging)/'skin_material.json'   # bake_portrait wrote it before the guide report was attached
             if sm.is_file():
                 doc_sm=json.loads(sm.read_text());doc_sm['flat_guide']=guide_report;sm.write_text(json.dumps(doc_sm,indent=2))
+        if learned_report:
+            material['skin_estimator']=learned_report
+        if full_report:
+            material['full_resolution']=full_report
         if texture_sources:
             material['texture_sources']=dict(status='delit copies used for texture baking only; geometry/landmarks from originals',views=texture_sources)
         if detail_um:

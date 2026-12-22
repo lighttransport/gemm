@@ -250,6 +250,65 @@ class TextureTests(unittest.TestCase):
             self.assertFalse((mask & generated).any())
             self.assertTrue(report['synthetic_inputs']['front_preserved'])
 
+    def test_learned_colour_is_baked_as_it_is(self):
+        p, tri = sphere()
+        uv = np.column_stack((np.arctan2(p[:, 2], p[:, 0])/(2*np.pi)+.5, p[:, 1]/.18+.5))[tri]
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as temp:
+            root = Path(temp); cam = Camera(500, 64, 64, np.array([0., 0., 1.]), np.eye(3))
+            flat = np.zeros((128, 128, 4), np.uint8); flat[:] = (150, 104, 82, 255)
+            ramp = flat.copy(); ramp[..., :3] = np.clip(flat[..., :3]*np.linspace(.5, 1.5, 128)[None, :, None], 0, 255)
+            got = {}
+            for name, image in (('flat', flat), ('ramp', ramp)):
+                Image.fromarray(image).save(root/f'{name}.png')
+                for delight in ('learned', 'sh1'):
+                    out = root/f'{name}_{delight}'
+                    report = materials.bake_portrait(p, tri, uv, [dict(size=[128, 128], image_path=str(root/f'{name}.png'))], [cam], out, res=64,
+                                                     delight=delight, skin_gate=True, shadow_lift=True)
+                    got[name, delight] = np.array(Image.open(out/'skin_basecolor.png')).astype(int)
+            seen = np.array(Image.open(root/'flat_learned/skin_coverage.png')) > 0
+            self.assertLessEqual(np.abs(got['flat', 'learned'][seen]-[150, 104, 82]).max(), 1)
+            spread = {k: np.ptp(np.percentile(got['ramp', k][seen][:, 0], [5, 95])) for k in ('learned', 'sh1')}
+            self.assertGreater(spread['learned'], 40)                       # a real colour gradient survives,
+            self.assertLess(spread['sh1'], .7*spread['learned'])            # which the light model takes for shading
+
+    def test_facial_hair_goes_into_its_own_layer(self):
+        from .reconstruction import facial_hair
+        from .reconstruction.framing import enlarge_view
+        p, tri = sphere()
+        uv = np.column_stack((np.arctan2(p[:, 2], p[:, 0])/(2*np.pi)+.5, p[:, 1]/.18+.5))[tri]
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as temp:
+            root = Path(temp); cam = Camera(1000, 128, 128, np.array([0., 0., 1.]), np.eye(3)); n = 256
+            skin = np.full((n, n, 3), (150, 104, 82), np.uint8); hair = np.zeros((n, n), bool); hair[150:200:4, 40:216] = True; hair[151:200:4, 40:216] = True
+            photo = np.clip(skin*np.linspace(.7, 1.1, n)[None, :, None], 0, 255).astype(np.uint8); photo[hair] = (30, 22, 18)
+            masks = np.zeros((n, n, 3), np.uint8); masks[..., 0] = np.uint8(255*facial_hair.blur(hair*1., 3)); masks[..., 2] = 255-masks[..., 0]
+            for name, image in (('skin', skin), ('photo', photo), ('masks', masks)):
+                Image.fromarray(image).save(root/f'{name}.png')
+            Image.fromarray(photo).resize((2*n, 2*n), Image.NEAREST).save(root/'photo_full.png')
+            np.savez(root/'normals.npz', normals=np.broadcast_to(np.float16([0, 0, 1]), (n, n, 3)))
+            maps = lambda photo, end: dict(photo_path=photo, image_path=str(root/f'skin{end}.png'), hair_masks_path=str(root/f'masks{end}.png'), normals_path=str(root/f'normals{end}.npz'))
+            view = dict(size=[n, n], image_path=str(root/'photo.png')); big, big_cam = enlarge_view(view, cam, root/'photo_full.png', root/'photo.png', root, 0)
+            self.assertEqual(Image.open(big['image_path']).size, (2*n, 2*n))
+            for name in ('skin', 'masks'):                                        # the estimate is made from the enlarged photo and has its size
+                Image.open(root/f'{name}.png').resize((2*n, 2*n), Image.BICUBIC).save(root/f'{name}_full.png')
+            np.savez(root/'normals_full.npz', normals=np.broadcast_to(np.float16([0, 0, 1]), (2*n, 2*n, 3)))
+            view, big = dict(view, **maps(view['image_path'], '')), dict(big, **maps(big['image_path'], '_full'))
+            for name, v, c in (('small', view, cam), ('full', big, big_cam)):
+                out = root/name; report = materials.bake_portrait(p, tri, uv, [v], [c], out, res=128, delight='learned')
+                layer = np.asarray(Image.open(out/facial_hair.NAME)); base = np.asarray(Image.open(out/'skin_basecolor.png')).astype(int)
+                seen = np.asarray(Image.open(out/'skin_coverage.png')) > 0; rows = np.nonzero((layer[..., 3] > 100).any(1))[0]
+                self.assertEqual(report['maps']['facial_hair'], facial_hair.NAME); self.assertGreater(report['facial_hair']['texels'], 100)
+                self.assertLess(np.ptp(rows), 64); self.assertGreater(len(rows), 8)       # only where the strands are
+                self.assertLess(int(layer[layer[..., 3] > 100][:, 0].max()), 90)          # hair colour, not skin
+                shown = np.asarray(facial_hair.preview_colour(out)).astype(int); self.assertLess(shown[rows][..., 0].min(), 90)
+                np.testing.assert_array_equal(np.asarray(facial_hair.preview_colour(out, False)), base)
+                if name == 'small':
+                    self.assertLessEqual(np.abs(base[seen]-[150, 104, 82]).max(), 1)      # the skin map stays hair-free
+            plain = root/'plain'; materials.bake_portrait(p, tri, uv, [dict(size=[n, n], image_path=str(root/'skin.png'))], [cam], plain, res=128, delight='learned')
+            self.assertFalse((plain/facial_hair.NAME).exists())                       # no masks, no layer, same skin map
+            self.assertEqual((plain/'skin_basecolor.png').read_bytes(), (root/'small/skin_basecolor.png').read_bytes())
+
 
 class MultiviewIsolationTests(unittest.TestCase):
     def test_joint_rejection_keeps_baseline_and_records_input_provenance(self):

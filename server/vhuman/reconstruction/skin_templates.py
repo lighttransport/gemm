@@ -55,9 +55,10 @@ def micro_normal(res=512, seed=7, pore_density=28., strength=.35, grain='legacy'
     # periodic Gabor-like pore bumps: sum of wrapped Gaussians at random cells
     n = int(pore_density ** 2)
     cx, cy = rng.random(n), rng.random(n); radius = rng.uniform(.004, .011, n); depth = rng.uniform(.4, 1., n)
-    for px, py, r, d in zip(cx, cy, radius, depth):
-        dx = (x - px + .5) % 1 - .5; dy = (y - py + .5) % 1 - .5
-        height -= d * np.exp(-(dx * dx + dy * dy) / (2 * r * r))
+    # each bump is the product of two 1-D Gaussians, so their sum is one matrix product
+    axis = np.arange(res) / res
+    bump = lambda c: np.exp(-((axis[None] - c[:, None] + .5) % 1 - .5) ** 2 / (2 * radius[:, None] ** 2))
+    height -= (bump(cy) * depth[:, None]).T @ bump(cx)
     if grain not in ('legacy', 'isotropic', 'none'):
         raise ValueError('unknown pore grain mode')
     # Legacy crossed sine waves produce visible diagonal grids in specular.

@@ -5,6 +5,7 @@ its bundled NumPy, not the project's PyTorch environment.
 """
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -465,6 +466,19 @@ def image_node(nodes,path, *, linear=False):
     return node
 
 
+def truth_nodes(skin):
+    """Write every material's final base colour into the AOV truth_albedo, and 1 into truth_skin for the skin."""
+    for mat in bpy.data.materials:
+        if not mat.use_nodes or mat.node_tree is None:continue
+        nodes,links=mat.node_tree.nodes,mat.node_tree.links
+        node=next((n for n in nodes if n.bl_idname=='ShaderNodeBsdfPrincipled'),None)
+        if node is None:continue
+        base=node.inputs['Base Color'];aov=nodes.new('ShaderNodeOutputAOV');aov.aov_name='truth_albedo'
+        if base.links:links.new(base.links[0].from_socket,aov.inputs['Color'])
+        else:aov.inputs['Color'].default_value=base.default_value
+        flag=nodes.new('ShaderNodeOutputAOV');flag.aov_name='truth_skin';flag.inputs['Value'].default_value=float(mat==skin)
+
+
 def float_image(nodes,name,values):
     h,w=values.shape[:2]
     image=bpy.data.images.new(name,width=w,height=h,float_buffer=True)
@@ -793,6 +807,16 @@ def run(request):
         if not len(files.file_output_items):files.file_output_items.new('RGBA','Image')
         group.links.new(layers.outputs['Noisy Image'],files.inputs[0])
         noisy_output='beauty_noisy.exr'
+        if request.get('truth'):
+            # known answers of the same render (metahuman/estimator_cycles.py): AOVs filled by truth_nodes, and the shading normal
+            view_layer.use_pass_normal=True
+            for name,kind in (('truth_albedo','COLOR'),('truth_skin','VALUE')):
+                aov=view_layer.aovs.add();aov.name=name;aov.type=kind
+            view_layer.update()
+            truth_files=group.nodes.new('CompositorNodeOutputFile');truth_files.directory=str(out);truth_files.file_name='truth'
+            truth_files.format.file_format='OPEN_EXR_MULTILAYER';truth_files.format.color_depth='16'
+            for i,(kind,name,source) in enumerate((('RGBA','albedo','truth_albedo'),('VECTOR','normal','Normal'),('FLOAT','skin','truth_skin'))):
+                truth_files.file_output_items.new(kind,name);group.links.new(layers.outputs[source],truth_files.inputs[i])
     scene['skin_lighting_prior']=json.dumps(dict(sss_weight=request.get('sss_weight',.08),exposure=request.get('exposure',-1.5),status='authored studio preset'))
     config=json.loads((out/'scene.json').read_text());candidate=Path(config['candidate'])
     data=np.load(out/'scene_assets.npz',allow_pickle=False)
@@ -802,10 +826,19 @@ def run(request):
     nodes,links=skin.node_tree.nodes,skin.node_tree.links
     if config.get('static_ear_detail') and request.get('motion'):
         raise ValueError('refined ear scene has no native animation bindings')
-    color=image_node(nodes,out/'ear_color.png' if request.get('ear_color') else candidate/'skin_basecolor.png');links.new(color.outputs['Color'],node.inputs['Base Color'])
+    color=image_node(nodes,out/'ear_color.png' if request.get('ear_color') else candidate/'skin_basecolor.png');skin_color=color.outputs['Color']
+    hair_share=float((request.get('material_overrides') or {}).get('facial_hair',float(os.environ.get('VHUMAN_FACIAL_HAIR','1')!='0')))
+    if hair_share>0 and (candidate/'skin_facial_hair.png').is_file():
+        # facial hair is its own layer over the hair-free skin (reconstruction/facial_hair.py); material_overrides facial_hair=0 leaves it off
+        layer=image_node(nodes,candidate/'skin_facial_hair.png');layer.image.alpha_mode='CHANNEL_PACKED'
+        share=nodes.new('ShaderNodeMath');share.operation='MULTIPLY';share.inputs[1].default_value=hair_share;links.new(layer.outputs['Alpha'],share.inputs[0])
+        over=nodes.new('ShaderNodeMix');over.data_type='RGBA';links.new(share.outputs['Value'],over.inputs['Factor'])
+        socket=lambda sockets,name:next(s for s in sockets if s.name==name and s.type=='RGBA')
+        links.new(skin_color,socket(over.inputs,'A'));links.new(layer.outputs['Color'],socket(over.inputs,'B'));skin_color=socket(over.outputs,'Result')
+    links.new(skin_color,node.inputs['Base Color'])
     if (out/'expression_appearance.npz').is_file():
         appearance=np.load(out/'expression_appearance.npz',allow_pickle=False)
-        current_color=color.outputs['Color']
+        current_color=skin_color
         for i,values in enumerate(appearance['linear_albedo_delta']):
             texture=float_image(nodes,f'expression_color_{i}',values)
             scale=nodes.new('ShaderNodeVectorMath');scale.operation='SCALE'
@@ -1413,6 +1446,7 @@ def run(request):
         detail=config['detail'],material=config['material']))
     if request.get('motion'):animate(scene,request,config,data,objects)
     if request.get('chart'):add_color_chart(scene,camera_obj,data,out,lighting)
+    if request.get('truth'):truth_nodes(skin)
     bpy.ops.wm.save_as_mainfile(filepath=str(out/'head.blend'))
     if request.get('scene_only',False):return
     scene.render.image_settings.file_format='OPEN_EXR';scene.render.image_settings.color_mode='RGBA';scene.render.image_settings.color_depth='16'
@@ -1424,6 +1458,9 @@ def run(request):
         written=sorted(out.glob('beauty_noisy*.exr'))
         if written and written[-1].name!=noisy_output:written[-1].replace(out/noisy_output)
         if not (out/noisy_output).is_file():raise RuntimeError('noisy beauty output missing')
+        written=sorted(out.glob('truth*.exr'))
+        if written and written[-1].name!='truth.exr':written[-1].replace(out/'truth.exr')
+        if request.get('truth') and not (out/'truth.exr').is_file():raise RuntimeError('truth passes missing')
     result=dict(device=device_name,backend=request['device'],resolution=resolution,samples=scene.cycles.samples,
                 seconds=time.perf_counter()-started,blend='head.blend',exr='beauty.exr',preview='beauty.png',noisy_exr=noisy_output,
                 lighting=lighting,hdri=request.get('hdri'),camera=camera_record,preset=request['preset'],

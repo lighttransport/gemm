@@ -22,7 +22,10 @@ def geometry(a, out):
     options = dict(res=256, texture_res=a.res, iterations=a.iterations,
                    threads=4, occlusion_mode=a.mask, protect_front=False, head_init=a.head_init, uika_image=a.front,
                    **({'skin_prior': a.skin_prior} if a.skin_prior else {}),
-                   **({'flat_guide': a.flat_guide} if a.flat_guide is not None else {}))
+                   **({'flat_guide': a.flat_guide} if a.flat_guide is not None else {}),
+                   **({'full_image': a.front_full} if a.front_full else {}),
+                   **({'skin_tone': a.skin_tone} if a.skin_tone != 'auto' else {}),
+                   **({'skin_estimator': a.skin_estimator} if a.skin_estimator else {}))
     pipeline.run(out, run_id='front', **options)
     records = []
     if a.view:
@@ -89,7 +92,8 @@ def geometry(a, out):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--front', required=True)
+    p.add_argument('--front', required=True, help='portrait photo; anything but a square image of at most 1152 px is '
+                   'cropped around the face, and the texture is then sampled from the original pixels')
     p.add_argument('--view', action='append', default=[])
     p.add_argument('--eye-closeup', action='append', default=[])
     p.add_argument('--out', type=Path, required=True)
@@ -117,6 +121,11 @@ def main(argv=None):
                         '(MetaHuman skin-albedo population; renders only)')
     p.add_argument('--skin-prior', help='PATH or auto: fill unobserved skin texels from the MetaHuman texture PCA '
                    '(auto = $VHUMAN_MH_MODELS/skin_prior_v2.npz); observed texels are unchanged')
+    p.add_argument('--skin-tone', default='auto', help="overall skin brightness, which one photo cannot tell: 'auto' keeps the photo's "
+                   "tone but limits it to the MetaHuman range, 'none' keeps it as it is, a number sets the linear luminance (.02 very "
+                   "dark, .14 medium, .35 very light), '#rrggbb' sets the colour")
+    p.add_argument('--skin-estimator', default='auto', help="trained photo-to-skin-colour model: 'auto' uses the installed weights when "
+                   "there are any, 'none' keeps the rule-based path, or a path to weights or a training run. Needs --skin-prior")
     p.add_argument('--flat-guide', action=argparse.BooleanOptionalAction, default=None,
                    help='default on with --skin-prior: lift cast shadows in the front bake view with a torch-free '
                         'Qwen-Image-Edit-2511 shadow-free relight (~5 min GPU, ~8 GB VRAM)')
@@ -130,11 +139,21 @@ def main(argv=None):
     side_views = bool(a.ear_calibrated or a.ear_views or a.generate_sides)
     if a.ear_prior is None:
         a.ear_prior = not side_views
+    from ..reconstruction.skin_tone import parse as parse_tone
+    try:
+        parse_tone(a.skin_tone)
+    except ValueError as error:
+        p.error(f'--skin-tone: {error}')
     if a.skin_prior == 'auto':
         from ..metahuman import MODELS_ROOT
         a.skin_prior = str(MODELS_ROOT/'skin_prior_v2.npz')
     if a.skin_prior and not Path(a.skin_prior).is_file():
         p.error(f'skin prior not found: {a.skin_prior}')
+    from ..reconstruction.learned_colour import weights_path
+    try:
+        a.skin_estimator = weights_path(a.skin_estimator) if a.skin_prior else None
+    except ValueError as error:
+        p.error(f'--skin-estimator: {error}')
     if a.head_init == 'auto':
         from ..reconstruction.gmr_predict import available
         a.head_init = 'gmr' if not a.ear_calibrated and available() else 'surface'
@@ -154,6 +173,8 @@ def main(argv=None):
         p.error('at most 15 additional views')
     config = dict(schema=3, mask=a.mask, quality=a.quality, backend='cpu',
                   **({'head_init': a.head_init} if a.head_init != 'surface' else {}),
+                  **({'skin_tone': a.skin_tone} if a.skin_tone != 'auto' else {}),
+                  **({'skin_estimator': str(a.skin_estimator)} if a.skin_estimator else {}),
                   **({'skin_prior': [str(Path(a.skin_prior).resolve()), observations.sha256(a.skin_prior)]} if a.skin_prior else {}),
                   inputs=[(str(Path(f).resolve()), observations.sha256(f))
                           for f in [a.front, *a.view, *a.eye_closeup]], views=len(a.view),
@@ -179,6 +200,9 @@ def execute(a, root, config):
     else:
         with config_path.open('x') as f:
             f.write(encoded)
+    from ..reconstruction.framing import prepare
+    framed = prepare(a.front, root/'input')
+    a.front, a.front_full = framed['front'], framed['full']
 
     def stage(name, fn):
         dest = root/name

@@ -34,8 +34,8 @@ from .samples import V1, load_sample, to_vhuman
 
 ROOT = Path(__file__).resolve().parents[3]
 COMPARE_ROOT = DATASET_ROOT / 'compare_v1'
-TEMPLATE = ROOT / 'tmp/vhuman-ab-cycles/ears/s1_B/base_reconstruction'     # plain GNM candidate (no refined ears)
-TEMPLATE_FIT = ROOT / 'tmp/vhuman-ab-cycles/candidates/s1/B/fit.json'
+TEMPLATE = DATASET_ROOT / 'compare_template/candidate'     # plain GNM candidate (no refined ears); every head replaces its geometry and maps
+TEMPLATE_FIT = DATASET_ROOT / 'compare_template/fit.json'
 HEAD_ANCHOR = np.array([0., -.07, -.075])     # vhuman fitted-head centre (s1 B front render targets['head'])
 CAMERAS = ('front', 'yaw_p40', 'yaw_m40', 'yaw_p90', 'yaw_m90', 'ear_left', 'ear_right', 'eye_left', 'eye_right', 'mouth')
 RENDER = dict(quality='full', displacement_scale=.25, micro_scale=.25, preset='final', samples=128, include_hair=False,

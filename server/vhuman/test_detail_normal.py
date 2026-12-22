@@ -66,6 +66,60 @@ class DetailNormalTest(unittest.TestCase):
         np.testing.assert_allclose(np.linalg.norm(n, axis=-1), 1, atol=1e-6)
 
 
+class SwapTest(unittest.TestCase):
+    """Relief taken from the photo instead of the average map (detail_normal.relief / swap), on a 10 cm square at .4 mm per texel."""
+    def setUp(self):
+        self.v, self.tri, self.tuv = plane()
+        self.cam = Camera(800., 256., 256., np.array([0., 0., .5]), np.eye(3))      # .625 mm per pixel
+        self.res = 256
+        ids, bary = rasterize_uv(self.tuv.reshape(-1, 2), np.arange(len(self.tri)*3).reshape(-1, 3), self.res)
+        self.yy, self.xx = np.nonzero(ids >= 0)
+        self.t, self.b = ids[self.yy, self.xx], bary[self.yy, self.xx]
+
+    def relief(self, tilt_x=0., tilt_y=0., conf=None, **k):
+        net = np.zeros((512, 512, 3), np.float32); net[..., 0] = tilt_x; net[..., 1] = tilt_y; net[..., 2] = np.sqrt(1-net[..., 0]**2-net[..., 1]**2)
+        conf = np.ones(len(self.t)) if conf is None else conf
+        return dn.relief(self.v, self.tri, self.tuv, self.t, self.b, self.yy, self.xx, self.res, self.cam, net, conf, **k)
+
+    def test_photographed_relief_replaces_the_average_one(self):
+        wave = np.arange(512)*.625/5.                                     # 5 mm ripple along x
+        ripple = np.tile(.15*np.sin(2*np.pi*wave), (512, 1))
+        xy, w, rep = self.relief(ripple, conf=(self.xx < 128).astype(float))
+        self.assertAlmostEqual(rep['texel_mm'], .4, delta=.02)
+        u = np.arange(self.res)*.4
+        average = np.zeros((self.res, self.res, 2), np.float32)
+        average[..., 0] = .1+.1*np.sin(2*np.pi*u/4.)[:, None]                 # its own ripple, along y, on a broad tilt
+        n = dn.swap(average, xy, w, rep['texel_mm'])
+        np.testing.assert_allclose(np.linalg.norm(n, axis=-1), 1, atol=1e-6)
+        left, right = np.s_[60:200, 30:100], np.s_[60:200, 150:230]
+        np.testing.assert_allclose(n[right][..., :2], average[right], atol=1e-5)
+        self.assertAlmostEqual(float(n[left][..., 0].mean()), .1, delta=.02)      # the broad tilt stays
+        self.assertGreater(n[left][..., 0].mean(0).std(), .08)                     # the photo's ripple is in
+        self.assertLess(n[left][..., 0].mean(1).std(), .02)                        # the average one is out
+
+    def test_normals_of_another_part_of_the_head_are_left_out(self):
+        turned = np.zeros((512, 512)); turned[:, 256:] = np.sin(np.radians(50))
+        _, w, _ = self.relief(turned)
+        self.assertGreater(w[100:150, 40:100].min(), .99)
+        self.assertLess(w[100:150, 150:220].max(), .01)
+
+    def test_edge_between_two_parts_is_left_out_except_on_the_lips(self):
+        chin = np.zeros((512, 512)); chin[:, 256:] = np.sin(np.radians(-18)); chin[:, :256] = np.sin(np.radians(10))    # jaw over neck
+        _, w, rep = self.relief(chin)
+        self.assertGreater(rep['edge_texels'], 1000)
+        self.assertLess(w[100:150, 125:131].max(), .01)
+        self.assertGreater(w[100:150, 60:105].min(), .99)
+        self.assertGreater(w[100:150, 150:200].min(), .99)
+        _, w, _ = self.relief(chin, keep=np.ones(len(self.t), bool))
+        self.assertGreater(w[100:150, 125:131].min(), .99)
+
+    def test_thin_lines_are_not_an_edge(self):
+        lines = np.tile(np.where(np.arange(512) % 8 < 2, .35, -.1), (512, 1))            # 1.25 mm grooves every 5 mm
+        _, w, rep = self.relief(lines)
+        self.assertEqual(rep['edge_texels'], 0)
+        self.assertGreater(w[60:200, 60:200].min(), .99)
+
+
 class PoreLayerTest(unittest.TestCase):
     """Synthetic MetaHuman pore layer (reconstruction/normal_prior.py fit_pores / PoreLayer)."""
     def test_fit_pores_keeps_band_and_spectrum(self):
