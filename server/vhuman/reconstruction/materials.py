@@ -261,7 +261,7 @@ def _lab(linear):
 
 
 def gate_skin(fused, weight, measured, points, *, sat_ratio=.45, min_weight=.35, dilate_m=.002, dark_ratio=.25,
-              edge_m=.004, edge=None, uv=None, foreign=None, guide=None, guide_cap_frac=.9, guide_lifted_ratio=.5):
+              edge_m=.004, edge=None, uv=None, foreign=None, guide=None, guide_cap_frac=.9, guide_lifted_ratio=.5, masks=None):
     """Whole-surface counterpart of gate_ear_band's saturation test: drop photographed texels much less saturated
     than the face (clothing straps, backdrop or grey hair remnants at outlines). Lips, brows and ears keep their own
     rules (lips are more saturated; brows are excluded by the parser). A texel is dropped when its saturation is
@@ -308,6 +308,8 @@ def gate_skin(fused, weight, measured, points, *, sat_ratio=.45, min_weight=.35,
         d, _ = tree.query(points[measured], distance_upper_bound=dilate_m)
         grown[np.flatnonzero(measured)[np.isfinite(d)]] = True
     out = measured & ~grown
+    if masks is not None:
+        masks['skin'] = measured & grown    # dropped by the saturation/dark rules (not the edge gate): gate_beard's hair evidence
     report = dict(rule=f'sat < {sat_ratio} x face (weight < {min_weight}) or < {.7*sat_ratio:.3f} x face, or luminance < {dark_ratio} x face; grown {dilate_m*1e3:.0f} mm', dark_seeds=int(dark.sum()), guide_dark_seeds=int(guide_dark.sum()),
                   face_saturation=face, seeds=int(bad.sum()), rejected=int((measured & grown).sum()))
     if edge_m > 0:
@@ -386,6 +388,187 @@ def gate_edge(fused, measured, points, *, edge_m=.004, dark_ratio=.82, chroma=.1
                      rim=int(len(rim)), rim_unrestricted=int(rim_all), foreign_restricted=foreign is not None, dark=int(dark.sum()), tint=int(tint.sum()), rejected=int((measured & ~out).sum()))
 
 
+def _gate_fields(fused, measured, yy, xx, res, points, prior=None):
+    """Shared by gate_beard/gate_neck: prior-relative log RGB per texel (log albedo - log skin-prior mean; plain log
+    without a prior), the texel size in metres and a masked Gaussian over the measured texels in UV."""
+    from scipy.ndimage import gaussian_filter
+    rel = np.log(np.clip(np.asarray(fused, float), 1e-4, None))
+    if prior is not None and res % prior.lf_res == 0:
+        rel = rel-prior.upsample(np.asarray(prior.lf_mean, float).reshape(prior.lf_res, prior.lf_res, 3), res)[yy, xx]
+    grid = np.full((res, res, 3), np.nan); grid[yy, xx] = points
+    with np.errstate(invalid='ignore'):
+        texel_m = float(np.nanmedian(np.linalg.norm(grid[:, 1:]-grid[:, :-1], axis=-1)))
+    texel_m = max(texel_m, 1e-6)
+    den_cache = {}
+
+    def blur(values, sigma_m, mask=measured):
+        s = max(sigma_m/texel_m, .5)
+        key = (id(mask), s)
+        if key not in den_cache:
+            d = np.zeros((res, res)); d[yy[mask], xx[mask]] = 1.
+            den_cache[key] = gaussian_filter(d, s)[yy, xx]
+        n = np.zeros((res, res)); n[yy[mask], xx[mask]] = values[mask]
+        return gaussian_filter(n, s)[yy, xx]/np.maximum(den_cache[key], 1e-6)
+    return rel, texel_m, blur
+
+
+def gate_beard(fused, weight, measured, region, yy, xx, res, points, *, prior=None, protect=None, dark=.15, hf_ratio=2.,
+               max_sat=.12, loose_dark=.04, loose_hf=1.25, loose_sat=0., grow_m=.012, min_area_m2=100e-6, edge_k=1.5, hair=None, fringe_m=0.,
+               hp_sigma_m=.0008, win_m=.003, dilate_m=.0015, min_ref=500):
+    """Facial hair gate (2026-12-22, mh-texsource.md "Facial hair and neck gates"; opt-in VHUMAN_BEARD_GATE=1).
+
+    Moustache/beard/stubble the face parser labels skin bakes as a dark patch or dark speckle. Inside region (per-texel
+    0..1 weight of skin_prior.beard_vertices: lip/chin/cheek/parotid regions and the under-jaw strip) a photographed
+    texel is dropped, so the prior completion refills it, when both hold in a win_m neighbourhood:
+      dark: Gaussian(win_m) of the prior-relative log luminance is > dark below its median on the photographed face
+            outside the region (upper face: forehead, nose, infraorbital, zygomatic);
+      hairy: local RMS (win_m) of the high-passed (hp_sigma_m) log luminance is > hf_ratio x its median on that reference;
+      grey:  Gaussian(win_m) log saturation is < max_sat above the reference median (None: no test). Dark hair over skin
+             is no more saturated than the skin, while shade in smile folds and wrinkles is warmer and more saturated
+             (lao: +.22 in the folds vs -.01 on varas' stubble), which is what separates the two.
+    Strict patches smaller than min_area_m2 are ignored (creases, moles). Hysteresis: texels passing the looser
+    loose_dark / loose_hf / max_sat + loose_sat tests are dropped too when connected (in UV) to a kept strict patch and
+    within grow_m of it, so sparse stubble around the dense part goes with it instead of staying as speckled islands.
+    hair: optional per-texel bool, texels an earlier gate dropped as non-skin (gate_skin's saturation/dark rules). Inside
+    region, the photographed ring within fringe_m of such patches (>= min_area_m2) is dropped too and seeds the hysteresis
+    (off by default, VHUMAN_BEARD_FRINGE_MM=3: fades hadfield's moustache ring but costs glover 3 % around shadow holes).
+    Both are area tests, so a freckle, a pore field at the face's own HF level, a single crease (nasolabial fold: dark
+    line, but the win_m mean stays near the face) and smooth clean-shaven shade (dark, not hairy) are kept. protect:
+    per-texel 0..1 (lips) never dropped. The dropped set grows by dilate_m. Texels outside region are never touched."""
+    from scipy.spatial import cKDTree
+    from scipy.ndimage import label as _label
+    region = np.asarray(region, float)
+    inside = measured & (region > .5)
+    ref = measured & (region < .05)
+    if protect is not None:
+        inside &= np.asarray(protect, float) < .5; ref &= np.asarray(protect, float) < .05
+    if inside.sum() < 50 or ref.sum() < min_ref:
+        return measured, dict(status='skipped', region=int(inside.sum()), reference=int(ref.sum()), rejected=0)
+    rel, texel_m, blur = _gate_fields(fused, measured, yy, xx, res, points, prior)
+    L = rel@np.array([.2126, .7152, .0722])
+    hp = L-blur(L, hp_sigma_m)
+    energy = np.sqrt(np.maximum(blur(hp*hp, win_m), 0))
+    low = blur(L, win_m)
+    # a luminance step (hard shadow edge) leaks h x 2.5 sqrt(.093 hp/win) into the RMS at the edge, where the
+    # smoothed gradient is h / (2.5 win): subtract that (x edge_k margin) so shadow terminators do not read as hair
+    g = np.full((res, res), np.nan); g[yy[measured], xx[measured]] = low[measured]
+    gy, gx = np.gradient(g)
+    grad = np.nan_to_num(np.hypot(gy, gx)[yy, xx])/texel_m
+    ref_l, ref_e = float(np.median(low[ref])), float(np.median(energy[ref]))      # face HF level: before the edge term
+    energy = np.maximum(energy-edge_k*2.507*np.sqrt(.0933*hp_sigma_m/win_m)*grad*win_m, 0)
+    strict = inside & (low < ref_l-dark) & (energy > hf_ratio*max(ref_e, 1e-4))
+    loose = inside & (low < ref_l-loose_dark) & (energy > loose_hf*max(ref_e, 1e-4))
+    if max_sat is not None:
+        lin = np.clip(np.asarray(fused, float), 1e-4, None)
+        sat = blur(np.log((lin.max(1)-lin.min(1))/lin.max(1)+1e-3), win_m)
+        ref_s = float(np.median(sat[ref]))
+        strict &= sat < ref_s+max_sat; loose &= sat < ref_s+max_sat+loose_sat
+    # strict patches smaller than min_area_m2 are creases/moles, not hair
+    grid = np.zeros((res, res), bool); grid[yy[strict], xx[strict]] = True
+    comp, _ = _label(grid, structure=np.ones((3, 3)))
+    sizes = np.bincount(comp.ravel())*texel_m**2; sizes[0] = 0
+    seeds = strict & (sizes[comp[yy, xx]] >= min_area_m2)
+    fringe = np.zeros(len(measured), bool)
+    if hair is not None and fringe_m > 0:
+        # an earlier gate already removed a moustache/beard core (grey or near-black hair): its photographed fringe is
+        # still hair and tints the fill of the hole (hadfield), so drop the ring around patches >= min_area_m2
+        hm = np.asarray(hair, bool) & (region > .5)
+        grid = np.zeros((res, res), bool); grid[yy[hm], xx[hm]] = True
+        comp, _ = _label(grid, structure=np.ones((3, 3)))
+        sizes = np.bincount(comp.ravel())*texel_m**2; sizes[0] = 0
+        hm &= sizes[comp[yy, xx]] >= min_area_m2
+        if hm.any():
+            ids = np.flatnonzero(inside)
+            d, _ = cKDTree(points[hm]).query(points[ids], distance_upper_bound=fringe_m)
+            fringe[ids[np.isfinite(d)]] = True
+            seeds = seeds | fringe
+    out = measured.copy()
+    if seeds.any():
+        # hysteresis: the loose set connected to a kept patch, within grow_m of it (sparse stubble around the dense part)
+        grid = np.zeros((res, res), bool); grid[yy[loose | seeds], xx[loose | seeds]] = True
+        comp, n = _label(grid, structure=np.ones((3, 3)))
+        hit = np.zeros(n+1, bool); hit[comp[yy[seeds], xx[seeds]]] = True; hit[0] = False
+        tree = cKDTree(points[seeds])
+        cand = np.flatnonzero((loose | seeds) & hit[comp[yy, xx]])
+        d, _ = tree.query(points[cand], distance_upper_bound=grow_m)
+        drop = np.zeros(len(measured), bool); drop[cand[np.isfinite(d)]] = True; drop |= seeds
+        out[drop] = False
+        if dilate_m > 0:
+            ids = np.flatnonzero(inside)
+            d, _ = cKDTree(points[drop]).query(points[ids], distance_upper_bound=dilate_m)
+            out[ids[np.isfinite(d)]] = False
+    return out, dict(rule=f'beard region: Gaussian({win_m*1e3:g} mm) prior-relative log lum < face - {dark:g} and local HF RMS > {hf_ratio:g} x face and log sat < face + {max_sat}, patches >= {min_area_m2*1e6:g} mm2; hysteresis {loose_dark:g}/{loose_hf:g}/+{loose_sat:g} within {grow_m*1e3:g} mm; grown {dilate_m*1e3:g} mm',
+                     region=int(inside.sum()), reference=int(ref.sum()), face_hf=ref_e, strict=int(strict.sum()), seeds=int(seeds.sum()), fringe=int(fringe.sum()),
+                     region_dark_median=float(np.median(low[inside])-ref_l), region_hf_ratio_median=float(np.median(energy[inside])/max(ref_e, 1e-4)),
+                     rejected=int((measured & ~out).sum()), texel_mm=texel_m*1e3)
+
+
+def gate_neck(fused, weight, measured, region, yy, xx, res, points, *, prior=None, chroma=.35, chroma_k=0., chroma_sigma_m=.002,
+              line=.07, line_k=4., line_sigma_m=.0015, min_len_m=.008, min_elong=4., dilate_m=.0015, min_area_m2=20e-6,
+              foreign=None, min_ref=500):
+    """Neck object gate (2026-12-22, mh-texsource.md "Facial hair and neck gates"; opt-in VHUMAN_NECK_GATE=1).
+
+    Below the jaw (region: per-texel 0..1 weight of skin_prior.neck_vertices) a thin necklace the parser labels only in
+    beads, and the coloured spill/edge of a scarf or collar, bake onto the neck as coloured streaks. Two tests on the
+    prior-relative log chromaticity (log RGB - log luminance, minus the skin prior mean's):
+      tint: its Gaussian(chroma_sigma_m) differs from the photographed neck's own median by > max(chroma, chroma_k x
+            MAD), in patches >= min_area_m2 (broad scarf/collar spill; only where foreign is set when a
+            per-texel foreign mask is given: texel projects near a clothing/necklace/hair label);
+      line: thin structure: the chroma high-pass (line_sigma_m) exceeds max(line, line_k x its MAD on the neck) and the
+            connected component is >= min_len_m long and >= min_elong elongated (chain between the parser's beads).
+            Neck creases are dark, not tinted, so the luminance is not tested.
+    The dropped set grows by dilate_m; the prior completion refills it. Texels outside region are never touched."""
+    from scipy.spatial import cKDTree
+    from scipy.ndimage import label as _label
+    region = np.asarray(region, float)
+    inside = measured & (region > .5)
+    ref = measured & (region < .05)
+    if inside.sum() < 50 or ref.sum() < min_ref:
+        return measured, dict(status='skipped', region=int(inside.sum()), reference=int(ref.sum()), rejected=0)
+    rel, texel_m, blur = _gate_fields(fused, measured, yy, xx, res, points, prior)
+    chrom = rel-rel.mean(1, keepdims=True)
+    smooth = np.stack([blur(chrom[:, c], chroma_sigma_m) for c in range(3)], 1)
+    # reference: the neck's own median, offset-checked against the face (the neck is redder/yellower than the face by
+    # .1-.2 in prior-relative log chroma on clean portraits, so the face median alone flags whole necks)
+    dist = np.linalg.norm(smooth-np.median(smooth[inside], 0), axis=1)
+    tint_mad = 1.4826*float(np.median(dist[inside]))
+    tint = inside & (dist > max(chroma, chroma_k*tint_mad))
+    if foreign is not None:
+        tint &= np.asarray(foreign, bool)
+    hp = chrom-np.stack([blur(chrom[:, c], line_sigma_m) for c in range(3)], 1)
+    mag = np.linalg.norm(hp, axis=1)
+    mad = 1.4826*float(np.median(mag[inside]))
+    cand = inside & (mag > max(line, line_k*mad))
+
+    def components(mask, keep):
+        grid = np.zeros((res, res), bool); grid[yy[mask], xx[mask]] = True
+        comp, n = _label(grid, structure=np.ones((3, 3)))
+        c = comp[yy, xx]; ok = np.zeros(n+1, bool)
+        for i in range(1, n+1):
+            ok[i] = keep(points[mask & (c == i)])
+        return mask & ok[c]
+
+    def elongated(pts):
+        if len(pts) < 8:
+            return False
+        ev = np.sqrt(np.maximum(np.linalg.eigvalsh(np.cov(pts.T)), 0))
+        return np.sqrt(12)*ev[-1] >= min_len_m and ev[-1] >= min_elong*max(ev[-2], .3*texel_m)
+    lines = components(cand, elongated) if cand.any() else cand
+    tint = components(tint, lambda pts: len(pts)*texel_m**2 >= min_area_m2) if tint.any() else tint
+    bad = tint | lines
+    out = measured.copy()
+    if bad.any():
+        out[bad] = False
+        if dilate_m > 0:
+            ids = np.flatnonzero(inside)
+            d, _ = cKDTree(points[bad]).query(points[ids], distance_upper_bound=dilate_m)
+            out[ids[np.isfinite(d)]] = False
+    return out, dict(rule=f'neck region: |Gaussian({chroma_sigma_m*1e3:g} mm) prior-relative log chroma - neck median| > max({chroma:g}, {chroma_k:g} MAD) (patches >= {min_area_m2*1e6:g} mm2), or chroma high-pass({line_sigma_m*1e3:g} mm) > max({line:g}, {line_k:g} MAD) in components >= {min_len_m*1e3:g} mm long, elongation >= {min_elong:g}; grown {dilate_m*1e3:g} mm',
+                     region=int(inside.sum()), reference=int(ref.sum()), tint=int(tint.sum()), line=int(lines.sum()), line_candidates=int(cand.sum()),
+                     chroma_p50=float(np.median(dist[inside])), chroma_p95=float(np.percentile(dist[inside], 95)), line_mad=mad,
+                     foreign_restricted=foreign is not None, rejected=int((measured & ~out).sum()))
+
+
 def lift_shadows(fused, weight, measured, prior, yy, xx, res, points, *, sigma_m=.004, threshold=.08, max_lift=.9, ridge=16., apply=None,
                  robust=0, robust_scale=.1):
     """Remove residual cast shadow (jaw onto neck, nose/cheek) that the SH9 fit cannot represent.
@@ -442,7 +625,7 @@ def lift_shadows(fused, weight, measured, prior, yy, xx, res, points, *, sigma_m
 
 
 def shade_chroma(fused, weight, measured, prior, yy, xx, res, points, raw_log_lum, *, sigma_m=.002, chroma_sigma_m=.001,
-                 start=.05, full=.25, strength=1., max_chroma=.4, deadband=.06, ridge=16., exclude=None):
+                 start=.05, full=.25, strength=1., max_chroma=.4, deadband=.06, ridge=16., exclude=None, cool=False):
     """Chroma of photographed shade (2026-12-21, mh-texsource.md "Orange shade blotches").
 
     In a shaded or penumbral region of the photo (sun terminator, brow/nose shadow) the skin is warmer than in direct
@@ -452,7 +635,9 @@ def shade_chroma(fused, weight, measured, prior, yy, xx, res, points, raw_log_lu
     log Y(fused) - raw_log_lum, gauged to its median on the measured face. Where s > start, the LF log-chromaticity
     residual to the prior LF (fitted to the measured texels) is moved toward its median over texels with s < start,
     by strength x smoothstep((s - start)/(full - start)) after a soft threshold of deadband on |difference|, |shift| <= max_chroma; the chroma is smoothed by
-    chroma_sigma_m only, as the warmest band is the thin penumbra. Luminance and the luminance detail are kept."""
+    chroma_sigma_m only, as the warmest band is the thin penumbra. Luminance and the luminance detail are kept.
+    One-sided (only removes red); cool=True also removes blue excess (sky-lit / cool shade, log B/G above the lit median).
+    The report's '_shade' (per-texel s, NaN where not usable) is for mirror_shade_fix; the caller pops it."""
     from scipy.ndimage import gaussian_filter
     if res % prior.lf_res or measured.sum() < 1000:
         return fused, dict(status='skipped')
@@ -489,19 +674,76 @@ def shade_chroma(fused, weight, measured, prior, yy, xx, res, points, raw_log_lu
         d = d*np.maximum(dn - deadband, 0)/np.maximum(dn, 1e-9)
     shift = np.clip(d*fade[:, None], -max_chroma, max_chroma)
     shift -= shift.mean(1, keepdims=True)
-    shift *= (shift[:, 0] - shift[:, 1] < 0)[:, None]          # one-sided: shade is only ever warmer (never adds red)
+    keep = shift[:, 0] - shift[:, 1] < 0                       # one-sided: shade is only ever warmer (never adds red)
+    if cool:
+        keep |= shift[:, 2] - shift[:, 1] < 0                  # ... or bluer (opt-in)
+    shift *= keep[:, None]
     out = fused.copy()
     out[ok] = fused[ok]*np.exp(shift[ok])
     sel = fade > .05
     return np.clip(out, 0, 1), dict(method='shade-depth-weighted LF chroma toward lit skin (prior-LF residual)', sigma_m=sigma_m,
                                     start=start, full=full, strength=strength, max_chroma=max_chroma, texels=int(sel.sum()),
                                     mean_abs_shift=float(np.abs(shift[sel]).mean()) if sel.any() else 0.,
-                                    p95_shade=float(np.percentile(s[ok], 95)))
+                                    p95_shade=float(np.percentile(s[ok], 95)), cool=bool(cool), _shade=np.where(ok, s, np.nan))
 
 
 def _scatter(v, yy, xx, res):
     img = np.zeros((res, res)); img[yy, xx] = v
     return img
+
+
+def mirror_shade_fix(fused, weight, measured, yy, xx, res, points, shade, *, sigma_m=.004, start=.05, full=.25,
+                     max_shift=.5, strength=1., min_support=.5, protect=None, exclude=None):
+    """Half-shaded faces: use the lit side as the reference for the shaded side (2026-12-22).
+
+    The GNM atlas mirrors exactly (texel (r, c) <-> (r, res-1-c)), so the mirrored texel is the same place on the other
+    half of the face. shade = per-texel total luminance lift from shade_chroma (NaN = unknown). Where this side is
+    lifted shade (shade > start, full weight at `full`), the mirrored side is photographed and lit (its shade < start,
+    fading out by `full`) and this side is the more lifted one, the sigma_m-smoothed log RGB is moved toward the mirror's
+    smoothed log RGB: one smooth gain per texel (|shift| <= max_shift), so the photographed detail is kept. Texels whose
+    mirror is not photographed, protected features (protect 0..1) and `exclude` are unchanged; a symmetric-lit face
+    gets no correction."""
+    from scipy.ndimage import gaussian_filter
+    ok = measured & (weight > 0) & np.isfinite(shade)
+    if ok.sum() < 1000:
+        return fused, dict(status='skipped')
+    idx = -np.ones((res, res), np.int64); idx[yy, xx] = np.arange(len(yy))
+    j = idx[yy, res - 1 - xx]
+    grid = np.full((res, res, 3), np.nan); grid[yy, xx] = points
+    texel_m = float(np.nanmedian(np.linalg.norm(grid[:, 1:]-grid[:, :-1], axis=-1)))
+    sig = max(sigma_m/max(texel_m, 1e-6), 1.)
+    wo = np.where(ok, np.clip(weight, 0, 1), 0.)
+    den_img = gaussian_filter(_scatter(wo, yy, xx, res), sig)
+    support = gaussian_filter(_scatter(ok.astype(float), yy, xx, res), sig)[yy, xx]
+    smooth = lambda v: (gaussian_filter(_scatter(v*wo, yy, xx, res), sig)/np.maximum(den_img, 1e-6))[yy, xx]
+    lg = np.log(np.clip(fused, 1e-4, None))
+    a = np.stack([smooth(np.where(ok, lg[:, k], 0.)) for k in range(3)], 1)
+    s = smooth(np.where(ok, shade, 0.))
+    has = (j >= 0) & ok & (support > min_support)
+    jm = np.where(j >= 0, j, 0)
+    has &= ok[jm] & (support[jm] > min_support)
+    ss = lambda x: np.clip(x, 0, 1)**2*(3 - 2*np.clip(x, 0, 1))
+    span = max(full - start, 1e-6)
+    wt = ss((s - start)/span)*(1 - ss((s[jm] - start)/span))*ss((s - s[jm] - start)/span)*has*strength
+    if protect is not None:
+        wt = wt*(1 - np.clip(protect, 0, 1))
+    if exclude is not None:
+        wt = wt*~np.asarray(exclude, bool)
+    if not (wt > .05).any():
+        return fused, dict(status='no correction', texels=0)
+    shift = np.clip(a[jm] - a, -max_shift, max_shift)*wt[:, None]
+    shift = np.stack([smooth(np.where(ok, shift[:, k], 0.)) for k in range(3)], 1)*ok[:, None]
+    if protect is not None:                                     # the smoothing must not carry it into protected texels
+        shift *= (1 - np.clip(protect, 0, 1))[:, None]
+    if exclude is not None:
+        shift *= ~np.asarray(exclude, bool)[:, None]
+    shift[np.abs(shift).max(1) < 1e-4] = 0
+    out = np.clip(fused*np.exp(shift), 0, 1)
+    sel = np.abs(shift).max(1) > .02
+    return out, dict(status='applied', method='mirrored lit-side LF as reference for lifted shade', sigma_m=sigma_m, start=start, full=full,
+                     max_shift=max_shift, texels=int(sel.sum()), fraction=float(sel.sum()/max(ok.sum(), 1)),
+                     mean_lum_shift=float(shift[sel].mean()) if sel.any() else 0.,
+                     mean_abs_chroma_shift=float(np.abs(shift[sel] - shift[sel].mean(1, keepdims=True)).mean()) if sel.any() else 0.)
 
 
 def lift_rim(fused, weight, measured, prior, yy, xx, res, points, *, band=.015, sigma_m=.003, ref_width=.010, ref_radius=.025,
@@ -1067,13 +1309,39 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     skin_gate_report = shadow_report = None
     if skin_prior is not None and skin_gate:
         before = measured.copy()
-        guide = None
+        guide = None; skin_gate_masks = {}
         if guide_cap is not None:
             # texel gain of the shadow guide, confidence-weighted over the views (the gate also judges the unguided value)
             cw = np.asarray(confidences)
             guide = dict(gain=(np.asarray(guide_gains)*cw).sum(0)/np.maximum(cw.sum(0), 1e-9), cap=guide_cap)
         measured, skin_gate_report = gate_skin(accum/np.maximum(weight[:,None],1e-9), weight, measured, neutral_points, uv=(yy, xx, res),
-                                               foreign=near_foreign if have_foreign else None, guide=guide)
+                                               foreign=near_foreign if have_foreign else None, guide=guide, masks=skin_gate_masks)
+        dropped = before & ~measured
+        weight = np.where(dropped, 0., weight); accum[dropped] = 0.
+    if skin_prior is not None and (_os.environ.get('VHUMAN_BEARD_GATE', '0') == '1' or _os.environ.get('VHUMAN_NECK_GATE', '0') == '1'):
+        # Facial hair / neck object gates (mh-texsource.md "Facial hair and neck gates", 2026-12-22). Opt-in.
+        from .skin_prior import SkinPrior, beard_vertices, neck_vertices, feature_protect_vertices, LIP_GROUPS
+        _sp = skin_prior if isinstance(skin_prior, SkinPrior) else SkinPrior(skin_prior)
+        _tex = lambda pv: (pv[triangles[t]]*b).sum(1) if len(pv) == len(neutral) else None
+        _env = lambda name, default: float(_os.environ.get(name, default))
+        before = measured.copy()
+        fused_now = accum/np.maximum(weight[:,None],1e-9)
+        region = _tex(beard_vertices()) if _os.environ.get('VHUMAN_BEARD_GATE', '0') == '1' else None
+        if region is not None:
+            measured, beard_report = gate_beard(fused_now, weight, measured, region, yy, xx, res, neutral_points, prior=_sp,
+                                                protect=_tex(feature_protect_vertices(LIP_GROUPS)),
+                                                hair=skin_gate_masks.get('skin') if skin_gate else None,
+                                                fringe_m=_env('VHUMAN_BEARD_FRINGE_MM', 0.)*1e-3,
+                                                dark=_env('VHUMAN_BEARD_DARK', .15), hf_ratio=_env('VHUMAN_BEARD_HF', 2.),
+                                                max_sat=_env('VHUMAN_BEARD_SAT', .12), grow_m=_env('VHUMAN_BEARD_GROW_MM', 12.)*1e-3,
+                                                min_area_m2=_env('VHUMAN_BEARD_MIN_MM2', 100.)*1e-6)
+            skin_gate_report = dict(skin_gate_report or {}, beard=beard_report)
+        region = _tex(neck_vertices()) if _os.environ.get('VHUMAN_NECK_GATE', '0') == '1' else None
+        if region is not None:
+            measured, neck_report = gate_neck(fused_now, weight, measured, region, yy, xx, res, neutral_points, prior=_sp,
+                                              chroma=_env('VHUMAN_NECK_CHROMA', .35), line=_env('VHUMAN_NECK_LINE', .07),
+                                              foreign=near_foreign if have_foreign else None)
+            skin_gate_report = dict(skin_gate_report or {}, neck=neck_report)
         dropped = before & ~measured
         weight = np.where(dropped, 0., weight); accum[dropped] = 0.
     if skin_prior is not None and shadow_lift:
@@ -1135,9 +1403,30 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
                                             full=float(_os.environ.get('VHUMAN_SHADE_CHROMA_FULL', '.25')),
                                             strength=float(_os.environ.get('VHUMAN_SHADE_CHROMA', '1')),
                                             max_chroma=float(_os.environ.get('VHUMAN_SHADE_CHROMA_MAX', '.4')),
-                                            deadband=float(_os.environ.get('VHUMAN_SHADE_CHROMA_DEADBAND', '.1')))
+                                            deadband=float(_os.environ.get('VHUMAN_SHADE_CHROMA_DEADBAND', '.1')),
+                                            cool=_os.environ.get('VHUMAN_SHADE_CHROMA_COOL', '0') == '1')
+        shade_depth = shade_report.pop('_shade', None)
         accum = shaded*weight[:,None]
         shadow_report = dict(shadow_report or {}, shade_chroma=shade_report)
+        if shade_depth is not None and _os.environ.get('VHUMAN_MIRROR_FIX', '1') not in ('', '0'):
+            # Half-shaded faces: the mirrored lit side is the reference for the lifted shade (default on, VHUMAN_MIRROR_FIX=0 off, value = strength;
+            # _SIGMA, _MAX tune). Lips, brows and eyelids are protected.
+            from .skin_prior import feature_protect_vertices, _coarse_blur
+            prot = None
+            try:
+                pv = feature_protect_vertices()
+                if len(pv) == len(neutral):
+                    prot = (pv[triangles[t]]*b).sum(1)
+                    prot = np.clip(2*_coarse_blur(neutral_points, neutral_normals, prot[:, None], np.ones(len(prot)), .004)[0][:, 0], 0, 1)
+            except Exception:
+                prot = None
+            mirrored, mirror_report = mirror_shade_fix(shaded, weight, measured, yy, xx, res, neutral_points, shade_depth,
+                                                       sigma_m=float(_os.environ.get('VHUMAN_MIRROR_FIX_SIGMA', '.004')),
+                                                       max_shift=float(_os.environ.get('VHUMAN_MIRROR_FIX_MAX', '.5')),
+                                                       strength=float(_os.environ.get('VHUMAN_MIRROR_FIX', '1')), protect=prot,
+                                                       exclude=(ear_dist < .02) if ear_report is not None else None)
+            accum = mirrored*weight[:,None]
+            shadow_report = dict(shadow_report, mirror=mirror_report)
     obs_lf_report = None
     if (relight_ref is None and skin_prior is not None and measured.any() and _os.environ.get('VHUMAN_OBS_LF_FIX', '0') == '1'
             and _os.environ.get('VHUMAN_OBS_LF_REF', 'relight') == 'prior' and res % 8 == 0):

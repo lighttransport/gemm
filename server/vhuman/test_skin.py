@@ -294,6 +294,59 @@ class BorderFillTests(unittest.TestCase):
         self.assertGreater(np.median(rg(rgb[deep])) - rg(skin[None])[0], .15)
         np.testing.assert_allclose(np.log(out[deep]).mean(1), np.log(rgb[deep]).mean(1), atol=1e-6)   # luminance kept
 
+    def test_shade_chroma_cool_side_is_opt_in(self):
+        from .reconstruction.materials import shade_chroma
+
+        class FlatPrior:
+            lf_res = 16
+            lf_mean = np.zeros(16*16*3, np.float32); lf_basis = np.zeros((1, 16*16*3), np.float32)
+            def fit_coefficients(self, *a, **k): return dict(lf=np.zeros(1, np.float32))
+            def upsample(self, lf, res): return np.repeat(np.repeat(lf, res//16, 0), res//16, 1)
+        res = 64
+        yy, xx = [a.ravel() for a in np.mgrid[0:res, 0:res]]
+        p = np.stack([xx*.001, yy*.001, np.zeros(len(xx))], 1)
+        m = np.ones(len(xx), bool)
+        shade = (xx >= 40).astype(float)
+        skin = np.array([.5, .35, .3])
+        rgb = skin*np.exp(np.outer(shade, [-.1, 0, .2]))          # cool (sky-lit) shade: B/G +.2
+        raw = np.log(rgb.mean(1)) - .7*shade
+        bg = lambda a: np.log(a[:, 2]/a[:, 1])
+        deep = xx >= 48
+        off, rep = shade_chroma(rgb, np.ones(len(xx)), m, FlatPrior(), yy, xx, res, p, raw, deadband=0.)
+        np.testing.assert_allclose(off, rgb, atol=1e-6)
+        self.assertEqual(rep['_shade'].shape, (len(xx),))
+        on, _ = shade_chroma(rgb, np.ones(len(xx)), m, FlatPrior(), yy, xx, res, p, raw, deadband=0., cool=True)
+        self.assertLess(abs(np.median(bg(on[deep])) - bg(skin[None])[0]), .04)
+        np.testing.assert_allclose(on[xx < 30], rgb[xx < 30], atol=1e-6)
+
+    def test_mirror_shade_fix_uses_lit_side_and_keeps_symmetric_face(self):
+        from .reconstruction.materials import mirror_shade_fix
+        res = 64
+        yy, xx = [a.ravel() for a in np.mgrid[0:res, 0:res]]
+        p = np.stack([xx*.001, yy*.001, np.zeros(len(xx))], 1)
+        m = np.ones(len(xx), bool); w = np.ones(len(xx))
+        rng = np.random.default_rng(3)
+        hf = np.exp(rng.normal(0, .04, (len(xx), 1)))
+        clean = np.array([.5, .35, .3])*hf
+        out, rep = mirror_shade_fix(clean, w, m, yy, xx, res, p, np.zeros(len(xx)))    # lit everywhere: untouched
+        np.testing.assert_array_equal(out, clean)
+        shade = np.where(xx >= 40, .5, 0.)                      # one half was lifted shade and stayed dark + orange
+        bad = clean*np.exp(np.outer(shade > 0, [-.1, -.3, -.4]))
+        prot = (yy < 8).astype(float)
+        out, rep = mirror_shade_fix(bad, w, m, yy, xx, res, p, shade, protect=prot)
+        self.assertEqual(rep['status'], 'applied')
+        core = (xx >= 50) & (yy > 20) & (yy < 56)
+        before = np.abs(np.log(bad[core]/clean[core])).mean(); after = np.abs(np.log(out[core]/clean[core])).mean()
+        self.assertLess(after, .25*before)
+        hp = lambda x: np.log(x[core, 1]) - np.log(x[core, 1]).mean()
+        self.assertGreater(np.corrcoef(hp(out), hp(bad))[0, 1], .9)
+        np.testing.assert_array_equal(out[xx < 20], bad[xx < 20])                       # lit side unchanged
+        np.testing.assert_array_equal(out[prot > 0], bad[prot > 0])
+        unseen = m & ~((xx < 24) & (yy > 30))                   # mirror of part of the shade is not photographed
+        out2, _ = mirror_shade_fix(bad, w, unseen, yy, xx, res, p, shade)
+        orphan = (xx >= 46) & (yy > 38)
+        np.testing.assert_allclose(out2[orphan], bad[orphan], rtol=2e-2)
+
     def test_two_sided_blend_keeps_far_observed_and_meets_at_border(self):
         from .reconstruction.skin_prior import blend_observed_fill
         out, rep = blend_observed_fill(self.p, self.n, self.c, self.m, np.zeros(len(self.p), bool), ~self.m)
@@ -330,6 +383,97 @@ class BorderFillTests(unittest.TestCase):
         far = (r2 > .03**2) & (prot == 0) & (np.abs(p[:, 0] - .045) > .02)
         np.testing.assert_array_equal(out[far], bad[far])
         np.testing.assert_array_equal(out[prot > 0], bad[prot > 0])         # protected features untouched
+
+
+class FacialHairNeckGateTests(unittest.TestCase):
+    """materials.gate_beard / gate_neck on a 96 mm flat sheet (1 mm texels): region = lower half (y >= 48)."""
+    def setUp(self):
+        res = self.res = 96
+        self.yy, self.xx = [a.ravel() for a in np.mgrid[0:res, 0:res]]
+        self.p = np.stack([self.xx*.001, self.yy*.001, np.zeros(res*res)], 1)
+        rng = np.random.default_rng(3)
+        self.pores = np.exp(.03*rng.standard_normal(res*res))             # the face's own HF level
+        self.hair = np.exp(.25*rng.standard_normal(res*res))
+        self.skin = np.array([.5, .35, .28])*self.pores[:, None]
+        self.region = (self.yy >= 48).astype(float)
+        self.m = np.ones(res*res, bool)
+        self.kw = dict(hp_sigma_m=.001, win_m=.003, dilate_m=.001)
+
+    def box(self, y0, y1, x0, x1):
+        return (self.yy >= y0) & (self.yy < y1) & (self.xx >= x0) & (self.xx < x1)
+
+    def test_beard_gate_drops_dark_hairy_patch_in_region_only(self):
+        from .reconstruction.materials import gate_beard
+        stubble, outside = self.box(60, 84, 20, 44), self.box(10, 34, 20, 44)      # same patch in and out of the region
+        shade, lips = self.box(60, 84, 56, 80), self.box(64, 72, 26, 38)           # smooth dark shade; protected lips
+        rgb = self.skin.copy()
+        for patch in (stubble, outside):
+            rgb[patch] = np.array([.5, .35, .28])*.6*self.hair[patch, None]
+        rgb[shade] *= .6
+        out, rep = gate_beard(rgb, np.ones(len(rgb)), self.m, self.region, self.yy, self.xx, self.res, self.p,
+                              protect=lips.astype(float), **self.kw)
+        core = self.box(64, 80, 24, 40) & ~lips
+        self.assertGreater((~out[core]).mean(), .95)                              # dark + hairy in region: dropped
+        self.assertTrue(out[self.region < .5].all())                              # out-of-region texels untouched
+        self.assertTrue(out[shade].all())                                         # dark but smooth: kept
+        self.assertTrue(out[lips].all())                                          # protected
+        clean = (self.region > .5) & ~self.box(54, 90, 14, 50)
+        self.assertTrue(out[clean].all())                                         # clean skin in region kept
+        self.assertEqual(rep['rejected'], int((~out).sum()))
+
+    def test_beard_gate_keeps_clean_skin_freckles_and_saturated_shade(self):
+        from .reconstruction.materials import gate_beard
+        rgb = self.skin.copy()
+        rng = np.random.default_rng(5)
+        freckles = (self.region > .5) & (rng.random(len(rgb)) < .01)
+        rgb[freckles] *= .6                                                       # sparse dark dots: not an area
+        crease = self.box(70, 71, 10, 86)
+        rgb[crease] *= .5                                                         # one dark line (nasolabial fold)
+        fold = self.box(52, 66, 50, 90)                                           # dark, rough but warm/saturated shade
+        rgb[fold] = np.array([.5, .25, .15])*.6*self.hair[fold, None]
+        out, rep = gate_beard(rgb, np.ones(len(rgb)), self.m, self.region, self.yy, self.xx, self.res, self.p, **self.kw)
+        np.testing.assert_array_equal(out, self.m)
+        self.assertEqual(rep['rejected'], 0)
+
+    def test_beard_gate_drops_fringe_of_hair_already_gated(self):
+        from .reconstruction.materials import gate_beard
+        core, face = self.box(62, 78, 30, 60), self.box(14, 30, 30, 60)            # moustache core / same hole on the face
+        m = self.m & ~core & ~face
+        out, rep = gate_beard(self.skin, np.ones(len(m)), m, self.region, self.yy, self.xx, self.res, self.p,
+                              hair=core | face, fringe_m=.003, **self.kw)
+        ring = self.box(60, 80, 28, 62) & ~core
+        self.assertFalse(out[ring].any())                                         # 2 mm ring around the core: dropped
+        self.assertTrue(out[m & ~self.box(57, 83, 25, 65)].all())                 # beyond 3 mm (+1 mm growth) and the face: kept
+        self.assertGreater(rep['fringe'], 0); self.assertEqual(rep['rejected'], int((m & ~out).sum()))
+        small = self.box(62, 66, 30, 34)                                          # 16 mm2 hole: not a beard
+        out, rep = gate_beard(self.skin, np.ones(len(m)), self.m & ~small, self.region, self.yy, self.xx, self.res, self.p,
+                              hair=small, fringe_m=.003, **self.kw)
+        self.assertEqual(rep['rejected'], 0)
+
+    def test_neck_gate_drops_chain_and_tinted_patch_keeps_crease_and_face(self):
+        from .reconstruction.materials import gate_neck
+        rgb = self.skin.copy()
+        chain = self.box(60, 62, 10, 80)                                          # thin yellow line
+        rgb[chain] = np.array([.6, .45, .12])*self.pores[chain, None]
+        crease = self.box(72, 74, 10, 80)                                         # thin dark line, skin chroma
+        rgb[crease] *= .6
+        scarf = self.box(80, 92, 30, 50)                                          # blue spill patch
+        rgb[scarf] = np.array([.25, .35, .5])*self.pores[scarf, None]
+        face = self.box(20, 22, 10, 80)                                           # same line outside the region
+        rgb[face] = np.array([.6, .45, .12])*self.pores[face, None]
+        out, rep = gate_neck(rgb, np.ones(len(rgb)), self.m, self.region, self.yy, self.xx, self.res, self.p,
+                             line_sigma_m=.002, dilate_m=.001)
+        self.assertFalse(out[chain].any())
+        self.assertFalse(out[self.box(82, 90, 32, 48)].any())
+        self.assertTrue(out[crease].all())
+        self.assertTrue(out[self.region < .5].all())
+        self.assertTrue(out[self.box(67, 70, 0, 96)].all())                       # clean neck between the lines
+        self.assertGreater(rep['line'], 0); self.assertGreater(rep['tint'], 0)
+        # foreign mask: the tint test only fires where a clothing/necklace label is near
+        out2, _ = gate_neck(rgb, np.ones(len(rgb)), self.m, self.region, self.yy, self.xx, self.res, self.p,
+                            line_sigma_m=.002, dilate_m=.001, foreign=np.zeros(len(rgb), bool))
+        self.assertTrue(out2[self.box(84, 88, 36, 44)].all())
+        self.assertFalse(out2[chain].any())
 
 
 if __name__ == "__main__":

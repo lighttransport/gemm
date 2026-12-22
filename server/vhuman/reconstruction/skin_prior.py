@@ -568,3 +568,36 @@ def feature_protect_vertices(groups=PROTECT_GROUPS):
     for g in groups:
         m |= model.group(g)[exterior] > .5
     return m.astype(float)
+
+
+BEARD_GROUPS = ('upper_lip_region', 'lower_lip_region', 'chin_region', 'left_cheek_region', 'right_cheek_region',
+                'left_parotid_region', 'right_parotid_region')
+UNDER_JAW_M = .03    # under-jaw strip: non-face skin within this of the BEARD_GROUPS vertices, below the mouth (template metres)
+LIP_GROUPS = ('upper_lip', 'lower_lip')
+
+
+def beard_vertices(groups=BEARD_GROUPS, under_jaw=UNDER_JAW_M):
+    """Per GNM skin_exterior vertex 0/1: where facial hair grows (materials.gate_beard): the lip, chin, cheek and parotid
+    regions plus the strip under the jaw (skin outside hockey_mask/ears within under_jaw of them, below the mouth)."""
+    from scipy.spatial import cKDTree
+    from ..rig.gnm_model import GNMModel
+    model = GNMModel(); exterior = model.group('skin_exterior')
+    m = np.zeros(int(exterior.sum()), bool)
+    for g in groups:
+        m |= model.group(g)[exterior] > .5
+    if under_jaw > 0:
+        t = model.data['template_vertex_positions'][exterior]
+        d, _ = cKDTree(t[m]).query(t)
+        mouth_y = float(t[model.group('upper_lip')[exterior]][:, 1].mean())
+        m |= ~model.group('hockey_mask')[exterior] & ~model.group('ears')[exterior] & (d < under_jaw) & (t[:, 1] < mouth_y)
+    return m.astype(float)
+
+
+def neck_vertices():
+    """Per GNM skin_exterior vertex 0/1: neck and under-jaw skin (materials.gate_neck): outside hockey_mask and the ears,
+    below the mouth (the scalp and nape above it are excluded)."""
+    from ..rig.gnm_model import GNMModel
+    model = GNMModel(); exterior = model.group('skin_exterior')
+    t = model.data['template_vertex_positions'][exterior]
+    mouth_y = float(t[model.group('upper_lip')[exterior]][:, 1].mean())
+    return (~model.group('hockey_mask')[exterior] & ~model.group('ears')[exterior] & (t[:, 1] < mouth_y)).astype(float)
