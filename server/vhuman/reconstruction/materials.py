@@ -687,6 +687,31 @@ def shade_chroma(fused, weight, measured, prior, yy, xx, res, points, raw_log_lu
                                     p95_shade=float(np.percentile(s[ok], 95)), cool=bool(cool), _shade=np.where(ok, s, np.nan))
 
 
+def median_chroma(colors, measured):
+    """Median log-chromaticity (log RGB minus its channel mean, zero sum) of the measured texels."""
+    lg = np.log(np.clip(np.asarray(colors, float)[measured], 1e-4, None))
+    m = np.median(lg - lg.mean(1, keepdims=True), 0)
+    return m - m.mean()
+
+
+def anchor_tone(colors, measured, reference, *, strength=1., deadband=.02):
+    """Undo a global blue/pink drift of the measured texels against `reference` (median_chroma before the local fixes).
+
+    If the median log B/G rose by more than `deadband`, one uniform gain takes the excess back (soft threshold). Red is
+    not anchored: removing orange shade lowers the median R/G on purpose. Local corrections and photographed detail are
+    kept, R/G and the geometric-mean brightness are unchanged; without such a drift the colours are returned as is."""
+    now = median_chroma(colors, measured); reference = np.asarray(reference, float)
+    drift = float((now[2] - now[1]) - (reference[2] - reference[1]))
+    pull = strength*max(drift - deadband, 0.)
+    report = dict(status='applied' if pull > 0 else 'no drift', strength=float(strength), deadband=float(deadband),
+                  blue_drift=drift, blue_shift=-pull)
+    if pull <= 0:
+        return colors, report
+    out = np.array(colors, float)
+    out[measured] = np.clip(out[measured]*np.exp(pull*np.array([1/3, 1/3, -2/3])), 0, 1)
+    return out, report
+
+
 def _scatter(v, yy, xx, res):
     img = np.zeros((res, res)); img[yy, xx] = v
     return img
@@ -1387,7 +1412,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         rim_report.pop('lift', None); rim_report.pop('rim_ids', None)
         accum = lifted_rim*weight[:,None]
         shadow_report = dict(shadow_report or {}, rim=rim_report)
-    shade_report = None
+    shade_report = tone_before = None
     if skin_prior is not None and _os.environ.get('VHUMAN_SHADE_CHROMA', '1') not in ('', '0') and measured.any():
         # Orange shade blotches (mh-texsource.md "Orange shade blotches", 2026-12-21): photographed shade keeps its warm
         # chroma after the luminance lifts. Default on, VHUMAN_SHADE_CHROMA=0 off (value = strength); deadband .1 keeps the bench level (front/40/90 .0271/.0303/.0301);
@@ -1398,6 +1423,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         raw_log_lum = (np.log(np.maximum(obs_y, 1e-5))*cw).sum(0)/np.maximum(cw.sum(0), 1e-9)
         raw_log_lum = np.where(cw.sum(0) > 1e-6, raw_log_lum, np.nan)
         fused_now = accum/np.maximum(weight[:,None],1e-9)
+        tone_before = median_chroma(fused_now, measured)
         shaded, shade_report = shade_chroma(fused_now, weight, measured, _sp, yy, xx, res, neutral_points, raw_log_lum,
                                             start=float(_os.environ.get('VHUMAN_SHADE_CHROMA_START', '.05')),
                                             full=float(_os.environ.get('VHUMAN_SHADE_CHROMA_FULL', '.25')),
@@ -1470,6 +1496,14 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         obs_lf_report = dict(obs_lf_report, reference=relight_ref[2], protect='lips/brows/eyelids' if prot is not None else 'none')
         if obs_lf_report.get('status') == 'applied':
             accum = np.where(measured[:, None], fixed*weight[:, None], accum)
+    tone_strength = float(_os.environ.get('VHUMAN_TONE_ANCHOR', '1') or 0)
+    if tone_before is not None and tone_strength > 0 and measured.any():
+        # The shade-chroma, mirror and LF-blotch fixes all pull toward lit skin, which sheen and a cool key desaturate
+        # (s5_south_asian: brown -> mauve). Take the global blue drift back; only local
+        # differences stay corrected. Default since 2026-12-22 (value = strength, VHUMAN_TONE_ANCHOR=0 off); no effect on the MH bench.
+        toned, tone_report = anchor_tone(accum/np.maximum(weight[:,None],1e-9), measured, tone_before, strength=tone_strength)
+        accum = np.where(measured[:, None], toned*weight[:, None], accum)
+        shadow_report = dict(shadow_report or {}, tone_anchor=tone_report)
     if not measured.any():
         raise ValueError('no visible skin texels; check camera and winding')
     color = np.zeros((res,res,3), float)

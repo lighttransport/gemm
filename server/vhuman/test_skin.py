@@ -518,5 +518,25 @@ class FacialHairNeckGateTests(unittest.TestCase):
         self.assertFalse(out2[chain].any())
 
 
+class ToneAnchorTest(unittest.TestCase):
+    def test_removes_blue_drift_only(self):
+        from server.vhuman.reconstruction.materials import median_chroma, anchor_tone
+        rng = np.random.default_rng(0)
+        skin = np.array([.45, .25, .14])*np.exp(rng.normal(0, .03, (4000, 1)))
+        measured = np.ones(4000, bool); measured[-500:] = False
+        ref = median_chroma(skin, measured)
+        drifted = skin*[.95, 1., 1.25]                                            # pinker and less red
+        out, rep = anchor_tone(drifted, measured, ref, deadband=.02)
+        got = median_chroma(out, measured)
+        self.assertAlmostEqual((got[2]-got[1]) - (ref[2]-ref[1]), .02, places=6)
+        ratio = np.log(out[measured]/drifted[measured])
+        self.assertLess(np.ptp(ratio, axis=0).max(), 1e-9)                        # one uniform gain
+        np.testing.assert_allclose(ratio.mean(1), 0, atol=1e-9)                   # brightness kept
+        np.testing.assert_allclose(ratio[:, 0], ratio[:, 1], atol=1e-9)           # removed orange stays removed
+        np.testing.assert_array_equal(out[~measured], drifted[~measured])
+        for other in (skin*[.8, 1., 1.], skin*[1., 1., .8], skin*[1., 1., 1.01]): # less red, yellower, within deadband
+            np.testing.assert_array_equal(anchor_tone(other, measured, ref)[0], other)
+
+
 if __name__ == "__main__":
     unittest.main()
