@@ -384,6 +384,48 @@ class BorderFillTests(unittest.TestCase):
         np.testing.assert_array_equal(out[far], bad[far])
         np.testing.assert_array_equal(out[prot > 0], bad[prot > 0])         # protected features untouched
 
+    def test_robust_rim_keeps_gated_hole_fill_off_a_tinted_fringe(self):
+        from .reconstruction.skin_prior import robust_rim, match_border_lf, blend_observed_fill
+        from .reconstruction.texture_completion import harmonic
+        p, n = self.p, self.n
+        r = np.linalg.norm(p[:, :2] - [.03, .03], axis=1)
+        hole = r < .005; m = ~hole                                         # a gated 10 mm hole in photographed skin
+        skin = np.array([.5, .33, .25])
+        clean = np.clip(skin*np.exp(np.random.default_rng(3).normal(0, .02, (len(p), 3))), 0, 1)
+        tinted = clean.copy(); fringe = m & (r < .0075)
+        tinted[fringe] *= [.55, .6, .7]                                    # dark grey fringe left around the gate
+        core = r < .003
+        def fill(c, robust, protect=None):
+            gain = None; src = c
+            if robust:
+                v, rep = robust_rim(p, np.log(c), m, hole, protect=protect)
+                gain = np.exp(v - np.log(c)); src = c*gain
+            out = harmonic(p, n, src, m)[0]; out[m] = c[m]
+            ref = None if gain is None else out*gain
+            out = match_border_lf(p, n, out, m, ~m, obs_ref=ref)[0]
+            ref = None if gain is None else out*gain
+            out = blend_observed_fill(p, n, out, m, np.zeros(len(p), bool), ~m, obs_ref=ref)[0]
+            return out, (rep if robust else None)
+        err = lambda out: np.abs(np.log(out[core]).mean(0) - np.log(skin)).max()
+        base, _ = fill(tinted, False)
+        self.assertGreater(err(base), .3)                                  # the fill inherits the fringe
+        out, rep = fill(tinted, True)
+        self.assertEqual(rep['status'], 'applied')
+        self.assertGreater(rep['replaced_texels'], .8*fringe.sum())
+        self.assertLess(err(out), .25*err(base))                           # ... and lands near the clean skin with the fix
+        self.assertLess(err(out), .1)
+        far = r > .0075 + .0065
+        np.testing.assert_array_equal(out[far], tinted[far])               # photographed skin away from the border kept
+        prot, _ = fill(tinted, True, protect=np.ones(len(p)))              # a hole inside a protected feature: no-op
+        np.testing.assert_allclose(prot, base)
+        base, _ = fill(clean, False); out, rep = fill(clean, True)          # clean rim: nothing to correct
+        self.assertLess(rep['changed_fraction'], .08)
+        self.assertEqual(rep['replaced_texels'], 0)
+        np.testing.assert_allclose(out, base, rtol=5e-3)
+        v, rep = robust_rim(p, np.log(clean), np.ones(len(p), bool), np.zeros(len(p), bool))
+        self.assertEqual(rep['status'], 'skipped')
+        np.testing.assert_array_equal(v, np.log(clean))
+
 
 class FacialHairNeckGateTests(unittest.TestCase):
     """materials.gate_beard / gate_neck on a 96 mm flat sheet (1 mm texels): region = lower half (y >= 48)."""

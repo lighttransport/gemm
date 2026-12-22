@@ -1234,8 +1234,8 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         observations.append(srgb_to_linear(sampled/255.) / (calibration.get("exposure",1) if calibration else 1))
         normals.append(n);directions.append(viewdir);confidences.append(conf)
         albedos.append(rgb)
-        if (relight_ref is None and skin_prior is not None and _os.environ.get('VHUMAN_OBS_LF_FIX', '0') == '1'
-                and _os.environ.get('VHUMAN_OBS_LF_REF', 'relight') != 'prior'):
+        if (relight_ref is None and skin_prior is not None and _os.environ.get('VHUMAN_OBS_LF_FIX', '1') == '1'
+                and _os.environ.get('VHUMAN_OBS_LF_REF', 'prior') != 'prior'):
             rpath = view.get('relight_path')
             if not rpath and view.get('flat_gain_path'):
                 cand = _os.path.join(_os.path.dirname(view['flat_gain_path']), f'relight_{vi}.png')
@@ -1428,11 +1428,11 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
             accum = mirrored*weight[:,None]
             shadow_report = dict(shadow_report, mirror=mirror_report)
     obs_lf_report = None
-    if (relight_ref is None and skin_prior is not None and measured.any() and _os.environ.get('VHUMAN_OBS_LF_FIX', '0') == '1'
-            and _os.environ.get('VHUMAN_OBS_LF_REF', 'relight') == 'prior' and res % 8 == 0):
+    if (relight_ref is None and skin_prior is not None and measured.any() and _os.environ.get('VHUMAN_OBS_LF_FIX', '1') == '1'
+            and _os.environ.get('VHUMAN_OBS_LF_REF', 'prior') == 'prior' and res % 8 == 0):
         # Reference = the skin prior's LF fitted to this subject (robust: two passes, texels far from the first fit
         # down-weighted). The PCA LF can follow the subject's hue/brightness layout but not a local blotch, so the
-        # blotch is the residual. VHUMAN_OBS_LF_REF=prior (default 'relight').
+        # blotch is the residual. Default since 2026-12-22 (VHUMAN_OBS_LF_FIX=0 off, VHUMAN_OBS_LF_REF=relight for the old reference).
         from .skin_prior import SkinPrior
         _sp = skin_prior if isinstance(skin_prior, SkinPrior) else SkinPrior(skin_prior)
         if res % _sp.lf_res == 0:
@@ -1450,7 +1450,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     if relight_ref is not None and measured.any():
         # Photographed LF blotch fix (mh-texsource.md "Photographed LF blotch fix", 2026-12-21): band-pass log ratio of the
         # observed albedo to the delit Qwen relight, soft-thresholded, outside lips/brows/eyelids. Before the completion
-        # so the prior fit and the border stages see the corrected skin. Opt-in VHUMAN_OBS_LF_FIX=1 (bench regressed front albedo).
+        # so the prior fit and the border stages see the corrected skin. Default reference = skin prior LF (the relight reference regressed front albedo).
         from .skin_prior import fix_observed_lf, feature_protect_vertices, _coarse_blur
         prot = None
         try:
@@ -1480,18 +1480,39 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         from .skin_prior import SkinPrior, complete_with_prior
         prior = skin_prior if isinstance(skin_prior, SkinPrior) else SkinPrior(skin_prior)
         import os
+        rim_kw = {}
+        if _os.environ.get('VHUMAN_FILL_RIM_ROBUST', '0') == '1':
+            # Gated-hole fill (mh-texsource.md "Gated-hole fill: robust rim", 2026-12-22). Opt-in: the fill of a hole the
+            # gates made (moustache, hair strand) takes its boundary from a rim whose LF agrees with the skin 3-9 mm away.
+            # _MM (rim width), _NEAR_MM, _FAR_MM, _SIGMA_MM, _TOL (log), _MAD tune. Lips, brows and eyelids keep their rim.
+            from .skin_prior import feature_protect_vertices, _coarse_blur
+            _env = lambda name, default: float(_os.environ.get(name, default))
+            prot = None
+            try:
+                pv = feature_protect_vertices()
+                if len(pv) == len(neutral):
+                    prot = (pv[triangles[t]]*b).sum(1)
+                    prot = np.clip(2*_coarse_blur(neutral_points, neutral_normals, prot[:, None], np.ones(len(prot)), .004)[0][:, 0], 0, 1)
+            except Exception:
+                prot = None
+            rim_kw = dict(gated=measured_raw & ~measured & ~closed, gated_protect=prot,
+                          rim_robust=dict(rim=_env('VHUMAN_FILL_RIM_MM', 3.)*1e-3, near=_env('VHUMAN_FILL_RIM_NEAR_MM', 3.)*1e-3,
+                                          far=_env('VHUMAN_FILL_RIM_FAR_MM', 9.)*1e-3, tol=_env('VHUMAN_FILL_RIM_TOL', .05),
+                                          n_mad=_env('VHUMAN_FILL_RIM_MAD', 0.), sigma=_env('VHUMAN_FILL_RIM_SIGMA_MM', 1.5)*1e-3))
         completed,completion_confidence,completion_report=complete_with_prior(prior,res,yy,xx,
                                   accum/np.maximum(weight[:,None],1e-9),np.clip(weight,0,1),measured,neutral_points,neutral_normals,
                                   ridge=float(os.environ.get('VHUMAN_SKIN_PRIOR_RIDGE','16')),
                                   hf_detail=float(os.environ.get('VHUMAN_SKIN_PRIOR_HF','1')),
                                   hf_mean_sigma=float(os.environ.get('VHUMAN_SKIN_PRIOR_HF_MEAN_SIGMA','0')),
-                                  global_match=float(os.environ.get('VHUMAN_FILL_GLOBAL','1')))
+                                  global_match=float(os.environ.get('VHUMAN_FILL_GLOBAL','1')), **rim_kw)
+        rim_gain = completion_report.pop('_rim_gain', None)
         if mask_clean_report is not None:
             completion_report = dict(completion_report, mask_clean=mask_clean_report)
     else:
         completed,completion_confidence,completion_report=harmonic_atlas(neutral_points,neutral_normals,
                                   accum/np.maximum(weight[:,None],1e-9),measured,yy,xx,res)
     stage_prior = completed.copy()                                      # debug dump: completion before ear/shadow fill
+    rim_gain = rim_gain if skin_prior is not None else None             # robust_rim gain on the photographed rim (opt-in)
     if ear_report is not None:
         face = measured & (ear_dist > .02)
         tv = transfer_vectors(neutral, triangles)
@@ -1518,7 +1539,8 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         from .skin_prior import match_border_lf
         tgt = ~measured if ear_report is None else ~measured & (ear_dist > .013)
         completed, lf_report = match_border_lf(neutral_points, neutral_normals, completed, measured, tgt,
-                                               band=float(_os.environ.get('VHUMAN_FILL_LF_BAND', '.006')))
+                                               band=float(_os.environ.get('VHUMAN_FILL_LF_BAND', '.006')),
+                                               obs_ref=None if rim_gain is None else completed*rim_gain)
         completion_report = dict(completion_report, border_lf=lf_report)
     stage_lf = completed.copy()
     detail_report = None
@@ -1547,7 +1569,8 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         tgt = ~measured if ear_report is None else ~measured & (ear_dist > .013)
         completed, blend_report = blend_observed_fill(neutral_points, neutral_normals, completed, measured, closed & tgt, tgt,
                                                       lf_sigma=float(_os.environ.get('VHUMAN_FILL_BLEND_SIGMA', '.003')),
-                                                      lf_width=float(_os.environ.get('VHUMAN_FILL_BLEND_WIDTH', '.006')))
+                                                      lf_width=float(_os.environ.get('VHUMAN_FILL_BLEND_WIDTH', '.006')),
+                                                      obs_ref=None if rim_gain is None else completed*rim_gain)
         completion_report = dict(completion_report, fill_blend=blend_report)
     color[yy,xx] = completed
     if _os.environ.get('VHUMAN_BAKE_DEBUG'):

@@ -179,8 +179,74 @@ def pca_small_n(matrix, rank, device=None):
     return mean, np.ascontiguousarray(basis.T, np.float32), sigma.astype(np.float32), explained.astype(np.float32)
 
 
+def robust_rim(points, values, measured, hole, *, weight=None, protect=None, normals=None, rim=.003, near=.003, far=.009,
+               sigma=.0015, tol=.05, n_mad=0., min_weight=.5, min_ref=16, k=128, voxel=.0015, seed=0):
+    """Trusted boundary values for the fill of a gated hole (2026-12-22, mh-texsource.md "Gated-hole fill: robust rim").
+
+    A gate (gate_skin, gate_beard, ...) drops the core of a moustache / hair strand / shadow; the photographed texels
+    left around the hole still carry its fringe, and the fill (harmonic residual, match_border_lf,
+    blend_observed_fill) extends that fringe colour over the whole hole. `values` (N,C) is a log-space signal that is
+    flat on clean skin (log photo - log fitted prior); lf = its surface Gaussian (`sigma`) over the measured texels
+    (sigma 0: the texel values). For every measured texel within `rim` of a `hole` texel:
+      ref, mad = per-channel median / MAD of lf over the reliable measured texels (weight >= min_weight) that are at
+                 least `near` from any hole texel and within `far` of this texel (k nearest of a `voxel`-thinned set);
+      u = max_c |lf - ref| / max(tol, n_mad*1.4826*mad);   value' = value - clip(u - 1, 0, 1)*(lf - ref)
+    i.e. a rim whose low frequencies agree with the surrounding skin within the tolerance is returned unchanged (a
+    clean rim is a no-op), a rim further than twice the tolerance gets the surrounding skin's LF and keeps its own
+    detail. `protect` (N,) in [0,1] (lips, brows, eyelids) scales the correction down: a hole inside a feature keeps
+    the feature's colour. The result is only meant as the fill's boundary condition: the photographed texels
+    themselves are not to be replaced by it.
+    Returns (values', report)."""
+    from scipy.spatial import cKDTree
+    points = np.asarray(points, float); values = np.asarray(values, float)
+    measured = np.asarray(measured, bool); hole = np.asarray(hole, bool) & ~measured
+    out = values.copy()
+    if not hole.any() or measured.sum() < min_ref:
+        return out, dict(status='skipped', reason='no hole', hole_texels=int(hole.sum()))
+    mid = np.flatnonzero(measured)
+    dist, _ = cKDTree(points[hole]).query(points[mid], distance_upper_bound=near)
+    rim_ids = mid[dist < rim]
+    clean = mid[~(dist < near)]
+    if weight is not None:
+        clean = clean[np.asarray(weight, float)[clean] >= min_weight]
+    if not len(rim_ids) or len(clean) < min_ref:
+        return out, dict(status='skipped', reason='no rim or no clean skin', hole_texels=int(hole.sum()), rim_texels=int(len(rim_ids)))
+    lf = values
+    if sigma > 0:
+        nrm = np.zeros_like(points) + [0, 0, 1.] if normals is None else np.asarray(normals, float)
+        lf = np.zeros_like(values)
+        lf[mid] = _coarse_blur(points[mid], nrm[mid], values[mid], np.ones(len(mid)), sigma, normal_dot=-2 if normals is None else .5)[0]
+    # thin the clean set to one random texel per voxel so the k nearest span the near..far annulus, not its inner edge
+    perm = np.random.default_rng(seed).permutation(len(clean))
+    _, first = np.unique(np.floor(points[clean[perm]]/voxel).astype(np.int64), axis=0, return_index=True)
+    ref_ids = clean[perm[first]]
+    kk = min(k, len(ref_ids))
+    d, j = cKDTree(points[ref_ids]).query(points[rim_ids], k=kk, distance_upper_bound=far)
+    d = d.reshape(len(rim_ids), kk); j = j.reshape(len(rim_ids), kk)
+    valid = np.isfinite(d)
+    ok = valid.sum(1) >= min_ref
+    if not ok.any():
+        return out, dict(status='skipped', reason='no clean skin near the rim', hole_texels=int(hole.sum()), rim_texels=int(len(rim_ids)))
+    rim_ids = rim_ids[ok]; valid = valid[ok]; j = j[ok]
+    v = np.where(valid[..., None], lf[ref_ids][np.minimum(j, len(ref_ids)-1)], np.nan)
+    ref = np.nanmedian(v, 1); mad = 1.4826*np.nanmedian(np.abs(v - ref[:, None]), 1)
+    dev = lf[rim_ids] - ref
+    u = (np.abs(dev)/np.maximum(tol, n_mad*mad)).max(1)
+    drop = np.clip(u - 1, 0, 1)                                       # 0 = keep the rim's own LF, 1 = use ref
+    if protect is not None:
+        drop = drop*(1 - np.clip(np.asarray(protect, float)[rim_ids], 0, 1))
+    ch = drop > 0
+    out[rim_ids[ch]] = values[rim_ids[ch]] - drop[ch, None]*dev[ch]
+    return out, dict(status='applied', method='rim LF vs median/MAD of the clean skin LF near..far from the hole',
+                     rim_m=rim, near_m=near, far_m=far, sigma_m=sigma, tol=tol, n_mad=n_mad, hole_texels=int(hole.sum()),
+                     rim_texels=int(len(rim_ids)), changed_texels=int(ch.sum()), replaced_texels=int((drop >= 1).sum()),
+                     changed_fraction=float(ch.mean()), rim_dev_median=[float(x) for x in np.median(dev, 0)],
+                     correction_median=[float(x) for x in np.median(-drop[ch, None]*dev[ch], 0)] if ch.any() else [0.]*values.shape[1])
+
+
 def complete_with_prior(prior, res, yy, xx, fused, weight, measured, points, normals, *, ridge=1.0, blend_sigma=6.,
-                        hf_detail=1.0, hf_mean_sigma=0., global_match=0., global_min_weight=.5, global_max=.5):
+                        hf_detail=1.0, hf_mean_sigma=0., global_match=0., global_min_weight=.5, global_max=.5, gated=None,
+                        gated_protect=None, rim_robust=None):
     """Prior-residual completion for materials.bake_portrait.
 
     fused (N,3) linear albedo at covered texels (yy,xx) of a res x res atlas, weight (N,) confidence, measured (N,) bool.
@@ -193,6 +259,10 @@ def complete_with_prior(prior, res, yy, xx, fused, weight, measured, points, nor
     by exp(global_match * o), o = per-channel median of log(fused) - log(prior) over reliable observed texels (measured,
     weight >= global_min_weight; median: robust to texels the gates left in), |o| <= global_max, so the whole fill takes
     this subject's hue/brightness before the harmonic residual corrects the rest.
+    gated (N,) bool (2026-12-22, opt-in): texels the gates dropped. The residual of the photographed rim around them is
+    passed through robust_rim (kwargs `rim_robust`, `gated_protect` = its protect) before the harmonic extension, so a
+    gated hole is not filled with its fringe colour; report['_rim_gain'] (N,3) is the linear gain trusted/photo (1 off
+    the corrected rim) for match_border_lf / blend_observed_fill (obs_ref = colors*gain). Measured texels are unchanged.
     Returns completed (N,3), confidence (N,), report dict.
     """
     from scipy.ndimage import gaussian_filter
@@ -231,11 +301,19 @@ def complete_with_prior(prior, res, yy, xx, fused, weight, measured, points, nor
         offset = np.clip(np.median(np.log(np.maximum(fused[rel], 1e-3)) - np.log(np.maximum(prior_rgb[rel], 1e-3)), 0),
                          -global_max, global_max)*global_match
         prior_rgb = prior_rgb*np.exp(offset)
-    residual = np.clip(fused - prior_rgb + .5, 0, 1)                     # harmonic() clips to [0,1]: offset the signed residual
+    trusted = fused; rim_report = rim_gain = None
+    if gated is not None and np.any(gated):
+        lr = np.log(np.maximum(fused, 1e-3)) - np.log(np.maximum(prior_rgb, 1e-3))
+        lr2, rim_report = robust_rim(points, lr, measured, gated, weight=weight, protect=gated_protect, normals=normals,
+                                     **(rim_robust or {}))
+        rim_gain = np.exp(lr2 - lr)
+        ch = (lr2 != lr).any(1)
+        trusted = np.asarray(fused, float).copy(); trusted[ch] = np.maximum(fused[ch], 1e-3)*rim_gain[ch]
+    residual = np.clip(trusted - prior_rgb + .5, 0, 1)                   # harmonic() clips to [0,1]: offset the signed residual
     res_completed, confidence, rep = harmonic_atlas(points, normals, residual, measured, yy, xx, res)
     with_prior = np.clip(prior_rgb + (res_completed - .5), 0, 1)
     with_prior[measured] = fused[measured]
-    plain, _, _ = harmonic_atlas(points, normals, fused, measured, yy, xx, res)
+    plain, _, _ = harmonic_atlas(points, normals, trusted, measured, yy, xx, res)
     soft = gaussian_filter((mask > .5).astype(np.float32), blend_sigma)[yy, xx][:, None]
     completed = soft * with_prior + (1 - soft) * plain
     completed[measured] = fused[measured]
@@ -247,6 +325,8 @@ def complete_with_prior(prior, res, yy, xx, fused, weight, measured, points, nor
                   harmonic=rep, completion_is_observation=False, new_view_evidence=False,
                   limitations=['prior is the MetaHuman synthesized-albedo distribution, not this subject',
                                'residual completion only corrects low-frequency offsets near observed skin'])
+    if rim_report is not None:
+        report['rim_robust'] = rim_report; report['_rim_gain'] = rim_gain
     return completed, confidence, report
 
 
@@ -309,13 +389,16 @@ def synthesize_detail(points, normals, colors, measured, weight, target, *, min_
                      evidence='photographed skin statistics, not observed detail at these texels')
 
 
-def match_border_lf(points, normals, colors, measured, target, *, radius=.003, band=.006, k=256, min_side=.15, max_step=.5):
+def match_border_lf(points, normals, colors, measured, target, *, radius=.003, band=.006, k=256, min_side=.15, max_step=.5,
+                    obs_ref=None):
     """Low-frequency match of filled texels to the observed side of the observed->filled border (2026-12-20,
     mh-texsource.md "Border detail"). A gradient-domain blend in metric surface space (crosses UV seams/islands):
     every target texel within `band` of observed skin gets the log-RGB offset o = LF_obs - LF_fill, both Gaussian
     (sigma `radius`) means over normal-compatible neighbours of that side, faded to 0 over `band` (smoothstep of the
     distance to the nearest observed texel). The offset field is itself surface-smoothed so it carries no texel
-    noise. Measured texels are unchanged; |o| <= max_step (log). Returns (colors, report)."""
+    noise. Measured texels are unchanged; |o| <= max_step (log). obs_ref (N,3, optional): colours the observed-side mean
+    is read from instead of `colors` (robust_rim-corrected rim, so the fill is not pulled to a contaminated fringe).
+    Returns (colors, report)."""
     from scipy.spatial import cKDTree
     from .ear_texture import surface_lowpass
     points = np.asarray(points, float); normals = np.asarray(normals, float); colors = np.asarray(colors, float)
@@ -332,7 +415,8 @@ def match_border_lf(points, normals, colors, measured, target, *, radius=.003, b
     g = np.exp(-.5*(d/radius)**2)*((normals[near, None]*normals[j]).sum(-1) > .7)
     side = measured[j]
     wo = (g*side).sum(1); wf = (g*~side).sum(1)
-    lo = ((g*side)[..., None]*log[j]).sum(1)/np.maximum(wo, 1e-9)[:, None]
+    log_o = log if obs_ref is None else np.log(np.maximum(np.asarray(obs_ref, float), 1e-4))
+    lo = ((g*side)[..., None]*log_o[j]).sum(1)/np.maximum(wo, 1e-9)[:, None]
     lf = ((g*~side)[..., None]*log[j]).sum(1)/np.maximum(wf, 1e-9)[:, None]
     tot = wo + wf
     ok = (wo > min_side*tot) & (wf > min_side*tot)
@@ -436,7 +520,8 @@ def _coarse_blur(points, normals, values, weights, sigma, *, k=48, normal_dot=.5
     return num/np.maximum(den, 1e-12)[:, None], den/np.maximum(full, 1e-12)
 
 
-def blend_observed_fill(points, normals, colors, measured, closed, target, *, lf_sigma=.003, lf_width=.006, min_density=.05):
+def blend_observed_fill(points, normals, colors, measured, closed, target, *, lf_sigma=.003, lf_width=.006, min_density=.05,
+                        obs_ref=None):
     """Two-band, two-sided composite of photographed skin and the prior fill (2026-12-21, mh-texsource.md
     "Observed -> fill compositing"). Runs after match_border_lf (fill-side LF offset over 6 mm) and
     synthesize_detail: it adds the observed-side half of the transition and treats closed holes as interior.
@@ -449,6 +534,8 @@ def blend_observed_fill(points, normals, colors, measured, closed, target, *, lf
     w_lf = smoothstep over s in [-lf_width, +lf_width] (wide: colour/LF). HF switches at the border (narrowest band):
     each side keeps its own pores; synthesize_detail has already matched the fill's HF amplitude. Texels with
     s > lf_width (observed, away from fill) and texels outside observed|target are unchanged byte for byte.
+    obs_ref (N,3, optional): colours LF_obs is read from for the fill-side texels (robust_rim-corrected rim); the
+    observed side keeps its own LF_obs, so photographed texels only change through LF_fill as before.
     Returns (colors, report)."""
     from scipy.spatial import cKDTree
     points = np.asarray(points, float); normals = np.asarray(normals, float); colors = np.asarray(colors, float)
@@ -473,13 +560,17 @@ def blend_observed_fill(points, normals, colors, measured, closed, target, *, lf
     b = sub[band]
     lo, do, lfil, dfl = lo[b], do[b], lfil[b], dfl[b]
     sb = s[band]; ob = obs[band]
+    lo_mix = lo
+    if obs_ref is not None:
+        lo_r, _ = _coarse_blur(points[src], normals[src], np.log(np.maximum(np.asarray(obs_ref, float)[src], 1e-4)), obs[src].astype(float), lf_sigma)
+        lo_mix = np.where(ob[:, None], lo, lo_r[b])
     sm = lambda t: (lambda u: u*u*(3 - 2*u))(np.clip(t, 0, 1))
     w_lf = sm((sb + lf_width)/(2*lf_width))
     # one side not present (density too low): fall back to the texel's own side
     w_lf = np.where(do < min_density, 0., np.where(dfl < min_density, 1., w_lf))
     own_lf = np.where(ob[:, None], lo, lfil)
     hf = log[band] - own_lf                                              # HF: each side keeps its own (hard switch)
-    new = w_lf[:, None]*lo + (1 - w_lf[:, None])*lfil + hf
+    new = w_lf[:, None]*lo_mix + (1 - w_lf[:, None])*lfil + hf
     out = colors.copy()
     out[band] = np.clip(np.exp(new), 0, 1)
     step = (lo - lfil) @ np.array([.2126, .7152, .0722])
