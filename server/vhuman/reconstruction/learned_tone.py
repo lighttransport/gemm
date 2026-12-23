@@ -3,16 +3,17 @@
 Its training targets leaned on an earlier model that saw everyone too dark, and dark skin most of all: beside a white shirt the darkest faces are
 about twice as bright as the estimator says, light ones as it says (259 official portraits, 2026-12-23). A photo cannot show such an error by
 itself, so the relation is fitted once per set of weights (TONE beside the weights) and applied to the whole face at once: shades, moles and
-patches keep their contrast."""
+patches keep their contrast. Dark skin is lifted without cooling it: from dark to light MetaHuman skins turn less red, but beside white cloth
+the faces that needed the lift are as red as estimated and a little less blue; cooled, a golden brown face became grey-pink (glover)."""
 import json
 import os
 from pathlib import Path
 
 import numpy as np
 
-TONE = 'tone_fit.json'          # {"slope": s, "offset": o, "range": [lo, hi]}: log(skin luminance) = o + s*log(estimated), estimate held within range
+TONE = 'tone_fit.json'          # {"slope": s, "offset": o, "range": [lo, hi], "hue": [r, b], "least_blue": q}: log(skin luminance) = o + s*log(estimated), estimate held
+                                # within range; where that makes skin f times brighter, R/G changes by f**r and B/G by f**b, but B/G not below q
 LUM = np.array([.2126, .7152, .0722], np.float32)
-REDDER = .26                    # dark skin is redder: R/G ~ luminance^-.26, B/G ~ luminance^.26 (photo_tone.SLOPE, MetaHuman skins)
 
 
 def curve(weights):
@@ -35,7 +36,10 @@ def corrected(rgb, masks, fit, lips=None):
         return rgb, dict(status='no skin seen')
     skin = np.median(rgb[bare], 0); was = max(float(skin @ LUM), 1e-4); lo, hi = fit['range']
     more = float(np.exp(fit['offset']+(fit['slope']-1)*np.log(np.clip(was, lo, hi))))
-    gain = more**np.array([1-REDDER, 1., 1+REDDER], np.float32); gain *= more*was/float((skin*gain) @ LUM)
+    r, b = fit.get('hue', (0., 0.)); gain = np.array([more**r, 1., more**b], np.float32)
+    if gain[2] < 1:                                             # skin that is warm already must not turn orange (s2_beard)
+        gain[2] = np.clip(fit.get('least_blue', 0.)*skin[1]/max(float(skin[2]), 1e-6), gain[2], 1.)
+    gain *= more; gain *= more*was/float((skin*gain) @ LUM)
     share = np.clip((head-.5)/.4, 0, 1)
     if lips is not None:
         share = np.maximum(share, lips)

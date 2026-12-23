@@ -79,6 +79,9 @@ def restored(colour, photo, masks, px_mm, mix=None, exclusion=None, lips=None):
     return Image.fromarray(np.uint8(np.clip(linear_to_srgb(rgb), 0, 1)*255+.5))
 
 
+HEAD = 200          # of 255. Bare skin and skin under a beard read 240 and more, a black shirt under the neck 138-165 (glover, 2026-12-23)
+
+
 def no_skin(masks, lips, openings, px_mm, grow_mm=1.5):
     """Pixels where the estimator sees background or cloth, and a rim around them. The face parser can take a smeared border below the
     photo for a neck, which left a grey patch on the chest (lao, 2026-12-23). Eyes and lips are no head skin to it either: not judged here."""
@@ -86,7 +89,7 @@ def no_skin(masks, lips, openings, px_mm, grow_mm=1.5):
     from .pipeline import EYE_OPENING, MOUTH_OPENING, MOUTH_RIM
     r = max(int(round(grow_mm/px_mm)), 1); disc = lambda k: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*k+1, 2*k+1))
     face = (np.asarray(lips) > 0) | np.isin(openings, (EYE_OPENING, MOUTH_OPENING, MOUTH_RIM)); near = cv2.dilate(np.uint8(face), disc(3*r)) > 0
-    out = (np.asarray(masks.convert('RGB'))[..., 2] < 128) & ~near
+    out = (np.asarray(masks.convert('RGB'))[..., 2] < HEAD) & ~near
     out = cv2.morphologyEx(np.uint8(out), cv2.MORPH_OPEN, disc(1))
     return (cv2.dilate(out, disc(r)) > 0) & ~near
 

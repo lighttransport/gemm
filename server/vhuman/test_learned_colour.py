@@ -11,6 +11,20 @@ from server.vhuman.reconstruction import learned_colour
 
 
 class LearnedColourTest(unittest.TestCase):
+    def test_shirt_the_estimator_doubts_is_no_skin(self):
+        """A black shirt under the neck reads as half skin: it stays out, the neck above it stays in."""
+        m = np.zeros((200, 200, 3), np.uint8); m[:120, 40:160, 2] = 248; m[120:, 40:160, 2] = 160; none = np.zeros((200, 200), np.uint8)
+        out = learned_colour.no_skin(Image.fromarray(m), none, none, .3)
+        self.assertTrue(out[130:, 60:140].all()); self.assertFalse(out[:110, 60:140].any())
+
+    def test_warm_skin_does_not_turn_orange(self):
+        """The lift takes blue out only down to the least blue found beside white cloth; skin already there keeps its hue."""
+        from server.vhuman.reconstruction import learned_tone as lt
+        fit = dict(slope=.41, offset=.59*np.log(.25), range=[.04, .25], hue=[0., -.3], least_blue=.48); masks = np.zeros((40, 40, 3), np.float32); masks[..., 2] = 1
+        for blue, low, high in ((.46, .46, .46), (.50, .48, .48), (.75, .485, .70)):
+            c = np.array([2.6, 1., blue], np.float32); rgb = np.tile(c*.06/(c @ lt.LUM), (40, 40, 1)); out, _ = lt.corrected(rgb, masks, fit); got = out[0, 0, 2]/out[0, 0, 1]
+            self.assertGreater(got, low-1e-3); self.assertLess(got, high+1e-3); self.assertAlmostEqual(out[0, 0, 0]/out[0, 0, 1], 2.6, places=3)
+
     def test_the_view_uses_the_tone_beside_the_weights(self):
         """learned_views finds tone_fit.json beside the weights, and the picture the bake reads has the new brightness."""
         import json, os
@@ -33,13 +47,14 @@ class LearnedColourTest(unittest.TestCase):
     def test_dark_skin_gets_the_brightness_of_the_fit(self):
         """The face moves as a whole to the fitted tone: a mole keeps its contrast, the backdrop its colour; light skin moves less."""
         from server.vhuman.reconstruction import learned_tone as lt
-        fit = dict(slope=.6, offset=np.log(.25)*.4, range=[.04, .4]); masks = np.zeros((40, 40, 3), np.float32); masks[5:35, 5:35, 2] = 1
+        fit = dict(slope=.6, offset=np.log(.25)*.4, range=[.04, .4], hue=[0., -.3]); masks = np.zeros((40, 40, 3), np.float32); masks[5:35, 5:35, 2] = 1
         for tone in (.06, .25):
             rgb = np.full((40, 40, 3), .3, np.float32); rgb[5:35, 5:35] = np.array([2.4, .75, .4])*tone/(np.array([2.4, .75, .4]) @ lt.LUM); rgb[20, 20] *= .5
             out, done = lt.corrected(rgb, masks, fit); want = float(np.exp(fit['offset']+.6*np.log(tone)))
             self.assertAlmostEqual(float(out[10, 10] @ lt.LUM), want, places=3); self.assertAlmostEqual(done['luminance'], want, places=3)
             np.testing.assert_allclose(out[20, 20]/out[10, 10], .5, atol=.01); np.testing.assert_allclose(out[0, 0], .3)
-            self.assertLessEqual(out[10, 10, 0]/out[10, 10, 1], rgb[10, 10, 0]/rgb[10, 10, 1]+1e-4)
+            hue = lambda im, k: im[10, 10, k]/im[10, 10, 1]
+            self.assertAlmostEqual(hue(out, 0), hue(rgb, 0), places=3); self.assertAlmostEqual(hue(out, 2), hue(rgb, 2)*(want/tone)**-.3, places=3)
 
     def test_view_gets_the_estimate_and_keeps_its_masks(self):
         with tempfile.TemporaryDirectory() as t:
