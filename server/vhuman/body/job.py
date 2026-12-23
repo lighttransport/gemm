@@ -292,6 +292,9 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
     if body_model == "soma" and not mock:
         from . import soma_backend
         soma_backend.python()  # fail early if no SOMA-X interpreter is configured
+    if body_model == "gnm" and not mock:
+        from . import gnm_backend
+        gnm_backend.python()
     quality = request.get("quality", "standard")
     if quality not in ("preview", "standard", "high"):
         raise ValueError("quality must be preview, standard or high")

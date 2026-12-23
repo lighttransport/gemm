@@ -289,6 +289,9 @@ def fit(service, request: dict, progress, cancel, *, model_dir=body_job.MODEL_DI
         from . import soma_backend
         if not mock:
             soma_backend.python()
+    if bm.name == "gnm" and not mock:
+        from . import gnm_backend
+        gnm_backend.python()
     take_id = uuid.uuid4().hex[:12]
     root = avatar.parent / "motions"
     stage = root / ("." + take_id)

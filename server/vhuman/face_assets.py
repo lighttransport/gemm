@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[2]
 LEGACY = ROOT / "tmp/vhuman-rig/models"
 PARSING_SHA256 = "0d9bd318e46987c3bdbfacae9e2c0f461cae1c6ac6ea6d43bbe541a91727e33f"
 PARSING_REVISION = "bfcc7d48ea8412d55de406cecf96b65b3ca720b2"
+GNM_BODY_SHA256 = "262c7a3ff1a3b28926b3b251324a58c465eace7a8d1950c9da28f41db3556353"
+GNM_BODY_REVISION = "8d61589a34a9d2edbaf29a36bf280421f3aab632"
 
 
 def data_root():
@@ -23,7 +25,7 @@ def data_root():
 
 def asset_path(name, root=None):
     root = data_root() if root is None else Path(root)
-    relative = {"gnm": "gnm-v3/gnm_head.npz", "mediapipe": "face_landmarker.task",
+    relative = {"gnm": "gnm-v3/gnm_head.npz", "gnm_body": "gnm-v4/gnm_body.npz", "mediapipe": "face_landmarker.task",
                 "parsing": "face-parsing/resnet18.onnx"}[name]
     path = Path(root) / relative
     if path.is_file() or name == "parsing":
@@ -47,6 +49,9 @@ def fetch(root=None):
         ("gnm-v3/gnm_head.npz", GNM_SHA256,
          f"https://huggingface.co/google/gnm-v3/resolve/{GNM_REVISION}/v3_0/gnm_head.npz",
          GNM_REVISION, "Apache-2.0", LEGACY / "gnm-v3/gnm_head.npz"),
+        ("gnm-v4/gnm_body.npz", GNM_BODY_SHA256,
+         f"https://huggingface.co/google/gnm-v4/resolve/{GNM_BODY_REVISION}/v4_0/gnm_body.npz",
+         GNM_BODY_REVISION, "Apache-2.0", None),
         ("face_landmarker.task", TASK_SHA256,
          "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
          "float16/1", "Apache-2.0", LEGACY / "face_landmarker.task"),

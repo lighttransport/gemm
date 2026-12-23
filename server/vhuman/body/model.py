@@ -1,4 +1,4 @@
-"""Body-model backends (MHR today; SOMA-X is added behind the same interface).
+"""Body-model backends: MHR (default), SOMA-X and GNM Body behind one interface.
 
 A backend decodes SAM 3D Body parameters into a posed mesh and a global joint
 state. ``decode`` keeps the backend's native length unit; ``unit_to_m`` converts
@@ -57,7 +57,12 @@ SOMA = BodyModel(name="soma", label="SOMA-X", prefix="soma_", root_joint="soma_R
                  pose_dim=204, identity_dim=45,
                  bind_note="SAM 3D Body prediction (MHR identity, SOMA pose inversion)")
 
-MODELS = {"mhr": MHR, "soma": SOMA}
+GNM = BodyModel(name="gnm", label="GNM Body", prefix="gnm_", root_joint="gnm_hips",
+                head_joint="gnm_head", neck_joint="gnm_neck", unit_to_m=1.0,
+                pose_dim=204, identity_dim=45,
+                bind_note="SAM 3D Body prediction (GNM Body fitted to the MHR surface)")
+
+MODELS = {"mhr": MHR, "soma": SOMA, "gnm": GNM}
 DEFAULT = "mhr"
 
 
@@ -84,4 +89,7 @@ def _impl(name: str):
     if name == "soma":
         from . import soma_backend
         return soma_backend
+    if name == "gnm":
+        from . import gnm_backend
+        return gnm_backend
     raise ValueError(f"no implementation for body model {name!r}")

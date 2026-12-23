@@ -166,11 +166,14 @@ def _project(vertices: np.ndarray, meta: dict) -> np.ndarray:
 
 
 def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, weights: np.ndarray,
-                image: np.ndarray, meta: dict, pixal_colors: np.ndarray, res: int, neck_y: float):
+                image: np.ndarray, meta: dict, pixal_colors: np.ndarray, res: int, neck_y: float,
+                keep: np.ndarray | None = None):
     """Stable per-triangle atlas; duplicate seam vertices and bake photo/Pixal colour."""
     # Keep the neck below the attached facial head. Its lower skin is moved
     # toward the MHR surface before export, so this hidden overlap avoids a gap.
-    faces = faces[vertices[faces].mean(axis=1)[:, 1] <= neck_y + .025]
+    # A mesh seam (keep: face mask) replaces the height cut; normals still use every face.
+    all_faces = faces
+    faces = faces[vertices[faces].mean(axis=1)[:, 1] <= neck_y + .025] if keep is None else faces[keep]
     if not len(faces):
         raise ValueError("body vanished at neck trim")
     grid = math.ceil(math.sqrt(len(faces)))
@@ -181,7 +184,7 @@ def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, wei
                    np.stack([col + .87, row + .09], -1),
                    np.stack([col + .09, row + .87], -1)], 1).reshape(-1, 2) * tile
     positions = vertices[faces].reshape(-1, 3).astype(np.float32)
-    normal = vertex_normals(vertices, faces)[faces].reshape(-1, 3).astype(np.float32)
+    normal = vertex_normals(vertices, all_faces if keep is not None else faces)[faces].reshape(-1, 3).astype(np.float32)
     part = ExportPart("body_skin", "body", positions, normal, uv.astype(np.float32), None,
                       np.arange(len(positions), dtype=np.int32).reshape(-1, 3),
                       joints[faces].reshape(-1, 4).astype(np.uint16),
@@ -231,7 +234,8 @@ def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, wei
 
 
 def _face_parts(face_dir: Path, alignment: np.ndarray, joints_offset: int,
-                body_vertices: np.ndarray, neck_y: float):
+                body_vertices: np.ndarray, neck_y: float, link=None):
+    """``link``: (HeadLink, merged body vertices, body faces, joints4, weights4, face joints) for a real mesh seam."""
     from scipy.spatial import cKDTree
     g = GLB.load(face_dir / "rig.glb")
     rot = alignment[:3, :3]
@@ -269,7 +273,19 @@ def _face_parts(face_dir: Path, alignment: np.ndarray, joints_offset: int,
             if tangents is not None:
                 tangents[:, :3] = tangents[:, :3] @ rotation.T
             triangles = g.accessor(prim["indices"]).reshape(-1, 3).astype(np.int32)
-            if mesh["name"] == "head_skin" and tree is not None:
+            joints = g.accessor(a["JOINTS_0"]).astype(np.uint16) + joints_offset
+            weights = g.accessor(a["WEIGHTS_0"]).astype(np.float32)
+            fade = None
+            if mesh["name"] == "head_skin" and link is not None:
+                seam, merged, body_faces, body_j, body_w, face_names, head_index = link
+                fade = seam.blend[seam.body_ids][:, None]
+                pos = merged[seam.body_ids]
+                surface = vertex_normals(merged, body_faces)[seam.body_ids]
+                normal = normalize(normal * fade + surface * (1 - fade))
+                static = [joints_offset + face_names.index(n) for n in ("root", "neck", "head")]
+                joints, weights, _ = seam.skin(joints, weights, body_j, body_w, static=static,
+                                               body_head=head_index, face_head=static[2])
+            elif mesh["name"] == "head_skin" and tree is not None:
                 # Morphs at this band are effectively zero. Make its lower
                 # neck coincide with MHR before the body-head cut.
                 band = pos[:, 1] < neck_y + .045
@@ -286,12 +302,12 @@ def _face_parts(face_dir: Path, alignment: np.ndarray, joints_offset: int,
             for name, target in zip(mesh.get("extras", {}).get("targetNames", []), prim.get("targets", [])):
                 ids, delta = g.sparse_accessor(target["POSITION"])
                 ni = g.sparse_accessor(target["NORMAL"])[1] if "NORMAL" in target else None
-                shapes[name] = (ids.astype(np.int64), (delta @ rot.T).astype(np.float32),
-                                (ni @ rotation.T).astype(np.float32) if ni is not None and len(ni) == len(ids) else None)
+                keep = 1. if fade is None else fade[ids]  # expressions vanish at the seam
+                shapes[name] = (ids.astype(np.int64), (delta @ rot.T * keep).astype(np.float32),
+                                (ni @ rotation.T * keep).astype(np.float32) if ni is not None and len(ni) == len(ids) else None)
             parts.append(ExportPart(mesh["name"], f"face_{prim['material']}", pos.astype(np.float32),
                                     normal.astype(np.float32), uv, tangents, triangles,
-                                    g.accessor(a["JOINTS_0"]).astype(np.uint16) + joints_offset,
-                                    g.accessor(a["WEIGHTS_0"]).astype(np.float32), shapes))
+                                    joints, weights, shapes))
     return parts, mats
 
 
@@ -318,6 +334,20 @@ def _face_rig(face_dir: Path, alignment: np.ndarray, body_head_bind: np.ndarray,
                        if parent in joint_by_name else body_head_bind)
         joints.append(_joint_entry(j["name"], parent, bind, parent_bind))
     return definition, joints
+
+
+def _gnm_link(face_dir: Path, vertices: np.ndarray):
+    """(HeadLink, alignment, mean error, placed head_skin positions) for a GNM Head topology face rig."""
+    from .gnm_body import GNMBody
+    from .gnm_head_link import HeadLink
+    seam = HeadLink(face_dir, GNMBody())
+    g = GLB.load(face_dir / "rig.glb")
+    skin = next(m for m in g.doc["meshes"] if m["name"] == "head_skin")["primitives"]
+    positions = np.concatenate([g.accessor(p["attributes"]["POSITION"]) for p in skin]).astype(np.float64)
+    if len(skin) != 1 or len(positions) != len(seam.body_ids):
+        raise ValueError("face rig skin does not match its vertex map")
+    alignment, error = seam.align(positions, vertices)
+    return seam, alignment, error, positions @ alignment[:3, :3].T + alignment[:3, 3]
 
 
 def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
@@ -351,7 +381,7 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     else:
         # The SAM GLB is on MHR topology; the backend measured the MHR -> body-model
         # conversion residual instead. Mean error gates; the maximum is reported.
-        residual = decode_report.get("mhr_to_soma_error_m")
+        residual = decode_report.get("conversion_error_m") or decode_report.get("mhr_to_soma_error_m")
         if residual is None:
             raise ValueError(f"{bm.label} decoder did not report its MHR conversion residual")
         parity_max, parity_mean = float(residual["max"]), float(residual["mean"])
@@ -375,6 +405,24 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     neck_y = float(bind[neck_index, 1, 3])
     mapping = bm.landmark_mapping(head_assets)
     alignment, landmark_error = _face_alignment(face_dir, vertices, state, mapping, bm.unit_to_m)
+    link, head_connection = None, {"mode": "neck_cut"}
+    if bm.name == "gnm":
+        from . import gnm_head_link
+        if gnm_head_link.uses_gnm_head(face_dir):
+            try:
+                link = _gnm_link(face_dir, vertices)
+            except ValueError as exc:
+                head_connection["reason"] = str(exc)
+        else:
+            head_connection["reason"] = "the face rig does not use the GNM Head topology"
+    if link is not None:
+        seam, alignment, landmark_error, placed = link
+        merged = seam.merge(placed, vertices)
+        parameters = seam.parameters(merged, {k: v[0] for k, v in rig["gnm"].items()})
+        np.savez_compressed(out / "gnm_body.npz", **{k: v for k, v in parameters.items() if k != "error"})
+        head_connection = {"mode": "gnm_seam", "ring_vertices": len(seam.ring), "face_fit_error_m": round(landmark_error, 5),
+                           "reconstruction_error_m": parameters["error"]}
+        vertices = merged
     if landmark_error > .035:
         raise ValueError(f"face/body landmark registration error {landmark_error:.3f} m")
     definition, face_joints = _face_rig(face_dir, alignment, bind[head_index], names[head_index])
@@ -390,9 +438,13 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     rgba = np.asarray(Image.open(out / "body_image.png").convert("RGBA"))
     pixal_glb = out / "pixal3d_full.glb"
     colors, pixal_report = _mesh_texture(pixal_glb if pixal_glb.is_file() else None, vertices)
-    body_part, tex, bake_report = _atlas_body(vertices, faces, joints4, weights4, rgba, meta, colors, res, neck_y)
+    body_part, tex, bake_report = _atlas_body(vertices, faces, joints4, weights4, rgba, meta, colors, res, neck_y,
+                                             None if link is None else ~link[0].removed)
     Image.fromarray(tex).save(out / "body_basecolor.png")
-    face_parts, face_mats = _face_parts(face_dir, alignment, len(body_joints), vertices, neck_y)
+    face_parts, face_mats = _face_parts(
+        face_dir, alignment, len(body_joints), vertices, neck_y,
+        None if link is None else (link[0], vertices, faces, joints4, weights4,
+                                   [j["name"] for j in face_joints], head_index))
     materials = {"body": _png_material(tex, "body")} | face_mats
     parts = [body_part] + face_parts
     # Optional garments are registered against this exact MHR bind pose.
@@ -422,7 +474,7 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     report = {"version": 1, "body_vertices": len(vertices), "body_triangles": len(body_part.tris),
               "body_joints": len(body_joints), "face_joints": len(face_joints),
               "landmark_error_m": round(landmark_error, 5),
-              "body_model": bm.name,
+              "body_model": bm.name, "head_connection": head_connection,
               "mhr_parity_max_m": round(parity_max, 6) if parity_max is not None else None,
               "mhr_parity_mean_m": round(parity_mean, 6) if parity_mean is not None else None,
               "pixal3d": pixal_report,

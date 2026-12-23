@@ -1,0 +1,18 @@
+{
+ "order": [
+  "nose",
+  "left_eye",
+  "right_eye",
+  "left_ear",
+  "right_ear"
+ ],
+ "indices": [
+  23368,
+  37111,
+  37112,
+  21757,
+  28405
+ ],
+ "vertices": 37105,
+ "note": "index >= vertices is a joint (eyeball centre)"
+}

@@ -86,7 +86,7 @@ python3 -m server.vhuman.cli --mock body --head HEAD_ID --quality preview
 
 ## Body model: MHR (default) or SOMA-X
 
-`body --body-model {mhr,soma}` (or `"body_model"` in the `/v1/jobs` request)
+`body --body-model {mhr,soma,gnm}` (or `"body_model"` in the `/v1/jobs` request)
 chooses the body mesh and skeleton. SAM 3D Body always predicts MHR
 parameters; with `soma` they are converted to
 [SOMA-X](https://github.com/NVlabs/SOMA-X) (Apache-2.0): the MHR identity and
@@ -133,6 +133,43 @@ rig for both models):
 Tests: `python3 -m server.vhuman.test_all` includes `body/test_*.py` (except
 the Terra tests, which need mujoco in the Terra interpreter); the SOMA runner
 tests additionally need `VHUMAN_SOMA_PYTHON`.
+
+## Body model: GNM Body
+
+`--body-model gnm` uses [GNM Body](https://google.github.io/GNM/body/) v4 (preview, Apache-2.0): one 37,105-vertex
+mesh for body, hands and the GNM head, 64 control joints plus 24 twist helpers (`gnm_hips`, ..., metres, Y-up).
+SAM 3D Body still predicts MHR; `gnm_runner.py` fits GNM Body to the decoded MHR surface, solving bone lengths,
+body, hand and face shape, and pose. The shared surface points are stored in `gnm_mhr_map.npz`.
+
+```sh
+python3 -m server.vhuman.face_assets        # fetches gnm-v4/gnm_body.npz (79 MB) with the other face assets
+export VHUMAN_GNM_PYTHON=/path/to/python    # torch + scipy; default tmp/vhuman-cpu-venv/bin/python
+python3 -m server.vhuman.cli body --head HEAD_ID --body-model gnm
+```
+
+`VHUMAN_GNM_DEVICE=cuda` runs the fit on a GPU; the default is the CPU (10 to 20 s for one image). `body-motion`
+supports the `sam3d` backend and solves the shape once, on the first frame.
+
+**Head join.** A `gnm_v3` face rig has the same topology as the body's head (the v4 head data is identical).
+`gnm_head_body_map.npz` maps all 17,821 vertices, so the body's head faces are removed and the face rig meets the
+body at the 110-vertex neck ring with equal positions and skin weights. The fitted face turns into the body's neck
+over 6 cm above the ring; the face above that band is unchanged. Other face rigs use the height-based neck cut, and
+`head_connection` in `body_report.json` says which was used. `gnm_body.npz` stores the joined body as GNM parameters
+plus a bind-space head offset.
+
+Measured distance from the MHR surface (same gate as SOMA-X, mean at most 1 cm):
+
+| Input | mean | p99 | max |
+|---|---|---|---|
+| Studio A-pose photo | 2.6 mm | 8.1 mm | 19.9 mm |
+| Outdoor dancing photo | 5.9 mm | 27.6 mm | 56.6 mm |
+| Six random MHR bodies and poses | 3.3 mm | 10.6 mm | 31.7 mm |
+
+These numbers compare GNM with SAM 3D Body's own mesh, not with the real person. Legs are the weakest part of the
+dancing pose (11 mm mean): this GNM release has no pose correctives, so strong bends differ from MHR. The largest
+skin weight dropped by the four-influence limit is 2%.
+
+Rebuild the stored maps with `python -m server.vhuman.body.gnm_head_link` and `gnm_runner.py --map` (neutral MHR input).
 
 ## Fit uploaded pose or motion
 

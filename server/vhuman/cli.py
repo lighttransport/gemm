@@ -673,8 +673,9 @@ def main(argv=None) -> int:
     sp.add_argument("--qwen-preset", choices=("auto", "fast12", "low8"), default="auto",
                     help="select Qwen memory preset automatically from free GPU memory")
     sp.add_argument("--garments", default="shirt,pants,shoes", help="comma-separated SAM 3 garment prompts")
-    sp.add_argument("--body-model", choices=("mhr", "soma"), default="mhr",
-                    help="body model: mhr (default) or soma (SOMA-X; needs $VHUMAN_SOMA_PYTHON with py-soma-x)")
+    sp.add_argument("--body-model", choices=("mhr", "soma", "gnm"), default="mhr",
+                    help="body model: mhr (default), soma (SOMA-X; needs $VHUMAN_SOMA_PYTHON with py-soma-x) "
+                         "or gnm (GNM Body; needs $VHUMAN_GNM_PYTHON with torch)")
     sp.set_defaults(fn=cmd_body)
     sp = sub.add_parser("body-motion", help="fit uploaded image/video pose to an existing MHR avatar")
     sp.add_argument("--head", required=True, help="head with an assembled body avatar")
