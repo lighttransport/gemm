@@ -81,13 +81,22 @@ def solve(shading, normals, weight, lamps=(), floor=None, *, seen=None, widths=N
         k = w*robust; x = nnls(np.concatenate([A*k[:, None], np.diag(hold)[:, :]]), np.concatenate([(grey-A@low)*k, np.zeros(len(d))]), maxiter=20*len(d))[0]+low
         miss = grey-A@x; s = 1.48*np.median(abs(miss))+.02; robust = 1/(1+(miss/(2*s))**2)
     # Colour. Single channels fitted on their own turn small errors of the skin colour into coloured light, which skin squares left out of the fit do not
-    # confirm (11 portraits, 2026-12-24). So every lamp has its own colour, all other light shares one, and may stray from it by `tint`.
-    k = w*robust; rest = x[:directions]; own = A[:, directions:]; low = base[directions:]/scale; energy = np.zeros((len(d), 3)); on = np.flatnonzero(rest > 1e-4*x.sum())
-    parts = np.c_[own, A[:, :directions]@rest]*k[:, None]; size = np.r_[x[directions:], 1.]; whole = k*(A@x); B = A[:, on]*rest[on]*k[:, None]; pull = tint*np.linalg.norm(whole)*np.sqrt(rest[on]/max(x.sum(), 1e-12)); hold = .1*np.linalg.norm(parts*size, axis=0)
+    # confirm (11 portraits, 2026-12-24). So every lamp has its own colour, but lamps within 30 degrees (one window) share it, and so does all other light,
+    # which may stray by `tint`. The weaker a light, the closer it stays to the colour of all.
+    k = w*robust; rest = x[:directions]; lamp = x[directions:]; own = A[:, directions:]; low = base[directions:]/scale; energy = np.zeros((len(d), 3)); on = np.flatnonzero(rest > 1e-4*x.sum())
+    kin = np.arange(len(lamp)); heads = []
+    for i in np.argsort(-lamp):
+        kin[i] = next((j for j in heads if d[directions+i]@d[directions+j] > np.cos(np.radians(30))), i)
+        if kin[i] == i:
+            heads.append(i)
+    parts = np.stack([own[:, kin == j]@lamp[kin == j] for j in heads]+[A[:, :directions]@rest], 1)*k[:, None]; whole = k*(A@x); full = max(np.linalg.norm(whole), 1e-12); hold = .1*full*np.sqrt(np.linalg.norm(parts, axis=0)/full)
+    B = A[:, on]*rest[on]*k[:, None]; pull = tint*full*np.sqrt(rest[on]/max(x.sum(), 1e-12))
     for c in range(3):
-        y = shading[:, c]/scale*k; common = y@whole/max(whole@whole, 1e-12); q = size*nnls(np.r_[parts*size, np.diag(hold)], np.r_[y, hold*common])[0]
-        q[:-1] = np.maximum(q[:-1], low[:, c]); energy[directions:, c] = q[:-1]
+        y = shading[:, c]/scale*k; common = y@whole/full**2; q = nnls(np.r_[parts, np.diag(hold)], np.r_[y, hold*common])[0]
+        for j, v in zip(heads, q):
+            energy[directions:, c][kin == j] = lamp[kin == j]*v
         energy[on, c] = rest[on]*nnls(np.r_[B, np.diag(pull)], np.r_[y-parts[:, :-1]@q[:-1], pull*q[-1]])[0] if len(on) else 0
+    energy[directions:] *= np.maximum(1, low.mean(1)/np.maximum(energy[directions:].mean(1), 1e-12))[:, None]            # the floor holds for the brightness
     return d, energy*scale, robust
 
 

@@ -42,7 +42,7 @@ class LightingTest(unittest.TestCase):
         """A second lamp the skin fit would leave out gets the light its mirror image proves, in its colour, and the skin is still explained."""
         n = fit.sphere(900); n = n[n[:, 2] > .1]; key, second = np.array([-.7, .2, .69]), np.array([.6, .1, .79]); key /= np.linalg.norm(key); second /= np.linalg.norm(second)
         shade = (4*np.maximum(n@key, 0)+1*np.maximum(n@second, 0)+.3)[:, None]*np.ones(3)/np.pi; lamp = dict(direction=second, eyes=2, flux=1., radiance=np.array([10., 10., 10.]))
-        r = fit.light(shade, n, np.ones(len(n)), [lamp]); mine = next(v for v in r['lamps'] if v['source'] == 'eyes'); self.assertGreaterEqual(mine['energy'].min(), .5-1e-9)
+        r = fit.light(shade, n, np.ones(len(n)), [lamp]); mine = next(v for v in r['lamps'] if v['source'] == 'eyes'); self.assertGreaterEqual(mine['energy'].mean(), .5-1e-9)
         again = np.clip(n@r['directions'].T, 0, None)@r['energy']/np.pi; self.assertLess(np.median(abs(again/shade-1)), .05)
 
     def test_lamp_that_only_one_eye_shows_must_agree_with_the_skin(self):
@@ -65,6 +65,12 @@ class LightingTest(unittest.TestCase):
         n = fit.sphere(900); n = n[n[:, 2] > .1]; lamp = np.array([-.5, .3, .81]); lamp /= np.linalg.norm(lamp); shade = (2*np.maximum(n@lamp, 0)+.5)[:, None]*np.ones(3); w = np.ones(len(n)); wrong = np.exp(.15*np.stack([np.sin(4*n[:, 0]), np.sin(5*n[:, 1]), np.cos(4*n[:, 1])], -1))
         e = fit.light(shade*wrong, n, w)['energy']; e = e[e.sum(1) > .002*e.sum()]; self.assertLess(np.quantile(e.max(1)/np.maximum(e.min(1), 1e-9), .9), 2.)
         blue = np.array([.5, .8, 1.5]); r = fit.light(np.maximum(n@lamp, 0)[:, None]*blue*2+.5, n, w); mine = r['lamps'][0]['energy']; self.assertGreater(mine[2]/mine[0], 1.8)
+
+    def test_two_halves_of_a_window_have_one_colour(self):
+        """Lamps 18 degrees apart: skin errors cannot make one pink and the other cyan. A far lamp still differs."""
+        n = fit.sphere(900); n = n[n[:, 2] > .1]; at = lambda a: np.array([np.sin(np.radians(a)), .2, np.cos(np.radians(a))])/np.hypot(1, .2); near, wide, far = at(50), at(68), at(-45); cos = lambda p: np.maximum(n@p, 0)[:, None]
+        shade = (cos(near)+cos(wide)+cos(far)*np.array([.6, .9, 1.5])+.2)*np.exp(.1*np.sin(6*n[:, :1])*np.array([1, 0, -1.])); r = fit.light(shade, n, np.ones(len(n)), [dict(direction=p, eyes=2) for p in (near, wide, far)])
+        tone = lambda p: next(v['energy']/v['energy'].mean() for v in r['lamps'] if np.allclose(v['direction'], p)); np.testing.assert_allclose(tone(near), tone(wide), atol=1e-6); self.assertGreater(tone(far)[2]/tone(far)[0], 1.4)
 
     def scene(self):
         """A face-sized dome with a ridge like a nose: (vertices, triangles, points, normals)."""
