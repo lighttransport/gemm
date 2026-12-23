@@ -103,6 +103,24 @@ MHR model):
 python3 -m server.vhuman.cli --mock body --head HEAD_ID --quality preview
 ```
 
+
+### Posture (`--posture`)
+
+SAM 3D Body gives people photographed from the front a stoop: chest, neck and head pitched forward by about 15, 18
+and 18 degrees. `--posture auto`, the default for `gnm`, removes it from standing people in two steps:
+
+1. SAM 3D Body is told the camera is about 6 m away (`--focal`, 2.68 image diagonals) instead of its default 2.4 m.
+   This takes the average pitch to 11, 11 and 8 degrees with the same outline overlap (0.841).
+2. The average remaining pitch is subtracted, and the arms are solved so that the hands stay in place.
+
+Textures and garments are still matched to the photo in SAM 3D Body's pose, then carried to the upright pose. Poses
+outside the usual range (such as `dancing.jpg`) are left alone; `body_report.json` gives the reason under `posture`.
+`upright` always applies step 2, and `estimated` turns both steps off (the default for `mhr` and `soma`).
+
+An upright chest and neck are an assumption: one front view cannot confirm them, and someone who really stoops by the
+average amount is straightened too. On five photos the outline overlap fell by up to 0.03. `body-motion` clips are not
+corrected.
+
 ## Body model: MHR (default) or SOMA-X
 
 `body --body-model {mhr,soma,gnm}` (or `"body_model"` in the `/v1/jobs` request)

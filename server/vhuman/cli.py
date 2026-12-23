@@ -340,6 +340,7 @@ def cmd_body(args) -> dict:
     return body_job.body_job(svc, {"head_id": args.head, "outfit": args.outfit, "seed": args.seed,
                               "quality": args.quality, "steps": args.steps,
                               "qwen_preset": args.qwen_preset, "body_model": args.body_model,
+                              "posture": args.posture,
                               "garments": [x.strip() for x in args.garments.split(",") if x.strip()]},
                              _progress, threading.Event(), python=args.qwen_python,
                              rig_python=args.rig_python, model_dir=args.sam3d_body_model,
@@ -680,6 +681,9 @@ def main(argv=None) -> int:
     sp.add_argument("--body-model", choices=("mhr", "soma", "gnm"), default="mhr",
                     help="body model: mhr (default), soma (SOMA-X; needs $VHUMAN_SOMA_PYTHON with py-soma-x) "
                          "or gnm (GNM Body; needs $VHUMAN_GNM_PYTHON with torch)")
+    sp.add_argument("--posture", choices=("auto", "upright", "estimated"),
+                    help="auto: remove SAM 3D Body's forward stoop from standing people (default for gnm); "
+                         "upright: always; estimated: keep SAM 3D Body's pose (default for mhr and soma)")
     sp.set_defaults(fn=cmd_body)
     sp = sub.add_parser("body-motion", help="fit uploaded image/video pose to an existing MHR avatar")
     sp.add_argument("--head", required=True, help="head with an assembled body avatar")

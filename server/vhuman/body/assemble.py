@@ -201,11 +201,13 @@ def _project(vertices: np.ndarray, meta: dict) -> np.ndarray:
 
 def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, weights: np.ndarray,
                 image: np.ndarray, meta: dict, pixal_colors: np.ndarray, res: int, neck_y: float,
-                keep: np.ndarray | None = None):
+                keep: np.ndarray | None = None, photo_vertices: np.ndarray | None = None):
     """Stable per-triangle atlas; duplicate seam vertices and bake photo/Pixal colour."""
     # Keep the neck below the attached facial head. Its lower skin is moved
     # toward the MHR surface before export, so this hidden overlap avoids a gap.
     # A mesh seam (keep: face mask) replaces the height cut; normals still use every face.
+    # photo_vertices: the same body in the photographed pose, when `vertices` were straightened.
+    photo_vertices = vertices if photo_vertices is None else photo_vertices
     all_faces = faces
     faces = faces[vertices[faces].mean(axis=1)[:, 1] <= neck_y + .025] if keep is None else faces[keep]
     if not len(faces):
@@ -226,7 +228,7 @@ def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, wei
     tex = np.zeros((res, res, 3), np.uint8)
     tex[:] = [125, 119, 111]
     photo = np.asarray(image, np.uint8)
-    proj = _project(vertices, meta)
+    proj = _project(photo_vertices, meta)
     front_count = 0
     # At 2048 this visits about one million texels. Interpolating projected
     # pixels retains detail that vertex-colour transfer would discard.
@@ -251,7 +253,7 @@ def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, wei
         bc = np.maximum(np.stack([b0, b1, b2], -1).reshape(-1, 3), 0)
         bc /= np.maximum(bc.sum(1, keepdims=True), 1e-8)
         fill = bc @ pixal_colors[tri].astype(np.float32)
-        cam_tri = vertices[tri] * FLIP_CAMERA
+        cam_tri = photo_vertices[tri] * FLIP_CAMERA
         nz = np.cross(cam_tri[1] - cam_tri[0], cam_tri[2] - cam_tri[0])[2]
         if nz < 0:
             q = bc @ proj[tri]
@@ -384,9 +386,21 @@ def _gnm_link(face_dir: Path, vertices: np.ndarray):
     return seam, alignment, error, positions @ alignment[:3, :3].T + alignment[:3, 3]
 
 
+def _posture(assets, params, shape, mode: str, meta: dict):
+    """Straightened MHR parameters and a report; see posture.py."""
+    from . import mhr
+    from .posture import straighten
+
+    def decode(batch):
+        _, states, rig, _ = mhr.decode(assets, batch, shape, backend="cpu", threads=8, skeleton_only=True)
+        return states, list(rig["names"])
+    diagonal = float(np.hypot(meta["image"]["width"], meta["image"]["height"]))
+    return straighten(params, decode, mode, float(meta["focal_px"]) / diagonal)
+
+
 def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
              head_assets: Path = DEFAULT_HEAD, res: int = 2048, *, mhr_assets: Path | None = None,
-             body_model: str = "mhr") -> dict:
+             body_model: str = "mhr", posture: str | None = None) -> dict:
     from . import model as body_models
     bm = body_models.get(body_model)
     start = time.perf_counter()
@@ -396,10 +410,14 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     model_params = np.asarray(meta["model_params"], np.float32)
     shape = np.asarray(meta["shape"], np.float32)
     bm.check_params(model_params, shape)
-    vertices_batch, state_batch, rig, decode_report = bm.decode(
-        bm.resolve_assets(mhr_assets, model_path), model_params[None], shape)
-    vertices = vertices_batch[0].astype(np.float64) * bm.unit_to_m
-    state = state_batch[0].astype(np.float64)
+    assets = bm.resolve_assets(mhr_assets, model_path)
+    upright_params, posture_report = _posture(assets, model_params, shape, posture or bm.posture, meta)
+    # Frame 0 is the photographed pose, which textures and garments are matched in; the last frame is the bind pose.
+    poses = np.stack([model_params, upright_params]) if posture_report["applied"] else model_params[None]
+    vertices_batch, state_batch, rig, decode_report = bm.decode(assets, poses, shape)
+    photo_vertices = vertices_batch[0].astype(np.float64) * bm.unit_to_m
+    vertices = vertices_batch[-1].astype(np.float64) * bm.unit_to_m
+    state = state_batch[-1].astype(np.float64)
     faces = np.asarray(rig["faces"], np.int32) if "faces" in rig else bm.faces(head_assets)
     parity_max = parity_mean = None
     if bm.name == "mhr":
@@ -409,7 +427,7 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
             predicted = source.accessor(prim["attributes"]["POSITION"])
             if predicted.shape != vertices.shape:
                 raise ValueError("SAM 3D Body and MHR vertex counts differ")
-            parity_max = float(np.max(np.abs(predicted * FLIP_CAMERA - vertices)))
+            parity_max = float(np.max(np.abs(predicted * FLIP_CAMERA - photo_vertices)))
             if parity_max > .02:
                 raise ValueError(f"decoded MHR mesh differs from SAM 3D Body by {parity_max:.4f} m")
     else:
@@ -452,7 +470,7 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     if link is not None:
         seam, alignment, landmark_error, placed = link
         merged = seam.merge(placed, vertices)
-        parameters = seam.parameters(merged, {k: v[0] for k, v in rig["gnm"].items()})
+        parameters = seam.parameters(merged, {k: v[-1] for k, v in rig["gnm"].items()})
         np.savez_compressed(out / "gnm_body.npz", **{k: v for k, v in parameters.items() if k != "error"})
         head_connection = {"mode": "gnm_seam", "ring_vertices": len(seam.ring), "face_fit_error_m": round(landmark_error, 5),
                            "reconstruction_error_m": parameters["error"]}
@@ -472,14 +490,14 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     rgba = np.asarray(Image.open(out / "body_image.png").convert("RGBA"))
     pixal_glb = out / "pixal3d_full.glb"
     # Half of GNM's vertices are in the head, so its vertex medians sit far above the body's middle.
-    extent = _surface_points(vertices, faces) if bm.name == "gnm" else None
-    colors, pixal_report = _mesh_texture(pixal_glb if pixal_glb.is_file() else None, vertices, extent)
+    extent = _surface_points(photo_vertices, faces) if bm.name == "gnm" else None
+    colors, pixal_report = _mesh_texture(pixal_glb if pixal_glb.is_file() else None, photo_vertices, extent)
     greyscale = is_greyscale(rgba)
     if greyscale:  # Pixal3D invents hues for a black-and-white photo
         colors = without_colour(colors)
         pixal_report["greyscale_photo"] = True
     body_part, tex, bake_report = _atlas_body(vertices, faces, joints4, weights4, rgba, meta, colors, res, neck_y,
-                                             None if link is None else ~link[0].removed)
+                                             None if link is None else ~link[0].removed, photo_vertices)
     Image.fromarray(tex).save(out / "body_basecolor.png")
     face_parts, face_mats = _face_parts(
         face_dir, alignment, len(body_joints), vertices, neck_y,
@@ -487,10 +505,16 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
                                    [j["name"] for j in face_joints], head_index))
     materials = {"body": _png_material(tex, "body")} | face_mats
     parts = [body_part] + face_parts
-    # Optional garments are registered against this exact MHR bind pose.
+    # Optional garments are registered in the photographed pose, then follow the body into the bind pose.
     from .garments import import_garments
-    garment_parts, garment_mats, garment_report = import_garments(out, vertices, faces, joints4, weights4,
+    garment_parts, garment_mats, garment_report = import_garments(out, photo_vertices, faces, joints4, weights4,
                                                                   rgba, meta, extent)
+    if posture_report["applied"]:
+        from .posture import repose
+        before = np.stack([_state_matrix(s, bm.unit_to_m) for s in state_batch[0].astype(np.float64)])
+        for part in garment_parts:
+            moved = repose(part.positions, part.normals, part.joints, part.weights, before, bind)
+            part.positions, part.normals = (x.astype(np.float32) for x in moved)
     parts.extend(garment_parts)
     materials.update(garment_mats)
     info = {"rig_name": "avatar.json"}
@@ -517,6 +541,7 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
               "body_model": bm.name, "head_connection": head_connection,
               "mhr_parity_max_m": round(parity_max, 6) if parity_max is not None else None,
               "mhr_parity_mean_m": round(parity_mean, 6) if parity_mean is not None else None,
+              "posture": posture_report,
               "pixal3d": pixal_report,
               "texture": bake_report, "garments": garment_report, "glb": gltf_stats, "usd": usd_stats,
               "seconds": round(time.perf_counter() - start, 2),
@@ -537,9 +562,11 @@ def main(argv=None) -> int:
     ap.add_argument("--head-assets", type=Path, default=DEFAULT_HEAD)
     ap.add_argument("--res", type=int, choices=(1024, 2048, 4096), default=2048)
     ap.add_argument("--body-model", default="mhr", help="body model backend (default mhr)")
+    ap.add_argument("--posture", choices=("auto", "upright", "estimated"),
+                    help="auto removes SAM 3D Body's stoop from standing people (default for gnm)")
     args = ap.parse_args(argv)
     print(json.dumps(assemble(args.head_dir, args.out, args.model, args.head_assets, args.res,
-                              mhr_assets=args.mhr_assets, body_model=args.body_model), default=float),
+                              mhr_assets=args.mhr_assets, body_model=args.body_model, posture=args.posture), default=float),
           flush=True)
     return 0
 

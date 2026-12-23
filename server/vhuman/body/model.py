@@ -25,6 +25,7 @@ class BodyModel:
     pose_dim: int        # SAM 3D Body model_params length
     identity_dim: int    # SAM 3D Body shape length
     bind_note: str
+    posture: str = "estimated"  # default posture mode, see posture.py
 
     def resolve_assets(self, assets=None, model=None) -> Path:
         return _impl(self.name).resolve_assets(assets, model)
@@ -60,7 +61,8 @@ SOMA = BodyModel(name="soma", label="SOMA-X", prefix="soma_", root_joint="soma_R
 GNM = BodyModel(name="gnm", label="GNM Body", prefix="gnm_", root_joint="gnm_hips",
                 head_joint="gnm_head", neck_joint="gnm_neck", unit_to_m=1.0,
                 pose_dim=204, identity_dim=45,
-                bind_note="SAM 3D Body prediction (GNM Body fitted to the MHR surface)")
+                bind_note="SAM 3D Body prediction (GNM Body fitted to the MHR surface)",
+                posture="auto")
 
 MODELS = {"mhr": MHR, "soma": SOMA, "gnm": GNM}
 DEFAULT = "mhr"

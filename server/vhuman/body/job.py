@@ -268,7 +268,7 @@ def _photo_image(photo: Path, out: Path, mock: bool, cancel, sam3_model, clip_bp
             "bbox": _bounds(np.asarray(canvas)[..., 3] > 127), **info}
 
 
-def _sam_body(out: Path, bbox, model_dir: Path, mock: bool, cancel) -> dict:
+def _sam_body(out: Path, bbox, model_dir: Path, mock: bool, cancel, focal: float | None = None) -> dict:
     if mock:
         meta = {"bbox": list(bbox), "image": {"width": 768, "height": 1280},
                 "focal_px": 1000.0, "cam_t": [0.0, 0.0, 3.0],
@@ -281,6 +281,8 @@ def _sam_body(out: Path, bbox, model_dir: Path, mock: bool, cancel) -> dict:
     cmd = [str(binary), "--safetensors-dir", str(model_dir / "safetensors"),
            "--mhr-assets", str(model_dir / "safetensors"), "--image", str(out / "body_image.png"),
            "--bbox", *[str(n) for n in bbox], "--device", str(gpu.device_index()), "--backbone", "dinov3", "-o", str(out / "body_mhr.glb")]
+    if focal:
+        cmd += ["--focal", f"{focal:.1f}"]
     lock = gpu.LOCK_PATH if use_cuda else None
     if lock:
         with gpu.device_session(2048, cancel):
@@ -395,6 +397,9 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
     if body_model == "gnm" and not mock:
         from . import gnm_backend
         gnm_backend.python()
+    posture = request.get("posture")
+    if posture not in (None, "auto", "upright", "estimated"):
+        raise ValueError("posture must be auto, upright or estimated")
     quality = request.get("quality", "standard")
     if quality not in ("preview", "standard", "high"):
         raise ValueError("quality must be preview, standard or high")
@@ -419,7 +424,12 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
             generated = _generate_image(head, out, outfit, seed, attempts, steps, python,
                                         qwen_preset, mock, progress, cancel)
         progress(.12, "SAM 3D Body mesh and pose")
-        sam = _sam_body(out, generated["bbox"], model_dir, mock, cancel)
+        focal = None
+        if (posture or body_models.get(body_model).posture) != "estimated":
+            from .posture import focal as posture_focal
+            with Image.open(out / "body_image.png") as im:
+                focal = posture_focal(*im.size)
+        sam = _sam_body(out, generated["bbox"], model_dir, mock, cancel, focal)
         progress(.37, "Pixal3D whole-body appearance")
         pixal = None
         try:
@@ -435,6 +445,8 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
                "--out", str(out), "--mhr-assets", str(model_dir / "safetensors"),
                "--head-assets", str(model_dir / "safetensors/sam3d_body_mhr_head.safetensors"),
                "--res", str(res), "--body-model", body_model]
+        if posture:
+            cmd += ["--posture", posture]
         with gpu.device_session(2048, cancel) if gpu.backend() == "cuda" else nullcontext():
             _run(cmd, cancel, timeout=1200)
         report = json.loads((out / "body_report.json").read_text())
