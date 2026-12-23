@@ -102,12 +102,15 @@ def joint_matrix_entries(scale: float) -> list[tuple]:
 
 
 CORRECTIVES = (
-    # upper lid: blink and look-down both lower it; take the overlap back
+    # blink while looking down: the upper lid must not go too far, nor the lower one drop away
     ("corr_blink_lookDown_L", ("eyeBlinkLeft", "eyeLookDownLeft"), 1.0),
     ("corr_blink_lookDown_R", ("eyeBlinkRight", "eyeLookDownRight"), 1.0),
-    # blink while looking up: the upper lid must still close; cancel the look-up lift
+    # blink while looking up: the lids must still close; cancel the look-up lift
     ("corr_blink_lookUp_L", ("eyeBlinkLeft", "eyeLookUpLeft"), 1.0),
     ("corr_blink_lookUp_R", ("eyeBlinkRight", "eyeLookUpRight"), 1.0),
+    # blink while squinting: the lids already meet; without this they would cross
+    ("corr_blink_squint_L", ("eyeBlinkLeft", "eyeSquintLeft"), 1.0),
+    ("corr_blink_squint_R", ("eyeBlinkRight", "eyeSquintRight"), 1.0),
     # wide eyes looking up: the two lifts would run the lid over the globe; take part back
     ("corr_wide_lookUp_L", ("eyeWideLeft", "eyeLookUpLeft"), 1.0),
     ("corr_wide_lookUp_R", ("eyeWideRight", "eyeLookUpRight"), 1.0),

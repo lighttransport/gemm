@@ -19,6 +19,11 @@ BASE_ARGS = ['-RenderOffScreen', '-unattended', '-nosplash', '-NoSound', '-ResX=
              '-NoMetaHumanAccountPortalLoginFallback', '-log', '-stdout', '-FullStdOutLogOutput', '-NoLoadStartupPackages']
 
 
+# Both forms are needed for Unreal's derived data cache to stay off the home disk: editors that worker processes start
+# only see the environment, and on Linux Unreal reads the variable with underscores.
+CACHE = PROJECT.parent.parent / 'DDC'
+
+
 def command(script, args, log_path, windows=WINDOWS, rhi=UE_RHI):
     """argv list on Linux; one command-line string on Windows, where UE wants -ExecutePythonScript="<script> <args>" quoted
     as a whole (subprocess.list2cmdline would quote the entire -flag=value token instead)."""
@@ -35,7 +40,8 @@ def command(script, args, log_path, windows=WINDOWS, rhi=UE_RHI):
         parts = [f'"{UE_EDITOR_CMD}"', f'"{PROJECT}"', f'-ExecutePythonScript="{py}"', f"-{rhi}", *BASE_ARGS, f'-abslog="{log_path}"']
         return ' '.join(parts)
     py = ' '.join([str(script)] + [shlex.quote(a) for a in args])
-    return [str(UE_EDITOR_CMD), str(PROJECT), f'-ExecutePythonScript={py}', f"-{rhi}", *BASE_ARGS, f'-abslog={log_path}']
+    return [str(UE_EDITOR_CMD), str(PROJECT), f'-ExecutePythonScript={py}', f"-{rhi}", *BASE_ARGS,
+            f'-LocalDataCachePath={CACHE}', f'-abslog={log_path}']
 
 
 def run(script, args=(), *, timeout=3600., use_lock=True, result=None, env_extra=None, min_free_mib=6144):
@@ -46,7 +52,7 @@ def run(script, args=(), *, timeout=3600., use_lock=True, result=None, env_extra
     env = dict(os.environ, VHUMAN_MH_OUT=str(DATASET_ROOT))
     # the root filesystem (home) filled up on 2026-11-03: keep every UE cache on nvme01 (Zen DataPath is set in DefaultEngine.ini)
     if not WINDOWS:
-        env['UE-LocalDataCachePath'] = str(PROJECT.parent.parent / 'DDC')
+        env['UE_LocalDataCachePath'] = str(CACHE)
         env['XDG_CONFIG_HOME'] = str(PROJECT.parent.parent / 'xdg-config')     # UE Linux puts ~/.config/Epic (Zen, crash reports, user settings) here
         env.setdefault('DISPLAY', ':0')
     if env_extra:

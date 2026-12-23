@@ -143,6 +143,7 @@ def test_windows_launch_command_and_job_script():
     with pytest.raises(ValueError):
         launch.command('D:/w/a.py', ['D:/has space/x.json'], 'D:/w/log.txt', windows=True)
     argv = launch.command('/x/a.py', ['b c'], '/x/log', windows=False, rhi='vulkan')
+    assert f'-LocalDataCachePath={launch.CACHE}' in argv      # otherwise the cache fills the home disk
     assert isinstance(argv, list) and argv[2] == "-ExecutePythonScript=/x/a.py 'b c'" and '-vulkan' in argv
     ps = winjob.job_script('t1', ['render_batch.py', 'D:/data/b.json'], 600)
     assert "$env:VHUMAN_UE_RHI = 'dx12'" in ps and '-m server.vhuman.metahuman.launch render_batch.py D:/data/b.json --timeout 600' in ps

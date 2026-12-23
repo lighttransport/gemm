@@ -421,7 +421,8 @@ def assemble(folder, out_dir=None, res: int = 2048, iters: int = 600, log=print,
         lip_sides[lip] = np.where(F.upper[lip], 1, -1)
         pos, shapes, Jn, W, source_stats = face_models.fit_and_transfer(
             source, proc_pos, tmpl.tris[tmpl.tri_mat == 0], proc_shapes, proc_Jn, proc_W, fitted=fitted_source,
-            proc_lip_sides=lip_sides)
+            proc_lip_sides=lip_sides, lids=(expressions.smooth_shapes(F, expressions.lid_parts(F)), feat.eyes,
+                                            expressions.lid_profile(F)))
         contacts_viz = face_models.remap_contacts(proc_contacts, proc_pos, pos, source.triangles,
                                                  proc_lip_sides=lip_sides,
                                                  model_lip_sides=source.lip_sides)

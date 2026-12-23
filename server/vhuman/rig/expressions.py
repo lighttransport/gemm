@@ -80,6 +80,53 @@ def _rotate_lid(F: Fields, side: str, upper: bool, angle_of_sample, fall=None, a
     return d
 
 
+def lid_shapes(side: str, rotate, closing) -> dict:
+    """The lid part of every shape that moves the lids of one eye.
+    rotate(upper, angle, axis=0) turns one lid about the eye; closing is the angle that shuts it (scalable)."""
+    s = "Left" if side == "left" else "Right"
+    rad = math.radians
+    down, up = (rad(0.55 * 26), rad(0.35 * 26)), (rad(-0.6 * 22), rad(-0.3 * 22))        # (upper, lower) lid
+    both = lambda a, axis=0: rotate(True, a[0], axis) + rotate(False, a[1], axis)
+    out = {f"eyeBlink{s}": rotate(True, 0.8 * closing) + rotate(False, -0.2 * closing),
+           f"eyeWide{s}": both((rad(-9.0), rad(2.5))),
+           f"eyeSquint{s}": rotate(False, -0.32 * closing) + rotate(True, 0.1 * closing),
+           f"cheekSquint{s}": rotate(False, rad(-4.0)),
+           # gaze follow: the lids ride along with the eye (joints turn the eyeball)
+           f"eyeLookDown{s}": both(down), f"eyeLookUp{s}": both(up)}
+    s_in = -1.0 if side == "left" else 1.0         # eye-local y rotation sign for looking in
+    for nm, deg_ in (("In", 28 * s_in), ("Out", -32 * s_in)):
+        out[f"eyeLook{nm}{s}"] = both((rad(0.22 * deg_),) * 2, 1)
+    # a blink closes the eye whatever the gaze or squint: take their motion of both lids back
+    out[f"corr_blink_lookDown_{s[0]}"] = -out[f"eyeLookDown{s}"]
+    out[f"corr_blink_lookUp_{s[0]}"] = -out[f"eyeLookUp{s}"]
+    out[f"corr_blink_squint_{s[0]}"] = -out[f"eyeSquint{s}"]
+    out[f"corr_wide_lookUp_{s[0]}"] = -0.4 * rotate(True, rad(-9.0)) - 0.4 * rotate(True, up[0])
+    return out
+
+
+def lid_parts(F: Fields) -> dict:
+    out = {}
+    for side in ("left", "right"):
+        out.update(lid_shapes(side, lambda upper, a, axis=0, side=side: _rotate_lid(
+            F, side, upper, np.broadcast_to(a, T.EYE_N), axis_col=axis), _lid_angles(F, side)))
+    return out
+
+
+def lid_profile(F: Fields) -> dict:
+    """{side: {upper: (distance from the margin, weight)}}: how lid motion fades into the skin around the eye."""
+    out = {}
+    N = T.EYE_N
+    for side in ("left", "right"):
+        out[side] = {}
+        for upper, fall in ((True, UPPER_FALL), (False, LOWER_FALL)):
+            j = np.arange(N // 8, 3 * N // 8 + 1)
+            j = j if upper else N - j
+            rings = np.stack([F.pos[F.tmpl.ring_ids(f"eye_{side}", k)[j]] for k in range(8)])
+            d = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(rings, axis=0), axis=2).mean(1))]
+            out[side][upper] = d, np.array([fall[k] for k in range(8)])
+    return out
+
+
 def build(F: Fields, skel: dict, skin_w: tuple) -> dict:
     """{name: (V, 3) delta} for every expression and corrective shape."""
     mm = F.mm
@@ -88,31 +135,9 @@ def build(F: Fields, skel: dict, skin_w: tuple) -> dict:
     S = {}
     left_w, right_w = F.side(True), F.side(False)
     # ---- eyes ------------------------------------------------------------------
+    S.update(lid_parts(F))
     for side, sname in (("left", "Left"), ("right", "Right")):
-        ang = _lid_angles(F, side)
-        S[f"eyeBlink{sname}"] = _rotate_lid(F, side, True, 0.8 * ang) + _rotate_lid(F, side, False, -0.2 * ang)
-        up = np.full(T.EYE_N, math.radians(-9.0))
-        lo = np.full(T.EYE_N, math.radians(2.5))
-        S[f"eyeWide{sname}"] = _rotate_lid(F, side, True, up) + _rotate_lid(F, side, False, lo)
-        sq = _rotate_lid(F, side, False, -0.32 * ang) + _rotate_lid(F, side, True, 0.1 * ang)
-        sq += F.gauss(F.cheek[side], 14)[:, None] * UP * 1.0 * mm
-        S[f"eyeSquint{sname}"] = sq
-        # gaze follow: the lids ride along with the eye (joints turn the eyeball)
-        S[f"eyeLookDown{sname}"] = (_rotate_lid(F, side, True, np.full(T.EYE_N, math.radians(0.55 * 26)))
-                                   + _rotate_lid(F, side, False, np.full(T.EYE_N, math.radians(0.35 * 26))))
-        S[f"eyeLookUp{sname}"] = (_rotate_lid(F, side, True, np.full(T.EYE_N, math.radians(-0.6 * 22)))
-                                 + _rotate_lid(F, side, False, np.full(T.EYE_N, math.radians(-0.3 * 22))))
-        s_in = -1.0 if side == "left" else 1.0         # eye-local y rotation sign for looking in
-        for nm, deg_ in (("In", 28 * s_in), ("Out", -32 * s_in)):
-            a = np.full(T.EYE_N, math.radians(0.22 * deg_))
-            S[f"eyeLook{nm}{sname}"] = (_rotate_lid(F, side, True, a, axis_col=1)
-                                        + _rotate_lid(F, side, False, a, axis_col=1))
-        S[f"corr_blink_lookDown_{sname[0]}"] = -_rotate_lid(F, side, True,
-                                                            np.full(T.EYE_N, math.radians(0.55 * 26)))
-        S[f"corr_blink_lookUp_{sname[0]}"] = -_rotate_lid(F, side, True,
-                                                          np.full(T.EYE_N, math.radians(-0.6 * 22)))
-        S[f"corr_wide_lookUp_{sname[0]}"] = -0.4 * (_rotate_lid(F, side, True, up)
-                                                   + _rotate_lid(F, side, True, np.full(T.EYE_N, math.radians(-0.6 * 22))))
+        S[f"eyeSquint{sname}"] += F.gauss(F.cheek[side], 14)[:, None] * UP * 1.0 * mm
     # ---- brows -------------------------------------------------------------------
     for side, sname in (("left", "Left"), ("right", "Right")):
         br = F.brow[side]
@@ -171,10 +196,9 @@ def build(F: Fields, skel: dict, skin_w: tuple) -> dict:
                                   + F.gauss(0.5 * (F.ala[side] + _eye(F, side)["center"]), 12)[:, None] * UP * 1.8 * mm
                                   + (np.exp(-((F.u - sx * 0.4) / 0.35) ** 2) * hi * region * (lip > -3))[:, None]
                                   * UP * 1.2 * mm)
-        S[f"cheekSquint{sname}"] = (F.gauss(F.cheek[side], 15)[:, None] * UP * 2.5 * mm
-                                    + _rotate_lid(F, side, False, np.full(T.EYE_N, math.radians(-4.0))))
+        S[f"cheekSquint{sname}"] += F.gauss(F.cheek[side], 15)[:, None] * UP * 2.5 * mm
         S[f"mouth{sname}"] = (np.exp(-((F.u / 1.6) ** 2 + (F.h / (24 * mm)) ** 2)) * (lip > -3))[:, None] \
-            * out * 6.0 * mm
+            * out * 10.0 * mm
         S[f"corr_jawOpen_smile_{sname[0]}"] = c14[:, None] * (UP * 2.0 + out * 1.0) * mm
     lips = (region * lat * (lip > -3))[:, None]
     open_ = np.cos(np.clip(F.u, -1, 1) * math.pi / 2) ** 0.8
@@ -192,13 +216,14 @@ def build(F: Fields, skel: dict, skin_w: tuple) -> dict:
     S["mouthShrugLower"] = lower_lip * (UP * 2.5 + FWD * 1.5) * mm + chin[:, None] * (UP * 1.5 + FWD * 1.0) * mm
     S["mouthShrugUpper"] = (region * upper * (lip > -3))[:, None] * (UP * 1.5 + FWD * 1.0) * mm
     # cheeks puff between the corners and the jaw's angle
-    nrm = normalize(_normals(F))
+    # outward from inside the mouth: skin normals fold at the mouth corners and would crumple the cheek
+    outward = normalize((pos - (F.mouth_mid - FWD * 45 * mm)) * np.array([1.0, 0.4, 1.0]))
     puff = np.zeros(len(pos))
     for side in ("left", "right"):
         sx = 1.0 if side == "left" else -1.0
         cp = F.corner[side] + np.array([sx * 16, 4, -14]) * mm
-        puff += F.gauss(cp, 20)
-    S["cheekPuff"] = (np.clip(puff, 0, 1) * (tm.kind != T.KIND["mouth_inner"]))[:, None] * nrm * 5.0 * mm \
+        puff += F.gauss(cp, 22)
+    S["cheekPuff"] = (np.clip(puff, 0, 1) * (tm.kind != T.KIND["mouth_inner"]))[:, None] * outward * 10.0 * mm \
         + lips * FWD * 1.0 * mm
     # ---- jaw ------------------------------------------------------------------------
     S["jawOpen"] = (np.exp(-((F.u / 2.2) ** 2 + ((F.h - 6 * mm) / (14 * mm)) ** 2)) * upper * (lip > -3))[:, None] \
@@ -241,11 +266,6 @@ def keep_lips_apart(F: Fields, d: np.ndarray) -> np.ndarray:
                 out[r[j], 1] += f * 0.5 * excess
                 out[r[N - j], 1] -= f * 0.5 * excess
     return out
-
-
-def _normals(F: Fields):
-    from .common import vertex_normals
-    return vertex_normals(F.pos, F.tmpl.tris[F.tmpl.tri_mat == 0])
 
 
 def _mouth_close(F: Fields, skel: dict, skin_w: tuple, mask: np.ndarray) -> np.ndarray:

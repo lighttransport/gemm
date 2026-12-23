@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 
 from . import bake, template
+from .common import edges
 
 ROOT = Path(__file__).resolve().parents[3]
 GNM_SHA256 = "61d78bbfb4ad8e0b38495804a4caef3214d3df00f8c3f68761e63b41ce3747eb"
@@ -383,9 +384,32 @@ def merged_influences(joints, weights, limit=4):
     return out_j,out_w
 
 
+def _smooth_mouth_corners(src: Source, pos: np.ndarray, shapes: dict, scale: float, steps: int = 12) -> dict:
+    """Even out the motion around the mouth corners. The nearest template point there can lie on the skin, on either lip
+    or on the way into the mouth, so neighbouring vertices would otherwise be pulled apart."""
+    from scipy.sparse import coo_matrix
+    seam = native_mouth_curves(src, pos)[0]
+    mm = .001 * scale
+    distance = np.minimum(*(np.linalg.norm(pos - corner, axis=1) for corner in (seam[0], seam[-1])))
+    strength = np.clip((14 * mm - distance) / (8 * mm), 0, 1)[:, None]
+    e = edges(src.triangles)
+    i, j = np.concatenate([e[:, 0], e[:, 1]]), np.concatenate([e[:, 1], e[:, 0]])
+    average = coo_matrix((np.ones(len(i)), (i, j)), shape=(len(pos),) * 2).tocsr()
+    count = np.maximum(np.bincount(i, minlength=len(pos)), 1)[:, None]
+    out = {}
+    for name, d in shapes.items():
+        d = np.asarray(d, np.float64)
+        for _ in range(steps):
+            d = d + .7 * strength * (average @ d / count - d)
+        out[name] = d.astype(np.float32)
+    return out
+
+
 def fit_and_transfer(src: Source, proc_pos: np.ndarray, proc_tris: np.ndarray,
                      proc_shapes: dict, proc_joints: np.ndarray, proc_weights: np.ndarray, *, fitted=None,
-                     proc_lip_sides=None):
+                     proc_lip_sides=None, lids=None):
+    """``lids``: (lid part of the shapes, fitted eyes, expressions.lid_profile). With it, GNM's lids are moved on their
+    own margins instead of copying the lid part from the procedural head."""
     from scipy.spatial import cKDTree
     if fitted is not None:
         pos, scale, R = fitted
@@ -416,6 +440,13 @@ def fit_and_transfer(src: Source, proc_pos: np.ndarray, proc_tris: np.ndarray,
     ids, bary, error = _surface_map(pos, proc_pos, proc_tris, src.lip_sides, proc_lip_sides)
     shapes = {name: _map_values(delta, ids, bary).astype(np.float32)
               for name, delta in proc_shapes.items()}
+    own_lids = {}
+    if lids is not None and src.name == "gnm_v3":
+        from . import native_lids
+        part, eyes, profile = lids
+        own_lids = native_lids.build(pos, src.triangles, eyes, profile)
+        for name in own_lids.keys() & shapes.keys():
+            shapes[name] = _map_values(proc_shapes[name] - part[name], ids, bary).astype(np.float32)
     if src.name == "ict_facekit_light":
         for name, target in list(shapes.items()):
             native = [_name for _name in _ict_name(name) if _name in src.authored_shapes]
@@ -444,6 +475,10 @@ def fit_and_transfer(src: Source, proc_pos: np.ndarray, proc_tris: np.ndarray,
             mismatch = np.sqrt(np.mean((pred[sample] - target[sample]) ** 2))
             if rms > 1e-8 and mismatch < 1.5 * rms:
                 shapes[name] = (.5 * pred + .5 * target).astype(np.float32)
+    for name in own_lids.keys() & shapes.keys():
+        shapes[name] = (shapes[name] + own_lids[name]).astype(np.float32)
+    if src.name == "gnm_v3" and src.lip_sides is not None:
+        shapes = _smooth_mouth_corners(src, pos, shapes, scale)
     # Interpolate all influences, then keep the four largest per source vertex.
     jcat = proc_joints[ids].reshape(len(pos), -1)
     wcat = (proc_weights[ids] * bary[:, :, None]).reshape(len(pos), -1)
