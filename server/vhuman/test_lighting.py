@@ -60,6 +60,12 @@ class LightingTest(unittest.TestCase):
         np.testing.assert_allclose(-np.arctan2(y, x)/(2*np.pi)+.5, np.broadcast_to((np.arange(128)+.5)/128, x.shape), atol=1e-6)                    # Blender: u, v of a direction
         np.testing.assert_allclose(np.arctan2(z, np.hypot(x, y))/np.pi+.5, 1-np.broadcast_to(((np.arange(64)+.5)/64)[:, None], x.shape), atol=1e-6)
 
+    def test_skin_colour_errors_do_not_colour_the_light(self):
+        """White light on skin whose colour is wrong by a smooth 15 %: the light stays near white. A real blue lamp keeps its colour."""
+        n = fit.sphere(900); n = n[n[:, 2] > .1]; lamp = np.array([-.5, .3, .81]); lamp /= np.linalg.norm(lamp); shade = (2*np.maximum(n@lamp, 0)+.5)[:, None]*np.ones(3); w = np.ones(len(n)); wrong = np.exp(.15*np.stack([np.sin(4*n[:, 0]), np.sin(5*n[:, 1]), np.cos(4*n[:, 1])], -1))
+        e = fit.light(shade*wrong, n, w)['energy']; e = e[e.sum(1) > .002*e.sum()]; self.assertLess(np.quantile(e.max(1)/np.maximum(e.min(1), 1e-9), .9), 2.)
+        blue = np.array([.5, .8, 1.5]); r = fit.light(np.maximum(n@lamp, 0)[:, None]*blue*2+.5, n, w); mine = r['lamps'][0]['energy']; self.assertGreater(mine[2]/mine[0], 1.8)
+
     def scene(self):
         """A face-sized dome with a ridge like a nose: (vertices, triangles, points, normals)."""
         g = np.linspace(-1, 1, 121); x, y = np.meshgrid(g, g); z = .07*np.sqrt(np.clip(1.6-x**2-y**2*.6, 0, None))+.03*np.exp(-(x/.12)**2-(y/.3)**2); v = np.stack([.08*x, .1*y, z], -1); i = np.arange(121*121).reshape(121, 121); a, b, c, d = i[:-1, :-1], i[:-1, 1:], i[1:, :-1], i[1:, 1:]
