@@ -29,12 +29,12 @@ def irradiance(image, normals):
     d, area = directions(image.shape[0]); return np.clip(np.asarray(normals)@d.reshape(-1, 3).T, 0, None)@(image*area[..., None]).reshape(-1, 3)
 
 
-def save(folder, image, light, *, note=''):
+def save(folder, image, light, *, report=None):
     """light.hdr and light.json in folder."""
     folder = Path(folder); folder.mkdir(parents=True, exist_ok=True)
     if not cv2.imwrite(str(folder/'light.hdr'), np.float32(image[..., ::-1])):
         raise OSError(f'cannot write {folder}/light.hdr')
     lamps = [dict(direction=[round(float(x), 4) for x in v['direction']], energy=[float(x) for x in v['energy']], share=round(v['share'], 3), source=v['source']) for v in light['lamps']]
     (folder/'light.json').write_text(json.dumps(dict(schema='vhuman.photo_light.v1', up='y', units='radiance; photo (linear) = skin colour * irradiance / pi', lamps=lamps,
-        main=[round(float(x), 4) for x in light['main']], main_share=round(light['main_share'], 3), limits='one photo: only light that reaches the visible face; brightness relative to the estimated skin colour', note=note), indent=2))
+        main=[round(float(x), 4) for x in light['main']], main_share=round(light['main_share'], 3), limits='one photo: only light that reaches the visible face; brightness relative to the estimated skin colour', report=report or {}), indent=2))
     return folder/'light.hdr'

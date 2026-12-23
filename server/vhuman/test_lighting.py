@@ -1,7 +1,7 @@
 """Light of one photo: lamps mirrored in the eyes, light on the skin."""
 import unittest
 import numpy as np
-from server.vhuman.lighting import envmap, eyes, fit
+from server.vhuman.lighting import envmap, estimate, eyes, fit
 
 
 def turn(a, b):
@@ -38,6 +38,13 @@ class LightingTest(unittest.TestCase):
         r = fit.light(shade, n, w); self.assertLess(turn(r['lamps'][0]['direction'], lamp), 2); self.assertGreaterEqual(r['energy'].min(), 0)
         again = np.clip(n@r['directions'].T, 0, None)@r['energy']/np.pi; self.assertLess(np.abs(again/shade-1).mean(), .08)      # brightness and colour come back
 
+    def test_lamp_of_both_eyes_keeps_half_its_brightness(self):
+        """A second lamp the skin fit would leave out gets the light its mirror image proves, in its colour, and the skin is still explained."""
+        n = fit.sphere(900); n = n[n[:, 2] > .1]; key, second = np.array([-.7, .2, .69]), np.array([.6, .1, .79]); key /= np.linalg.norm(key); second /= np.linalg.norm(second)
+        shade = (4*np.maximum(n@key, 0)+1*np.maximum(n@second, 0)+.3)[:, None]*np.ones(3)/np.pi; lamp = dict(direction=second, eyes=2, flux=1., radiance=np.array([10., 10., 10.]))
+        r = fit.light(shade, n, np.ones(len(n)), [lamp]); mine = next(v for v in r['lamps'] if v['source'] == 'eyes'); self.assertGreaterEqual(mine['energy'].min(), .5-1e-9)
+        again = np.clip(n@r['directions'].T, 0, None)@r['energy']/np.pi; self.assertLess(np.median(abs(again/shade-1)), .05)
+
     def test_lamp_that_only_one_eye_shows_must_agree_with_the_skin(self):
         n = fit.sphere(900); n = n[n[:, 2] > .1]; shade = np.maximum(n@np.array([0, 0, 1.]), 0)[:, None]*np.ones(3)+.05
         wrong = dict(direction=np.array([1., 0, 0]), eyes=1); right = dict(direction=np.array([.1, 0, .995]), eyes=1)
@@ -52,6 +59,20 @@ class LightingTest(unittest.TestCase):
         d, area = envmap.directions(64); self.assertAlmostEqual(area.sum(), 4*np.pi, places=2); x, y, z = d[..., 0], -d[..., 2], d[..., 1]          # mapping node: +90 degrees about X
         np.testing.assert_allclose(-np.arctan2(y, x)/(2*np.pi)+.5, np.broadcast_to((np.arange(128)+.5)/128, x.shape), atol=1e-6)                    # Blender: u, v of a direction
         np.testing.assert_allclose(np.arctan2(z, np.hypot(x, y))/np.pi+.5, 1-np.broadcast_to(((np.arange(64)+.5)/64)[:, None], x.shape), atol=1e-6)
+
+    def test_view_is_found_in_the_original(self):
+        import cv2
+        rng = np.random.default_rng(1); full = cv2.resize(rng.random((60, 80, 3)).astype(np.float32), (1600, 1200), interpolation=cv2.INTER_CUBIC).clip(0, 1); view = cv2.resize(full[200:1000, 500:1300], (512, 512), interpolation=cv2.INTER_AREA)
+        m = estimate.place(view, full); np.testing.assert_allclose(m@[256, 256, 1], [900, 600], atol=2); self.assertAlmostEqual(float(np.hypot(*m[:, 0])), 800/512, places=2)
+        with self.assertRaises(ValueError):
+            estimate.place(view, np.full((900, 900, 3), .5, np.float32))
+
+    def test_saved_light_is_read_back(self):
+        import json, tempfile, cv2
+        from pathlib import Path
+        n = fit.sphere(500); n = n[n[:, 2] > .1]; r = fit.light((np.maximum(n[:, 2], 0)+.2)[:, None]*np.ones(3), n, np.ones(len(n))); image = envmap.build(r, height=32)
+        with tempfile.TemporaryDirectory() as d:
+            f = envmap.save(d, image, r, report=dict(eyes=[])); np.testing.assert_allclose(cv2.imread(str(f), cv2.IMREAD_UNCHANGED)[..., ::-1], image, atol=.02*image.max()); self.assertEqual(json.loads((Path(d)/'light.json').read_text())['up'], 'y')
 
     def test_iris_is_found_beside_its_guess(self):
         image = np.full((300, 300, 3), .5); yy, xx = np.mgrid[:300, :300]; image[np.hypot(xx+.5-160, yy+.5-141) < 30] = .03; image[:125] = .3        # a lid over the top
