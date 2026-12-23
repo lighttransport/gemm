@@ -25,6 +25,17 @@ class LearnedColourTest(unittest.TestCase):
             c = np.array([2.6, 1., blue], np.float32); rgb = np.tile(c*.06/(c @ lt.LUM), (40, 40, 1)); out, _ = lt.corrected(rgb, masks, fit); got = out[0, 0, 2]/out[0, 0, 1]
             self.assertGreater(got, low-1e-3); self.assertLess(got, high+1e-3); self.assertAlmostEqual(out[0, 0, 0]/out[0, 0, 1], 2.6, places=3)
 
+    def test_red_edge_of_the_mouth_is_no_lip_colour(self):
+        """A bright red inner edge takes the lip's own colour; lips that only get a little redder inwards stay as they are."""
+        from server.vhuman.reconstruction.openings import unstained
+        lip = np.zeros((120, 200), np.uint8); lip[20:50, 20:180] = 128; lip[70:100, 20:180] = 255; hole = np.zeros(lip.shape, bool); hole[50:70, 20:180] = True
+        im = np.full((120, 200, 3), (150, 110, 90), np.float32); im[lip > 0] = (125, 85, 80)
+        for edge, changed in (((200, 60, 45), True), ((135, 82, 78), False)):
+            part = im.copy(); part[38:50, 20:180] = edge; part[70:82, 20:180] = edge; out = unstained(part, lip, hole, .3)
+            for y in (43, 76):
+                np.testing.assert_allclose(out[y, 100], (125, 85, 80) if changed else edge, atol=2)
+            np.testing.assert_allclose(out[27, 100], (125, 85, 80), atol=1); np.testing.assert_allclose(out[8, 100], (150, 110, 90), atol=1)
+
     def test_the_view_uses_the_tone_beside_the_weights(self):
         """learned_views finds tone_fit.json beside the weights, and the picture the bake reads has the new brightness."""
         import json, os
