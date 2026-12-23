@@ -32,6 +32,35 @@ def mirror(xy, ball, focal, centre, rotation, eye=HUMAN):
     return d+2*cos[..., None]*n, cos
 
 
+def find_iris(image, xy, px, *, reach=.65, sizes=(.92, .96, 1., 1.04, 1.08)):
+    """(centre (2), width, contrast) of the iris near xy, about px wide, from its left and right edge: the iris is darker than the white beside
+    it, and the lids do not cover it there. image: linear RGB. contrast: jump of log brightness over the edge."""
+    r = px/2; pad = int(np.ceil(r*(2.2+2*reach))); x0, y0 = (np.floor(xy)-pad).astype(int); part = image[max(y0, 0):y0+2*pad+1, max(x0, 0):x0+2*pad+1]@LUM; x0, y0 = max(x0, 0), max(y0, 0)
+    log = cv2.GaussianBlur(np.log(np.maximum(part, 1e-3)).astype(np.float32), (0, 0), max(.03*px, .5)); a = np.radians(np.arange(-38, 39, 4)); a = np.concatenate([a, np.pi-a]); half = len(a)//2
+    # first a wide look, then the steepest place of the edge itself
+    for span, stride, band, widths in ((reach*r, max(px/60, .5), .12, np.array(sizes)*px), (.13*r, max(px/200, .1), .05, None)):
+        if widths is None:
+            xy0, widths = best[1], best[2]*np.linspace(.95, 1.05, 9)
+        else:
+            xy0 = np.asarray(xy, float)
+        step = np.arange(-span, span+1e-6, stride); cx, cy = np.meshgrid(xy0[0]-x0+step, xy0[1]-y0+step); best = (-9., None, None, 0.)
+        for wide in widths:
+            def at(k):
+                x, y = (np.float32((c[..., None]+k*wide/2*f(a)-.5).reshape(len(step), -1)) for c, f in ((cx, np.cos), (cy, np.sin)))
+                return cv2.remap(log, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).reshape(*cx.shape, -1)
+            jump = np.clip(at(1+band)-at(1-band), -1, 1.5); left, right = jump[..., half:].mean(-1), jump[..., :half].mean(-1)
+            score = np.minimum(left, right)+.25*(left+right)-.15*(np.hypot(cx-xy[0]+x0, cy-xy[1]+y0)/r)**2; i = np.unravel_index(score.argmax(), score.shape)
+            if score[i] > best[0]:
+                best = (float(score[i]), np.array([cx[i]+x0, cy[i]+y0]), float(wide), float(min(left[i], right[i])))
+    return best[1], best[2], best[3]
+
+
+def looking_at(eye, target, side, *, outward=5.):
+    """Optical axis of an eye that looks at target. side: +1 when `out of the face` is +x for this eye (the subject's left), else -1."""
+    d = np.asarray(target, float)-eye; d /= np.linalg.norm(d); a = np.radians(outward)*side
+    return np.array([d[0]*np.cos(a)+d[2]*np.sin(a), d[1], -d[0]*np.sin(a)+d[2]*np.cos(a)])
+
+
 def fresnel(cos):
     return F0+(1-F0)*(1-np.clip(cos, 0, 1))**5
 
@@ -67,7 +96,14 @@ def catchlights(image, ball, iris_xy, iris_px, focal, centre, rotation, *, eye=H
         found.append(dict(direction=d, spread=float(np.degrees(np.sqrt((e*turn**2).sum()/total))), solid_angle=float(area[m].sum()),
                           radiance=(light[near]*area[near][:, None]).sum(0)/area[m].sum(), flux=float(total), pixels=int(m.sum()),
                           clipped=float(e[(rgb[near].max(-1) >= clip)].sum()/total)))
-    return sorted(found, key=lambda v: -v['flux'])
+    whole = []                                          # lashes cut a window into pieces: small ones beside a large one belong to it
+    for v in sorted(found, key=lambda v: -v['flux']):
+        o = next((o for o in whole if v['flux'] < .15*o['flux'] and v['direction']@o['direction'] > np.cos(np.radians(25))), None)
+        if o is None:
+            whole.append(v); continue
+        d = o['direction']*o['flux']+v['direction']*v['flux']; sr = o['solid_angle']+v['solid_angle']
+        o.update(direction=d/np.linalg.norm(d), radiance=(o['radiance']*o['solid_angle']+v['radiance']*v['solid_angle'])/sr, solid_angle=sr, flux=o['flux']+v['flux'], pixels=o['pixels']+v['pixels'])
+    return whole
 
 
 def merge(per_eye, *, within=14.):

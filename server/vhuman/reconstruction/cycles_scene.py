@@ -1439,7 +1439,7 @@ def run(request):
         environment=wn.new('ShaderNodeTexEnvironment');environment.image=bpy.data.images.load(hdri['path'],check_existing=True)
         environment.image.pack()
         mapping=wn.new('ShaderNodeMapping');coords=wn.new('ShaderNodeTexCoord')
-        mapping.inputs['Rotation'].default_value=(0,0,np.deg2rad(hdri.get('rotation_deg',0)))
+        mapping.inputs['Rotation'].default_value=(np.pi/2 if hdri.get('up')=='y' else 0,0,np.deg2rad(hdri.get('rotation_deg',0)))   # the scene is Y-up, Blender's lookup Z-up
         wl.new(coords.outputs['Generated'],mapping.inputs['Vector']);wl.new(mapping.outputs['Vector'],environment.inputs['Vector'])
         cal=CALIBRATED_HDRI.get(hdri.get('sha256'))
         if cal:   # neutralise the measured cast and exposure of the default HDRI (color_chart)

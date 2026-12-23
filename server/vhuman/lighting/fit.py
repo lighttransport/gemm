@@ -11,7 +11,7 @@ def sphere(n):
 
 def samples(photo, albedo, normal, weight, *, count=1500, bins=600):
     """(shading (N, 3), normal (N, 3), weight): photo / albedo as medians over cells of alike normals, so that shine and moles drop out."""
-    ok = (weight > .5) & (albedo.min(-1) > .004) & np.isfinite(normal).all(-1); n = normal[ok]; n = n/np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-6)
+    ok = (weight > .5) & (albedo.min(-1) > .004) & np.isfinite(normal).all(-1) & (abs(normal).sum(-1) > .1) & np.isfinite(photo).all(-1); n = normal[ok]; n = n/np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-6)
     s = photo[ok]/albedo[ok]; cell = np.empty(len(n), int); d = sphere(bins)
     for k in range(0, len(n), 65536):
         cell[k:k+65536] = (n[k:k+65536]@d.T).argmax(1)

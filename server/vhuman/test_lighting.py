@@ -1,7 +1,7 @@
 """Light of one photo: lamps mirrored in the eyes, light on the skin."""
 import unittest
 import numpy as np
-from server.vhuman.lighting import eyes, fit
+from server.vhuman.lighting import envmap, eyes, fit
 
 
 def turn(a, b):
@@ -43,6 +43,19 @@ class LightingTest(unittest.TestCase):
         wrong = dict(direction=np.array([1., 0, 0]), eyes=1); right = dict(direction=np.array([.1, 0, .995]), eyes=1)
         self.assertEqual([v['source'] for v in fit.light(shade, n, np.ones(len(n)), [wrong])['lamps']], ['skin'])
         self.assertEqual([v['source'] for v in fit.light(shade, n, np.ones(len(n)), [right])['lamps']], ['eyes'])
+
+
+    def test_map_keeps_the_light_and_stands_upright(self):
+        """The map lights a surface like the fit it was built from, and Blender's lookup, turned by hdri_up='y', reads each direction back."""
+        n = fit.sphere(300); n = n[n[:, 2] > .1]; lamp = np.array([-.5, .6, .62]); lamp /= np.linalg.norm(lamp); shade = (np.maximum(n@lamp, 0)+.3)[:, None]*np.array([1., .9, .7])
+        r = fit.light(shade, n, np.ones(len(n))); image = envmap.build(r, height=128); np.testing.assert_allclose(np.median(envmap.irradiance(image, n)/np.pi/shade, 0), 1, atol=.06)
+        d, area = envmap.directions(64); self.assertAlmostEqual(area.sum(), 4*np.pi, places=2); x, y, z = d[..., 0], -d[..., 2], d[..., 1]          # mapping node: +90 degrees about X
+        np.testing.assert_allclose(-np.arctan2(y, x)/(2*np.pi)+.5, np.broadcast_to((np.arange(128)+.5)/128, x.shape), atol=1e-6)                    # Blender: u, v of a direction
+        np.testing.assert_allclose(np.arctan2(z, np.hypot(x, y))/np.pi+.5, 1-np.broadcast_to(((np.arange(64)+.5)/64)[:, None], x.shape), atol=1e-6)
+
+    def test_iris_is_found_beside_its_guess(self):
+        image = np.full((300, 300, 3), .5); yy, xx = np.mgrid[:300, :300]; image[np.hypot(xx+.5-160, yy+.5-141) < 30] = .03; image[:125] = .3        # a lid over the top
+        xy, width, jump = eyes.find_iris(image, np.array([150., 150.]), 58.); self.assertLess(np.hypot(*(xy-[160, 141])), 2); self.assertAlmostEqual(width, 60, delta=3); self.assertGreater(jump, .5)
 
 
 if __name__ == '__main__':

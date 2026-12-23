@@ -30,7 +30,7 @@ def render(candidate, out, *, device='hip', preset='draft', accessories='keep',
            hard_limit_mib=14336, cancel=None, motion=None, frame=1, appearance=None,
            lighting='studio', yaw=0., exposure=-1.5, sss_weight=.08,head_fit=None,parsing_model=None,
            include_hair=True,fit_eyes=False, camera='portrait', pitch=0., distance_scale=None, focal_scale=None,
-           hdri=None, hdri_strength=1., hdri_rotation=0., samples=None, resolution=None, quality='baseline',
+           hdri=None, hdri_strength=1., hdri_rotation=0., hdri_up='z', samples=None, resolution=None, quality='baseline',
            ablate=(), noisy=True, eyes=None, chart=False, displacement_scale=1., micro_scale=1., save_blend=True,
            lip_coat_scale=.6, lip_coat_roughness=.30, teeth_glow=0., mouth_fill=.02, explicit_camera=None,
            skin_normal_map=False, skin_normal_strength=1., material_overrides=None, stage_only=False, truth=False):
@@ -39,6 +39,7 @@ def render(candidate, out, *, device='hip', preset='draft', accessories='keep',
     preset hero = 2048^2 / 1024 spp; samples/resolution override any preset. noisy=True also writes the
     un-denoised beauty (beauty_noisy.exr) from the same render. quality/ablate select the material set
     ('full' = A/B study candidate B; ablate lists stages removed, e.g. ('2d',)).
+    hdri_up: 'y' for a map that stands upright in this Y-up scene (lighting.envmap); 'z' keeps the older, tilted lookup.
     explicit_camera: {origin (m), rotation rows right/up/back, focal_px, size} renders exactly that pinhole camera (centred
     principal point) instead of a preset placed from the fitted portrait camera; used by metahuman.compare_render so
     Cycles and the MetaHuman reference renders share one camera.
@@ -77,9 +78,11 @@ def render(candidate, out, *, device='hip', preset='draft', accessories='keep',
     if lighting=='hdri':
         hdri=Path(hdri or DEFAULT_HDRI).resolve()
         if not hdri.is_file():raise FileNotFoundError(f'HDRI not found: {hdri}')
+        if hdri_up not in ('y','z'):raise ValueError("hdri_up must be 'y' or 'z'")
         if not 0<hdri_strength<=16:raise ValueError('hdri_strength must be in (0, 16]')
         hdri_record=dict(path=str(hdri),sha256=hashlib.sha256(hdri.read_bytes()).hexdigest(),strength=hdri_strength,
-                         rotation_deg=hdri_rotation,license='CC0 (Poly Haven, via ref/pixal3d/upstream/assets/hdri/license.txt)')
+                         rotation_deg=hdri_rotation,**({'up':'y'} if hdri_up=='y' else {}),
+                         license='estimated from the photo' if (hdri.parent/'light.json').is_file() else 'CC0 (Poly Haven, via ref/pixal3d/upstream/assets/hdri/license.txt)')
     candidate, out = Path(candidate).resolve(), Path(out).resolve()
     blender = Path(blender).resolve()
     if not blender.is_file():
