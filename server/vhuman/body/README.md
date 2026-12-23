@@ -112,10 +112,17 @@ become thin sheets. `garment_fit.py` keeps the outline and takes the depth from 
 camera ray of its pixel, between the front and back of the body plus clearance (22 mm for coats, 12 mm for other
 clothes, 8 mm for shoes). Sides are widened by up to 10 cm where the estimated body is wider than the clothes. Belts
 and straps that split a SAM 3 mask are filled before reconstruction; hands and background are not.
+Straps that the cut-out itself dropped are put back from the photo when the hole is enclosed and at most 2% of the
+person's height wide.
 
 Trousers and shorts are not taken from Pixal3D: where the legs overlap in the photo it joins them with a sheet of
 cloth. `garment_shell.py` moves the body's own legs outward to the outline in the photo instead, up to 5 cm, and colours
 them from the photo in front and with plain cloth behind. A hem that ends within 12 cm of the ankle reaches the shoe.
+Their front starts at the hem of the coat, so that they do not poke through it in a stride.
+
+The body under clothes is painted in the cloth's colour, including the inside of the arms and legs under a coat. Hands
+that the photo does not show get the colour of the visible hand, or else of the face (`hidden_hands` under `pixal3d` in
+`body_report.json`). The photo is never painted onto a part that something else covers.
 
 Coats and jackets hang: their back falls from the shoulders and the seat instead of following the small of the back and
 each leg, and below the hips the cloth follows both legs, weighted by how near each one is.

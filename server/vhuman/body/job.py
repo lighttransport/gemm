@@ -236,6 +236,24 @@ def _photo_alpha(rgb: Image.Image, out: Path, cancel, sam3_model, clip_bpe) -> t
         npy.unlink(missing_ok=True)
 
 
+def _fill_slits(alpha: np.ndarray) -> np.ndarray:
+    """Give straps and belts that the cut-out dropped back to the person: enclosed holes at most 2% of the height wide.
+
+    Wider holes, such as the one between an arm and the body, show the background."""
+    from scipy import ndimage
+    solid = alpha > 127
+    rows = np.flatnonzero(solid.any(1))
+    if not len(rows):
+        return alpha
+    holes, count = ndimage.label(ndimage.binary_fill_holes(solid) & ~solid)
+    if not count:
+        return alpha
+    radius = ndimage.maximum(ndimage.distance_transform_edt(~solid), holes, np.arange(count + 1))
+    thin = radius <= .01 * (rows[-1] - rows[0] + 1)
+    thin[0] = False
+    return np.where(thin[holes], 255, alpha).astype(np.uint8)
+
+
 def _photo_image(photo: Path, out: Path, mock: bool, cancel, sam3_model, clip_bpe) -> dict:
     """Place the person from an existing photo on the canvas that Qwen would have filled."""
     with Image.open(photo) as opened:
@@ -250,6 +268,7 @@ def _photo_image(photo: Path, out: Path, mock: bool, cancel, sam3_model, clip_bp
         raise ValueError("mock mode needs a body image with a transparent background")
     else:
         alpha, info = _photo_alpha(rgba.convert("RGB"), out, cancel, sam3_model, clip_bpe)
+        alpha = _fill_slits(alpha)
     x0, y0, x1, y1 = _bounds(alpha > 127)
     if min(x0, y0, rgba.width - x1, rgba.height - y1) < 1:
         raise ValueError("the person is cut off by the edge of the body image; use a head-to-toe photo")

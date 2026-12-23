@@ -199,14 +199,60 @@ def _project(vertices: np.ndarray, meta: dict) -> np.ndarray:
                             z])
 
 
+def _clothed_colours(colors, under, vertices, faces, joints, weights, names, image, meta, greyscale):
+    """Vertex colours for a dressed body, what `_atlas_body` needs to keep other things' pixels off it, and a report.
+
+    Slits in the cloth show the cloth's colour, and hands that the photo hides get the colour of the visible skin."""
+    from scipy.ndimage import binary_dilation
+    from .garment_fit import depth_layers
+    from .garment_shell import Limbs
+    under, cloth_colour, cloth_pixels = under
+    limbs = Limbs.from_names(names, joints, weights)
+    hands = [limbs.left_hand > .5, limbs.right_hand > .5]
+    under = under & ~hands[0] & ~hands[1]
+    colors = np.where(under[:, None], cloth_colour, colors).astype(np.float32)
+    points = _project(vertices, meta)
+    front, _ = depth_layers(points, faces, image.shape[:2])
+    centre = points[faces].mean(1)
+    x, y = (np.clip(np.rint(centre[:, i]).astype(int), 0, image.shape[1 - i] - 1) for i in (0, 1))
+    visible = centre[:, 2] < np.nan_to_num(front[y, x], nan=np.inf) + .025
+    a, b, c = (vertices[faces] * FLIP_CAMERA).transpose(1, 0, 2)
+    normal = np.cross(b - a, c - a)
+    facing = normal[:, 2] < -.5 * np.linalg.norm(normal, axis=1)
+    bare = visible & facing & (image[y, x, 3] > 127) & ~binary_dilation(cloth_pixels, iterations=3)[y, x]
+
+    def sample(part):
+        rgb = image[y, x, :3][bare & part[faces].all(1)].astype(np.float64)
+        if len(rgb) < 40:
+            return None
+        light = rgb.mean(1)
+        return np.median(rgb[light >= np.median(light)], axis=0)  # hair, beard and shadow are darker than skin
+    face = sample(limbs.head > .5)
+    seen = [sample(h) for h in hands]
+    seen = [s if s is not None and (face is None or s.mean() > .4 * face.mean()) else None for s in seen]
+    report, darkest = {}, np.zeros(len(vertices))
+    for i, side in enumerate(("left", "right")):
+        colour, source = next(((s, n) for s, n in ((seen[i], "same hand"), (seen[1 - i], "other hand"), (face, "face"))
+                               if s is not None), (None, "pixal3d"))
+        report[side] = source
+        if colour is not None:
+            colors[hands[i]] = colour
+            darkest[hands[i]] = .45 * colour.mean()  # anything darker belongs to what the hand touches
+    if greyscale:
+        colors = without_colour(np.clip(colors, 0, 255).astype(np.uint8)[None])[0]
+    return colors, (visible, under[faces].all(1), cloth_pixels, darkest[faces].min(1)), report
+
+
 def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, weights: np.ndarray,
                 image: np.ndarray, meta: dict, pixal_colors: np.ndarray, res: int, neck_y: float,
-                keep: np.ndarray | None = None, photo_vertices: np.ndarray | None = None):
+                keep: np.ndarray | None = None, photo_vertices: np.ndarray | None = None, clothed=None):
     """Stable per-triangle atlas; duplicate seam vertices and bake photo/Pixal colour."""
     # Keep the neck below the attached facial head. Its lower skin is moved
     # toward the MHR surface before export, so this hidden overlap avoids a gap.
     # A mesh seam (keep: face mask) replaces the height cut; normals still use every face.
     # photo_vertices: the same body in the photographed pose, when `vertices` were straightened.
+    # clothed: (faces the camera sees, faces under cloth, cloth pixels, darkest photo value per face); the photo is
+    # not used where something else is in front.
     photo_vertices = vertices if photo_vertices is None else photo_vertices
     all_faces = faces
     faces = faces[vertices[faces].mean(axis=1)[:, 1] <= neck_y + .025] if keep is None else faces[keep]
@@ -230,6 +276,9 @@ def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, wei
     photo = np.asarray(image, np.uint8)
     proj = _project(photo_vertices, meta)
     front_count = 0
+    if clothed is not None:
+        chosen = vertices[all_faces].mean(axis=1)[:, 1] <= neck_y + .025 if keep is None else keep
+        visible, covered, cloth_pixels, darkest = clothed[0][chosen], clothed[1][chosen], clothed[2], clothed[3][chosen]
     # At 2048 this visits about one million texels. Interpolating projected
     # pixels retains detail that vertex-colour transfer would discard.
     for i, tri in enumerate(faces):
@@ -255,7 +304,7 @@ def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, wei
         fill = bc @ pixal_colors[tri].astype(np.float32)
         cam_tri = photo_vertices[tri] * FLIP_CAMERA
         nz = np.cross(cam_tri[1] - cam_tri[0], cam_tri[2] - cam_tri[0])[2]
-        if nz < 0:
+        if nz < 0 and (clothed is None or visible[i]):
             q = bc @ proj[tri]
             ix = np.rint(q[:, 0]).astype(int)
             iy = np.rint(q[:, 1]).astype(int)
@@ -263,6 +312,10 @@ def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, wei
             ix = np.clip(ix, 0, photo.shape[1] - 1)
             iy = np.clip(iy, 0, photo.shape[0] - 1)
             ok &= photo[iy, ix, 3] > 127
+            if clothed is not None and covered[i]:
+                ok &= ~cloth_pixels[iy, ix]
+            if clothed is not None and darkest[i] > 0:
+                ok &= photo[iy, ix, :3].mean(1) > darkest[i]
             fill[ok] = photo[iy[ok], ix[ok], :3]
             front_count += int((ok & inside.reshape(-1)).sum())
         tex[yy, xx] = np.clip(fill, 0, 255).astype(np.uint8).reshape(len(ys), len(xs), 3)
@@ -500,11 +553,13 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     from .garments import import_garments
     garment_parts, garment_mats, garment_report, under = import_garments(out, photo_vertices, faces, joints4, weights4,
                                                                          rgba, meta, list(rig["names"]))
-    if under is not None:  # slits in the cloth show its own colour
-        colors = np.where(under[0][:, None], without_colour(under[1][None].astype(np.uint8))[0] if greyscale else under[1],
-                          colors)
+    clothed = None
+    if under is not None:
+        colors, clothed, skin_report = _clothed_colours(colors, under, photo_vertices, faces, joints4, weights4,
+                                                        list(rig["names"]), rgba, meta, greyscale)
+        pixal_report["hidden_hands"] = skin_report
     body_part, tex, bake_report = _atlas_body(vertices, faces, joints4, weights4, rgba, meta, colors, res, neck_y,
-                                             None if link is None else ~link[0].removed, photo_vertices)
+                                             None if link is None else ~link[0].removed, photo_vertices, clothed)
     Image.fromarray(tex).save(out / "body_basecolor.png")
     face_parts, face_mats = _face_parts(
         face_dir, alignment, len(body_joints), vertices, neck_y,

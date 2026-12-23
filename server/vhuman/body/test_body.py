@@ -74,6 +74,18 @@ class BodyGeometryTest(unittest.TestCase):
 
 
 class GarmentJobTest(unittest.TestCase):
+    def test_thin_holes_in_the_cutout_are_filled(self):
+        from . import job
+        alpha = np.zeros((1000, 500), np.uint8)
+        alpha[50:950, 100:400] = 255
+        alpha[300:310, 150:350] = 0         # a strap
+        alpha[500:600, 150:250] = 0         # between arm and body
+        alpha[700:705, 300:400] = 0         # open to the background
+        filled = job._fill_slits(alpha)
+        self.assertTrue((filled[300:310, 150:350] == 255).all())
+        self.assertTrue((filled[500:600, 150:250] == 0).all())
+        self.assertTrue((filled[700:705, 300:400] == 0).all())
+
     def test_mask_gaps_close_but_hands_and_background_stay_out(self):
         alpha = np.zeros((500, 300), bool)
         alpha[50:450, 50:250] = True

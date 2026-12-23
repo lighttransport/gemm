@@ -27,6 +27,8 @@ class Limbs:
     arm: np.ndarray
     hips: np.ndarray
     head: np.ndarray
+    left_hand: np.ndarray
+    right_hand: np.ndarray
 
     @classmethod
     def from_names(cls, names, joints, weights):
@@ -36,9 +38,11 @@ class Limbs:
         leg = lambda n: re.search(r"leg|knee|thigh|shin|calf", n) and not foot(n)
         left = lambda n: re.search(r"left|(^|_)l_", n)
         arm = lambda n: re.search(r"arm|elbow|hand|wrist|thumb|index|middle|ring|pinky|finger", n)
+        hand = lambda n: re.search(r"hand|wrist|thumb|index|middle|ring|pinky|finger", n) and "twist" not in n
         return cls(share(lambda n: leg(n) and left(n)), share(lambda n: leg(n) and not left(n)), share(foot), share(arm),
                    share(lambda n: re.search(r"hip|pelvis|(^|_)root$", n)),
-                   share(lambda n: re.search(r"neck|head|jaw|eye|teeth|tongue", n)))
+                   share(lambda n: re.search(r"neck|head|jaw|eye|teeth|tongue", n)),
+                   share(lambda n: hand(n) and left(n)), share(lambda n: hand(n) and not left(n)))
 
     @property
     def leg(self):
@@ -82,8 +86,17 @@ def _spread(image, mask):
     return np.where(mask[..., None], near, soft)
 
 
-def build(vertices, faces, joints, weights, limbs: Limbs, mask, image, project, metres, gap):
-    """[(name, positions, normals, uv, faces, joints4, weights4, texture)] for front and back, and a report."""
+def below_coat(coat, metres):
+    """Pixels that a ``coat`` mask leaves to the trousers: under its hem, column by column, with 1 cm to spare."""
+    rows = np.arange(coat.shape[0])[:, None]
+    hem = np.where(coat.any(0), coat.shape[0] - 1 - np.argmax(coat[::-1], axis=0), -1)
+    return rows > hem - .01 / metres
+
+
+def build(vertices, faces, joints, weights, limbs: Limbs, mask, image, project, metres, gap, coat=None):
+    """[(name, positions, normals, uv, faces, joints4, weights4, texture)] for front and back, and a report.
+
+    ``coat`` is the mask of the garments worn over the trousers."""
     from scipy.ndimage import binary_erosion, distance_transform_edt
     shape = mask.shape
     pixels = project(vertices)
@@ -112,7 +125,7 @@ def build(vertices, faces, joints, weights, limbs: Limbs, mask, image, project, 
     towards = -np.sign(project(vertices[:1] + [[0, 0, .01]])[0, 2] - project(vertices[:1])[0, 2])  # +z faces the camera
     facing = normal[:, 2] * towards
     # A coat hides the upper part; behind, the trousers go on a little below it. More would poke through in a stride.
-    ceiling = np.where(facing < 0, max(top, min(top + .10, hip + .08)), top)
+    ceiling = np.where(facing < 0, max(top, min(top + .04, hip + .08)), top)
     floor = np.full(len(y), -np.inf)
     for own, ankle, low in hem.values():
         above = (low - ankle) if low is not None else float(np.median(lows))
@@ -162,6 +175,9 @@ def build(vertices, faces, joints, weights, limbs: Limbs, mask, image, project, 
     cx, cy = (np.clip(np.rint(centre[:, i]).astype(int), 0, shape[1 - i] - 1) for i in (0, 1))
     first_layer = centre[:, 2] < np.nan_to_num(front[cy, cx], nan=np.inf) + .03
     lit = (normals[f].mean(1)[:, 2] * towards > .1) & first_layer & (outer[cy, cx] < .06)
+    if coat is not None and coat.any():  # what the coat covers in front would poke through it in a stride
+        worn = below_coat(coat, metres)[cy, cx] | (normals[f].mean(1)[:, 2] * towards <= .1)
+        f, lit = f[worn], lit[worn]
     lo = np.maximum(np.floor(q[:, :2].min(0)).astype(int) - 2, 0)
     hi = np.minimum(np.ceil(q[:, :2].max(0)).astype(int) + 3, shape[::-1])
     plain = cloth_texture(image, mask, (*lo, *hi), 1 / metres)

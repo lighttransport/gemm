@@ -127,7 +127,7 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
     """Garment parts shaped to the body; see garment_fit.py. ``image`` is the picture ``meta`` describes.
 
     ``names`` are the joint names, which tell arms from legs. Returns parts, materials, the report and
-    (body vertices under cloth, their cloth colours)."""
+    (body vertices under cloth, their cloth colours, pixels of cloth in the picture)."""
     from scipy.spatial import cKDTree
     manifest = out / "garments.json"
     if not manifest.is_file():
@@ -140,6 +140,26 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
     parts, materials, report = [], {}, []
     limbs = gs.Limbs.from_names(names, joints, weights) if names is not None else None
     under, under_colour = np.zeros(len(vertices), bool), np.zeros((len(vertices), 3))
+    cloth_pixels = np.zeros(image.shape[:2], bool)
+
+    coats = np.zeros(image.shape[:2], bool)
+    for item in entries:
+        words = item.get("prompt", item["name"]).casefold().split()
+        if words and words[-1] in OUTER and item.get("status") == "reconstructed":
+            coats |= np.asarray(Image.open(out / item["mask"]).convert("L")) > 127
+
+    def lining(claimed, cloth):
+        """``claimed`` plus the body inside a top that no cloth lies directly on, such as the inner thighs."""
+        low, high = np.quantile(cloth[:, 1], [.01, 1])
+        level = (vertices[:, 1] > low) & (vertices[:, 1] < high)
+        hand = limbs.left_hand + limbs.right_hand > .5
+        trunk = (limbs.arm < .5) & (limbs.head < .5) & (limbs.foot < .5)
+        out = claimed | (level & trunk)
+        for side in (vertices[:, 0] > np.median(vertices[:, 0]), vertices[:, 0] <= np.median(vertices[:, 0])):
+            sleeve = (limbs.arm > .5) & ~hand & side
+            if claimed[sleeve].mean() > .5:  # a long sleeve
+                out |= sleeve
+        return out & ~hand
 
     def finish(rec, candidates, mask, gap, follow, footwear):
         """Check the garment from all sides and note the cloth colour of the body below it."""
@@ -154,6 +174,8 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
         if rec["exposed"] > MAX_EXPOSED:
             raise ValueError(f"garment leaves {rec['exposed']:.0%} of the body below it bare")
         if not footwear:
+            if limbs is not None and rec.get("prompt", rec["name"]).casefold().split()[-1] in gb.TOPS:
+                claimed = lining(claimed, cloth[np.unique(cloth_faces)])
             low, high = body[claimed, 1].min(), body[claimed, 1].max()
             box = (0, int(max(low, 0)), 1, int(min(high, mask.shape[0] - 1)) + 2)
             line = gb.cloth_texture(image, mask, box, 1 / (np.median(body[claimed, 2]) / unproject.focal))[:, 0]
@@ -161,6 +183,7 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
             fresh = claimed & ~under
             under_colour[fresh] = colour[fresh[claimed]]
             under[claimed] = True
+            cloth_pixels[mask] = True
     greyscale = is_greyscale(image)
     for item in entries:
         rec = dict(item)
@@ -174,7 +197,7 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
                 gap = clearance(rec.get("prompt", name))
                 metres = float(np.median(body[limbs.leg > .5, 2])) / unproject.focal
                 shell, shell_report = gs.build(vertices, faces, joints, weights, limbs, mask, image,
-                                               lambda p: _project(p, meta), metres, gap)
+                                               lambda p: _project(p, meta), metres, gap, coats)
                 candidates = []
                 for side, p, nrm, uv, tri, j4, w4, texture in shell:
                     name_i = f"garment_{name}_{side}"
@@ -261,4 +284,4 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
         except (OSError, KeyError, ValueError, IndexError) as exc:
             rec.update(status="fallback_body", reason=str(exc))
         report.append(rec)
-    return parts, materials, report, (under, under_colour)
+    return parts, materials, report, (under, under_colour, cloth_pixels)

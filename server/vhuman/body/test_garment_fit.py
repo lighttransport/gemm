@@ -34,6 +34,15 @@ def tube(rx, rz, height, n=48, m=40, top=0.):
     return v, np.array(f)
 
 
+def ball(centre, radius, n=40):
+    """Closed sphere with outward faces."""
+    a, b = np.meshgrid(np.linspace(0, np.pi, n), np.linspace(0, 2 * np.pi, n, endpoint=False), indexing="ij")
+    v = np.stack([np.sin(a) * np.sin(b), np.cos(a), np.sin(a) * np.cos(b)], -1).reshape(-1, 3) * radius + centre
+    i, k = np.meshgrid(np.arange(n - 1), np.arange(n), indexing="ij")
+    p, q, r, s = i * n + k, (i + 1) * n + k, (i + 1) * n + (k + 1) % n, i * n + (k + 1) % n
+    return v, np.concatenate([np.stack([p, q, r], -1), np.stack([p, r, s], -1)]).reshape(-1, 3)
+
+
 class GarmentFitTest(unittest.TestCase):
     def setUp(self):
         self.body, self.faces = tube(.15, .10, 1.2)
@@ -270,6 +279,46 @@ class TrouserTest(unittest.TestCase):
         self.assertLess(gf.exposed(v, f, claimed, cloth, faces), .02)
         self.assertGreater(report["outline_covered"], .9)
         np.testing.assert_allclose(parts[0][6].sum(1), 1, atol=1e-6)
+
+    def test_trousers_end_under_the_coat(self):
+        coat = np.zeros((200, 60), bool)
+        coat[20:100, 10:30] = True
+        coat[20:140, 30:50] = True          # a hem that is lower on one side
+        coat[60:80, 15:20] = False          # a hole in the mask is still coat
+        left = gs.below_coat(coat, .0025)
+        self.assertFalse(left[70, 17])
+        self.assertFalse(left[94, 15])
+        self.assertTrue(left[100, 15])
+        self.assertFalse(left[100, 40])
+        self.assertTrue(left[:, 5].all())
+
+    def test_hidden_hands_are_skin_and_slits_are_cloth(self):
+        from .assemble import _clothed_colours
+        names = ["hips", "head", "l_hand", "r_hand"]
+        parts = [ball((0, 0, 0), .2), ball((0, .5, 0), .12), ball((.4, 0, 0), .06), ball((-.4, 0, 0), .06)]
+        v = np.concatenate([p[0] for p in parts])
+        f = np.concatenate([p[1] + sum(len(q[0]) for q in parts[:i]) for i, p in enumerate(parts)])
+        owner = np.repeat(np.arange(4), [len(p[0]) for p in parts])
+        j = np.zeros((len(v), 4), np.uint16)
+        j[:, 0] = owner
+        w = np.zeros((len(v), 4))
+        w[:, 0] = 1
+        pixels = _project(v, META)
+        image = np.zeros((600, 400, 4), np.uint8)
+        cloth = np.isfinite(gf.depth_layers(pixels, parts[0][1], (600, 400))[0])
+        for i, value in ((0, 60), (1, 200), (2, 180)):      # the right hand is not in the picture
+            shape = np.isfinite(gf.depth_layers(pixels, f[(owner[f] == i).all(1)], (600, 400))[0])
+            image[shape] = (value, value, value, 255)
+        under = (owner == 0) | (owner == 3), np.full((len(v), 3), 60.), cloth
+        colours, (visible, covered, _, darkest), report = _clothed_colours(
+            np.zeros((len(v), 3), np.float32), under, v, f, j, w, names, image, META, True)
+        self.assertEqual(report, {"left": "same hand", "right": "other hand"})
+        np.testing.assert_allclose(colours[owner == 3], 180, atol=1)
+        np.testing.assert_allclose(colours[owner == 0], 60, atol=1)
+        self.assertTrue(covered[(owner[f] == 0).all(1)].all())
+        self.assertFalse(covered[(owner[f] == 3).all(1)].any())
+        self.assertGreater(darkest[(owner[f] == 3).all(1)].min(), 60)
+        self.assertLess(visible.mean(), .8)
 
     def test_only_legged_garments_use_it(self):
         self.assertTrue(gs.is_legged("dark wool trousers"))
