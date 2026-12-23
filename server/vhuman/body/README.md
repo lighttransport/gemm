@@ -262,7 +262,8 @@ This writes two more files next to `avatar.glb`, which stays unchanged:
   as `FACIAL_*`). Bone positions are the avatar's own. It is bound in the body's neutral A-pose, with the feet on the
   ground. Animations in `avatar.glb` are converted too.
 - `metahuman_map.json`: which GNM joint drives each bone, with its rotation offset and share of limb twist, and the
-  MetaHuman control curves (`CTRL_expressions_*`) for each ARKit shape.
+  MetaHuman control curves (`CTRL_expressions_*`) for each ARKit shape. `combination_shapes` lists the `corr_*` morphs:
+  each one's weight is the product of the shapes named there, and Unreal does not compute it by itself.
 
 The face keeps its ARKit morph targets, and jaw, eye and tongue motion is baked into them, so curves alone animate it.
 To drive the `FACIAL_*` bones instead, use `--bones-only-face`; do not use both. The lower teeth and tongue hang off
@@ -273,7 +274,6 @@ Limits:
 - The rest pose is not MetaHuman's, so use an IK Retargeter (align the retarget pose first) rather than assigning
   MetaHuman animations directly.
 - Unreal does not move the twist bones by itself; without a twist setup they follow their limb.
-- After retargeting, soles sit about 1 to 3 cm below the floor. Raise the pelvis or use the retargeter's floor constraint.
 - MetaHuman's corrective helper bones, toes and RigLogic face (DNA) are not included. This is not a MetaHuman asset
   and cannot be opened in MetaHuman Creator.
 - GNM pose correctives are not exported, as in `avatar.glb`.
@@ -285,8 +285,19 @@ MetaHuman's IK rig on it, aligns the retarget pose and converts the given clips.
 When setting up a retargeter by hand, set the source and target root of the "Root Motion" step to `root`. MetaHuman's
 IK rig does not name a root bone, so Unreal picks the pelvis and gives the avatar the MetaHuman's hip height.
 
-Walk, run and idle clips on five avatars: legs within 1 degree of the source on average, arms within 7, spine within 5
-and fingers within 8.
+Automatic alignment also pitches the feet, because the avatar's ankles are not at MetaHuman's height, and lowers the
+body a little. The script turns the feet flat again in the retarget pose and puts the ankle back at its height.
+
+Walk, run and idle clips on five avatars: thighs within 1 degree of the source on average, shins 2, feet 5, arms 7,
+spine 5 and fingers 8. The lowest point of the soles stays within 1 cm of the floor in the idle and walk clips, up to
+1.7 cm above it in one walk, and at most 1 cm below it in the run.
+
+**Faces.** List `"faces"` pairs in the job (a face clip and the body clip recorded with it) to add the expression to the
+retargeted body clip as morph target curves, so one clip drives both meshes. MetaHuman's control curves are converted to
+ARKit weights by a bounded least-squares fit per frame, and the `corr_*` weights are filled in. On two expression loops
+and the face range-of-motion clip, the weights reproduce the controls that ARKit covers with 4 to 9% error. Controls
+without an ARKit counterpart are listed under `curves_without_shape` and are lost: sticky, thin or tightened lips,
+nostrils, pupils, neck, chin compression and lid pressing.
 
 ## Fit uploaded pose or motion
 

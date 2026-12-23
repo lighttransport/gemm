@@ -214,5 +214,45 @@ def _uint16(b, values):
     return len(b.doc["accessors"]) - 1
 
 
+class FaceCurveTest(unittest.TestCase):
+    """Face control curves to ARKit weights; the functions live in a script that otherwise needs Unreal."""
+
+    @classmethod
+    def setUpClass(cls):
+        import ast
+        from server.vhuman.body.metahuman_rig import ARKIT_CURVES
+        path = Path(__file__).resolve().parents[1] / "metahuman/ue_scripts/retarget_avatar.py"
+        tree = ast.parse(path.read_text())
+        tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("shape_weights", "resample")]
+        cls.ue = {}
+        exec(compile(tree, str(path), "exec"), cls.ue)
+        cls.shapes = {s: [c.lower() for c in v] for s, v in ARKIT_CURVES.items()}
+
+    def solve(self, targets):
+        return self.ue["shape_weights"](targets, self.shapes, dict.fromkeys(self.shapes, 0.))
+
+    def test_each_shape_alone_comes_back(self):
+        for name, curves in self.shapes.items():
+            w, left = self.solve(dict.fromkeys(curves, .6))
+            total = {}
+            for s, v in w.items():
+                for c in self.shapes[s]:
+                    total[c] = total.get(c, 0.) + v
+            for c in curves:
+                self.assertAlmostEqual(total[c], .6, delta=.01, msg=name)
+            self.assertLess(max(map(abs, left.values())), .01, name)
+
+    def test_weights_stay_in_range(self):
+        every = {c for v in self.shapes.values() for c in v}
+        w, _ = self.solve(dict.fromkeys(every, 1.))
+        self.assertTrue(all(0. <= v <= 1. for v in w.values()))
+
+    def test_no_expression_gives_no_weights(self):
+        self.assertEqual(set(self.solve({})[0].values()), {0.})
+
+    def test_resample(self):
+        self.assertEqual(self.ue["resample"]([0., 1.], [0., 2.], [-1., 0., .25, 1., 3.]), [0., 0., .5, 2., 2.])
+
+
 if __name__ == "__main__":
     unittest.main()

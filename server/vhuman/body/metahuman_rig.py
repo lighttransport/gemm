@@ -190,6 +190,7 @@ class Conversion:
         g = body or GNMBody(correctives=False)
         _, (R, P) = g.evaluator(np.arange(1))(np.asarray(identity, np.float64), np.zeros((1, CONTROL, 3)), np.zeros((1, 3)))
         self.model, self.identity = g, np.asarray(identity, np.float64)
+        self.combinations = {k["name"]: k["inputs"] for k in definition.get("correctives", [])}  # weight: their product
         self.names = [j["name"] for j in definition["joints"]]
         self.index = {n: i for i, n in enumerate(self.names)}
         self.bind = np.array([j["bind"] for j in definition["joints"]], np.float64)
@@ -705,6 +706,7 @@ def mapping(c: Conversion) -> dict:
     return {"format": "vhuman-metahuman-map", "version": 1,
             "units": "metres, +Y up, face +Z (glTF); Unreal's glTF importer converts to cm, Z up",
             "rest_pose": "neutral A-pose of the fitted body", "bones": bones, "arkit_to_metahuman_curves": ARKIT_CURVES,
+            "combination_shapes": c.combinations,
             "face": "Morph targets have ARKit names and include the jaw, eye and tongue motion. Drive either the "
                     "morph targets or the FACIAL_* bones, not both.",
             "not_included": ["corrective helper bones", "toe bones", "RigLogic face bones and DNA"]}
