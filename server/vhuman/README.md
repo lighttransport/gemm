@@ -263,6 +263,9 @@ portrait candidate using native face anatomy and analytic eyes. Both commands
 support manual `--observations`, artist `--roughness`/`--f0` priors, and optional
 `--depth-installation`. Use `rig --head HEAD_ID --reconstruction-run RUN_ID` to
 rebuild a candidate. Outputs live in `heads/HEAD_ID/reconstruction/RUN_ID/`.
+A new head from `portrait-reconstruct` also gets a copy of its rig in
+`heads/HEAD_ID/rig`, so `body`, motion and speech can use it directly;
+`rig-refine-portrait` never replaces the accepted rig.
 The rig viewer offers candidate selection, optional diffuse skin scattering,
 and a static RGB Gaussian overlay. New candidates rebuild contacts and source
 LODs; prior compact soft-deformer weights are not reused.

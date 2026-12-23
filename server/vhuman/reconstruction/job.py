@@ -10,6 +10,30 @@ from ..rig.job import DEFAULT_PYTHON, MIN_FREE_MIB
 from ..service import ROOT
 
 
+def publish_direct_rig(folder):
+    """Copy the rig of a portrait-built head to HEAD/rig, where body, motion and speech look for it.
+
+    Such a head has no accepted rig that its first reconstruction could displace; an existing
+    HEAD/rig is never touched. A copy, not a link, because later tools edit HEAD/rig in place.
+    """
+    folder = Path(folder)
+    target = folder/'rig'
+    run = json.loads((folder/'head.json').read_text()).get('reconstruction_run')
+    if target.exists() or not isinstance(run,str) or not run.isalnum():
+        return False
+    source = folder/'reconstruction'/run/'rig'
+    if not (source/'rig.glb').is_file():
+        return False
+    partial = folder/f'.rig-{uuid.uuid4().hex}.partial'
+    try:
+        shutil.copytree(source,partial)
+        partial.rename(target)
+    except BaseException:
+        shutil.rmtree(partial,ignore_errors=True)
+        raise
+    return True
+
+
 def reconstruction_job(service, request, progress, cancel, *, python=None, mock=False, direct=False):
     py = Path(python or DEFAULT_PYTHON)
     if not py.is_file():
@@ -102,6 +126,7 @@ def reconstruction_job(service, request, progress, cancel, *, python=None, mock=
                         source='synthetic portrait inputs (see input provenance)' if request.get('generated_input') else 'user portrait + statistical face model',
                         reconstruction_run=run_id)
             (folder/'head.json').write_text(json.dumps(meta,indent=2))
+            publish_direct_rig(folder)
             folder.replace(service.work/'heads'/hid)
             folder = service.work/'heads'/hid
         if cancel.is_set():

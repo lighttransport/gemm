@@ -369,6 +369,10 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
             raise ValueError("body image must be an existing local image")
     head_id = request.get("head_id")
     head = service.head_file(head_id, "head.json").parent
+    from ..reconstruction.job import publish_direct_rig
+    publish_direct_rig(head)  # portrait heads made before their rig was published on creation
+    if not (head / "rig/rig.glb").is_file():
+        raise ValueError(f"head {head_id} has no facial rig; build one with: rig --head {head_id}")
     for name in ("portrait.png", "rig/rig.glb", "rig/rig.json", "rig/features.json"):
         if "/" in name:
             service.rig_file(head_id, name.split("/", 1)[1])

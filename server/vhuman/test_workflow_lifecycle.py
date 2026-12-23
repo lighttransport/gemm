@@ -18,7 +18,7 @@ from PIL import Image
 
 from . import gpu, process
 from .rig.job import rig_job
-from .service import EyeService, ROOT
+from .service import EyeService, ROOT, ServiceError
 
 
 class WorkflowTests(unittest.TestCase):
@@ -195,6 +195,60 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(result['run_id'])
         self.assertEqual(commands[0][commands[0].index('--backend')+1],'cpu')
         self.assertEqual(commands[0][commands[0].index('--threads')+1],'2')
+
+    def _direct_portrait(self, *, rig=True, fail=None):
+        from .reconstruction.job import reconstruction_job
+        portrait=self.root/'portrait.png';portrait.write_bytes(b'photo')
+        def worker(command,*args,**kwargs):
+            folder=Path(command[command.index('--module')+2])
+            destination=folder/'reconstruction'/command[command.index('--run-id')+1]
+            destination.mkdir(parents=True);(destination/'manifest.json').write_text('{}')
+            if rig:
+                (destination/'rig/textures').mkdir(parents=True)
+                (destination/'rig/rig.glb').write_bytes(b'rig');(destination/'rig/textures/a.png').write_bytes(b'a')
+            return 0
+        with gpu.execution('cpu'),patch.object(process,'run',side_effect=worker), \
+                patch('shutil.copytree',side_effect=fail) if fail else patch.object(gpu,'gpu_status',return_value=None):
+            result=reconstruction_job(self.service,dict(portrait=str(portrait),threads=2,iterations=20),
+                                      lambda *_:None,threading.Event(),python=sys.executable,direct=True)
+        return self.service.work/'heads'/result['id'],result
+
+    def test_direct_portrait_publishes_an_independent_rig_copy(self):
+        head,result=self._direct_portrait()
+        candidate=head/'reconstruction'/result['run_id']/'rig'
+        self.assertEqual((head/'rig/textures/a.png').read_bytes(),b'a')
+        self.assertEqual(self.service.rig_file(head.name,'rig.glb'),head/'rig/rig.glb')
+        (head/'rig/rig.glb').write_bytes(b'edited')
+        self.assertEqual((candidate/'rig.glb').read_bytes(),b'rig')
+        from .reconstruction.job import publish_direct_rig
+        self.assertFalse(publish_direct_rig(head))
+        self.assertEqual((head/'rig/rig.glb').read_bytes(),b'edited')
+        self.assertFalse(list(head.glob('.rig-*')))
+
+    def test_direct_portrait_without_rig_or_with_failed_copy(self):
+        head,_=self._direct_portrait(rig=False)
+        self.assertFalse((head/'rig').exists())
+        before=set((self.service.work/'heads').iterdir())
+        with self.assertRaisesRegex(OSError,'disk full'):
+            self._direct_portrait(fail=OSError('disk full'))
+        self.assertEqual(set((self.service.work/'heads').iterdir()),before)
+
+    def test_body_publishes_rig_of_an_older_portrait_head_or_explains(self):
+        from .body import job
+        head,_=self._direct_portrait()
+        call=lambda: job.body_job(self.service,{'head_id':head.name},lambda *_:None,threading.Event(),mock=True)
+        shutil.rmtree(head/'rig')
+        with self.assertRaisesRegex(ServiceError,'no such file'):call()  # the stub has no other rig files
+        self.assertTrue((head/'rig/rig.glb').is_file())
+        bare,_=self._direct_portrait(rig=False)
+        with self.assertRaisesRegex(ValueError,'no facial rig'):
+            job.body_job(self.service,{'head_id':bare.name},lambda *_:None,threading.Event(),mock=True)
+
+    def test_refinement_keeps_the_accepted_rig(self):
+        from .reconstruction.job import publish_direct_rig
+        rig=self._head(False);before=sorted(p.name for p in rig.iterdir())
+        self.assertFalse(publish_direct_rig(rig.parent))
+        self.assertEqual(sorted(p.name for p in rig.iterdir()),before)
 
     def test_video_take_detects_changed_native_package_with_same_controls(self):
         rig=self._head(False)
