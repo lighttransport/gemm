@@ -1,7 +1,8 @@
 # Research: hair reconstruction from one image or several views
 
-Research date: 2026-12-19. Status: proposal only. Nothing in this document has
-been implemented or measured. Licenses were read from the repository LICENSE
+Research date: 2026-12-19, updated 2026-12-24. Status: mostly a proposal. The
+"Update" section says what exists, what was looked at, and which parts of the
+December 19 plan it replaces. Licenses were read from the repository LICENSE
 file or model card on that date. Cells marked "unverified" still need a check
 before use. Publisher GPU figures are not measurements on our AMD hardware.
 
@@ -12,7 +13,80 @@ Scope of phase 1:
 Hair BSDF estimation (Marschner/Chiang parameters), physics and rig coupling
 are deferred.
 
-## Recommendation
+## Update 2026-12-24
+
+### What exists in this repository
+
+| Part | State |
+|---|---|
+| `reconstruction/facial_hair.py` | Done: brows, stubble, moustache and beard as a separate texture layer |
+| `reconstruction/offline_assets.py` | Placeholder scalp hair: straight 8-point curves, 1.5-3.5 mm (short) or 12-32 mm long, rooted only where the photo shows scalp hair. Used by Cycles and, as cards, by the mobile export |
+| `reconstruction/hair_orient.py` | Done: 2D orientation maps, tested. Nothing uses them yet |
+| `agentic/hair_m0.py` | Bald-edit test. Finished for one of five subjects (mask IoU 0.99, bald PSNR 35 dB); its output folder is gone |
+| Body avatars (`body/assemble.py`) | No scalp hair at all. This is why they are bald |
+| Gaussian hair, strand tracing, hair export for rigged avatars | Not started |
+
+### Pixal3D already gives the shape of the hair
+
+`pixal3d_full.glb`, which every body run makes, was viewed from four sides for
+five historical portraits. This was by eye, with no metric:
+
+| Person | Hair in the mesh |
+|---|---|
+| Taft | Good: parting, hairline and a closed back |
+| McClelland | Good: swept volume over the ears, plausible back |
+| Unidentified officer | Good: side curls and hairline |
+| Coolidge | Shape usable; the side and back are black and the back has skin-coloured patches |
+| Harding | Shape usable; his white hair is textured as skin on top and dark behind |
+
+So the hair shape does not need generated views or a separate model first. The
+colour does need work. The head is only about 170 pixels tall in the body image,
+so a separate Pixal3D run on a head crop of the original photo should be sharper;
+that is untested.
+
+### New work since the first version
+
+Read at the source on 2026-12-24 unless marked otherwise.
+
+| Work | What it does | Availability |
+|---|---|---|
+| [LRM + LMM hairstyles](https://arxiv.org/abs/2608.13679) (2608.13679) | One image → mesh from an image-to-3D model → directions lifted onto the mesh → orientation field by diffusion on a graph → strands. **No hair training data.** About 20 min | No code found. Uses Tripo 3D and Nano Banana 2, both replaceable here |
+| [HairLRM](https://arxiv.org/abs/2606.15238) (2606.15238) | Same idea with a trained orientation autoencoder; about 15 min and 4 GB | No code found. Trained on 52K styles including DiffLocks |
+| [SAFE-Hair](https://arxiv.org/abs/2611.12037) (2611.12037) | One portrait → strands from a scalp-space field in about 4 s | No code found; only a benchmark is promised. Training data not named |
+| [HairFlow](https://arxiv.org/abs/2610.17348) (2610.17348) | Coarse mesh + multi-view sketches → strands (abstract only) | Not checked further |
+| [HairDeck](https://github.com/hyz317/HairDeck) (2610.40599) | One image → hair cards with spring bones, GLB | Code and weights Apache-2.0. Trained on [CHARM](https://huggingface.co/datasets/hyz317/CHARM) (GPL-3.0) and VRM characters; needs DINOv3 and SAM 3 (own licences). Made for stylized characters; realistic photos untested |
+| [HairCS](https://huggingface.co/datasets/HairCS2027/HairCS) (2609.16465) | Hair cards → strands; 50K strand styles | Dataset is CC BY-NC 4.0: opt-in only |
+| [Card extraction](https://arxiv.org/abs/2505.18805) (2505.18805) | Strands → few hair cards (abstract only) | No code found |
+
+Published scores are not comparable: DiffLocks gets a mask IoU of 0.85, 0.61
+and 0.57 in three of these papers, each on its own test set.
+
+**Correction:** HairGS is not permissive as a whole. Its README says the
+Gaussian-Splatting license applies to the combined project, "therefore
+**non-commercial**". Read it for ideas only.
+
+There is still no permissive strand dataset or strand prior.
+
+### Changed plan
+
+Start from the mesh, not from Gaussians. Each step gives a usable avatar.
+
+| Step | Work | Done when |
+|---|---|---|
+| **H1. Hair shell** | Cut the hair out of a Pixal3D mesh with a SAM 3 or face-parser hair mask, fit it to the GNM head along the camera rays (as `garment_fit.py` does), close it to the scalp, and bind it to `gnm_head`. Colour from the photo where seen, matched hair colour elsewhere | All five avatars have hair from every side; outline IoU against the photo's hair mask is at least 0.85; no scalp shows through; ears stay visible |
+| **H2. Strands** | Lift `hair_orient.py` directions onto the shell, spread them over the unseen surface and into the volume with the scalp as root, trace strands. This follows 2608.13679 with our own parts | Strands stay within the shell; orientation error against the photo is reported, and Chamfer distance against MetaHuman grooms (internal use only) |
+| **H3. Export** | Strands to USD `BasisCurves` and Unreal grooms; cards for glTF | Loads in Unreal on the MetaHuman-style rig |
+| **H4. Curls, braids, updos** | Needs a learned prior: in-house grooms, or opt-in non-commercial models | Later |
+
+This replaces M1 (Gaussian hair) as the next step. The bald edit (M0) is not
+needed for H1, because the GNM fit already gives the scalp; it can still help
+when long hair hides the head shape. Milestones M0b and M4 below still apply.
+
+Known limits of H1: a shell looks solid at the edges and hides no scalp between
+strands, the back is invented, and thin or receding hair (Harding, Taft) needs a
+soft hairline painted on the scalp. The beard stays a texture.
+
+## Recommendation (2026-12-19)
 
 Build our own pipeline in the style of UniHair. Do not run the UniHair
 checkout itself on the default path. It has four stages:
@@ -60,7 +134,7 @@ We reuse the ideas and none of those dependencies:
 The original UniHair checkout can run as an opt-in A/B reference, as MARCUS
 does for texture.
 
-## What the repository already has (checked 2026-12-19)
+## What the repository already has (checked 2026-12-19; newer table in the update)
 
 - `reconstruction/offline_assets.py` already places primitive hair strands. It
   takes the parsing hair class (label 17), picks roots by rasterizing the
@@ -81,7 +155,7 @@ does for texture.
 | Method | Input → output | License (declared) | Use |
 |---|---|---|---|
 | [UniHair](https://github.com/PAULYZHENG/UniHair) SIGGRAPH Asia 2024 | 1 image → Gaussians | MIT code; its dependencies are not all permissive | Design reference; opt-in A/B |
-| [HairGS](https://github.com/yimin-pan/hair-gs) 2025 | multiview → 3DGS → strands | MIT | Best permissive reference for turning Gaussians into strands (deliverable B). Check its rasterizer dependency |
+| [HairGS](https://github.com/yimin-pan/hair-gs) 2025 | multiview → 3DGS → strands | MIT parts, but non-commercial as a whole (see the update) | Read for how it turns Gaussians into strands |
 | [StrandHead](https://github.com/XiaokunSun/StrandHead) 2025 | text → strand head (SDS) | MIT | Ideas for strand-Gaussian rendering and losses |
 | [Perm](https://github.com/c-he/perm) ICLR 2025 | parametric strand model | MIT code; the weights are trained on USC-HairSalon, and Adobe-trained parts need a separate license | Retrain the architecture on our own grooms; released weights are opt-in |
 | [DiffLocks](https://github.com/Meshcapade/difflocks) CVPR 2025 | 1 image → about 100K strands | Custom license, non-commercial research only (model, data and code) | Opt-in quality ceiling for single-image strands |
