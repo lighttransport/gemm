@@ -15,7 +15,7 @@ from ..eye.glb import GLB
 from ..rig.gltf import RigGLB
 from ..service import ROOT
 from .assemble import _joint_entry, _similarity, is_greyscale, without_colour
-from .garments import _drop_colour, _fit_extents
+from .garments import _drop_colour
 from . import job
 
 
@@ -54,18 +54,6 @@ class BodyGeometryTest(unittest.TestCase):
         np.testing.assert_allclose(dense[ids], values)
         self.assertEqual(int(np.count_nonzero(dense)), 5)
 
-    def test_garment_fit_is_not_biased_by_waist_vertex_density(self):
-        y = np.linspace(-.5, .5, 200)
-        source = np.column_stack([np.linspace(-.3, .3, 200), y, np.zeros(200)])
-        source = np.concatenate([source, np.tile([0., .35, 0.], (100, 1))])
-        target = np.column_stack([np.linspace(-.3, .3, 200), y + .7, np.zeros(200)])
-        scale, src_center, target_center = _fit_extents(source, target)
-        fitted = (source - src_center) * scale + target_center
-        median_fit = (source - np.median(source, axis=0)) * scale + np.median(target, axis=0)
-        target_top = np.percentile(target[:, 1], 95)
-        self.assertLess(abs(np.percentile(fitted[:, 1], 95) - target_top),
-                        abs(np.percentile(median_fit[:, 1], 95) - target_top))
-
     def test_greyscale_photo_drops_only_invented_base_colour(self):
         photo = np.zeros((20, 20, 4), np.uint8)
         photo[..., :3] = (0, 200, 0)  # background colour must not count
@@ -86,6 +74,22 @@ class BodyGeometryTest(unittest.TestCase):
 
 
 class GarmentJobTest(unittest.TestCase):
+    def test_mask_gaps_close_but_hands_and_background_stay_out(self):
+        alpha = np.zeros((500, 300), bool)
+        alpha[50:450, 50:250] = True
+        mask = alpha.copy()
+        mask[200:212] = mask[300:312] = False   # belt, and a strip crossed by a hand
+        mask[380:440] = False                   # too wide to be a strap
+        mask[50:90, 100:104] = False            # open collar
+        alpha[50:120, 148:152] = mask[50:120, 148:152] = False   # background showing through
+        closed = job._close_gaps(mask, alpha, [[(140, 295), (170, 295), (170, 317), (140, 317)]])
+        self.assertTrue(closed[205, 60:240].all())
+        self.assertTrue(closed[305, 60:130].all())
+        self.assertFalse(closed[305, 145:165].any())
+        self.assertFalse(closed[390:430].any())
+        self.assertFalse(closed[50:88, 101].any())
+        self.assertFalse((closed & ~alpha).any())
+
     def test_distinct_garment_outputs_and_configured_assets(self):
         (ROOT / "tmp").mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ROOT / "tmp") as directory:

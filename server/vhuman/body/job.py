@@ -310,6 +310,42 @@ def _pixal(out: Path, image: Path, name: str, quality: str, mock: bool, cancel) 
         return baseline.run_pixal3d(image, target, out / (name + ".work"), quality, cancel)
 
 
+def _hand_polygons(out: Path) -> list:
+    """Outlines of both hands in the picture, from SAM 3D Body's 70 keypoints (21-41 right, 42-62 left)."""
+    path = out / "body_mhr.glb.json"
+    points = np.asarray(json.loads(path.read_text()).get("keypoints_2d", []) if path.is_file() else [], np.float64)
+    if points.ndim != 2 or len(points) != 70:
+        return []
+    hands = []
+    for hand in (points[21:42, :2], points[42:63, :2]):
+        centre = hand.mean(0)
+        angle = np.arange(0, 2 * np.pi, np.pi / 8)
+        # Extreme points in 16 directions, moved out a little for the flesh around the joints.
+        rays = np.stack([np.cos(angle), np.sin(angle)], 1)
+        hull = hand[np.argmax((hand - centre) @ rays.T, axis=0)]
+        hands.append([tuple(p) for p in hull + rays * .006 * np.ptp(points[:, 1])])
+    return hands
+
+
+def _close_gaps(mask: np.ndarray, alpha: np.ndarray, hands=()) -> np.ndarray:
+    """Close strips that belts, straps and folds leave in a garment mask; Pixal3D would turn them black.
+
+    Background and hands are never added."""
+    radius = max(int(.03 * mask.shape[0]), 1)
+
+    def grow(m):  # vertically: a strap has cloth above and below, an open collar does not
+        total = np.cumsum(np.insert(m, 0, 0, axis=0), axis=0, dtype=np.int32)
+        index = np.arange(len(m))
+        return total[np.minimum(index + radius + 1, len(m))] > total[np.maximum(index - radius, 0)]
+    # Pad so that the picture's border does not count as cloth.
+    padded = np.pad(mask, ((2 * radius, 2 * radius), (0, 0)))
+    closed = ~grow(~grow(padded))[2 * radius:-2 * radius]
+    blocked = Image.new("L", mask.shape[::-1])
+    for hand in hands:
+        ImageDraw.Draw(blocked).polygon(hand, fill=255)
+    return mask | (closed & alpha & (np.asarray(blocked) == 0))
+
+
 def _garments(out: Path, names: list[str], mock: bool, cancel, progress,
               sam3_model: Path = SAM3_MODEL, clip_bpe: Path = CLIP_BPE) -> list[dict]:
     if not names:
@@ -339,6 +375,8 @@ def _garments(out: Path, names: list[str], mock: bool, cancel, progress,
             # SAM 3 may return the left and right shoe as separate instances.
             paired = name.casefold().split()[-1] in PAIRED
             mask = (masks.any(0) if paired else masks[int(score.argmax())]) & alpha
+            if not paired:
+                mask = _close_gaps(mask, alpha, _hand_polygons(out))
             if int(mask.sum()) < source.shape[0] * source.shape[1] * .004:
                 raise ValueError("garment mask is too small")
             png = f"garment_{slug}_mask.png"

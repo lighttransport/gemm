@@ -15,8 +15,9 @@
    head surface is trimmed at the neck; the fitted facial neck blends toward
    the body surface.
 5. Optional SAM 3 masks isolate garments for separate Pixal3D meshes. Each
-   mesh is fitted to the MHR bind pose, inherits nearby skin weights, and is
-   rejected if registration is poor. The textured body remains usable.
+   mesh is shaped to the body (see [Garment fit](#garment-fit)), inherits nearby
+   skin weights, and is rejected if its outline does not match the picture. The
+   textured body remains usable.
 
 The [MHR native rig](https://github.com/facebookresearch/MHR) is the body
 template because [SAM 3D Body](https://github.com/facebookresearch/sam-3d-body)
@@ -103,6 +104,18 @@ MHR model):
 python3 -m server.vhuman.cli --mock body --head HEAD_ID --quality preview
 ```
 
+
+### Garment fit
+
+Pixal3D follows a garment's outline closely, but guesses its depth: coats lean back, trouser legs splay and open coats
+become thin sheets. `garment_fit.py` keeps the outline and takes the depth from the body. Each vertex is put on the
+camera ray of its pixel, between the front and back of the body plus clearance (22 mm for coats, 12 mm for other
+clothes, 8 mm for shoes). Sides are widened by up to 10 cm where the estimated body is wider than the clothes. Belts
+and straps that split a SAM 3 mask are filled before reconstruction; hands and background are not.
+
+`body_report.json` gives each garment's `outline_iou`; below 0.6 it stays painted on the body. Clothes follow the
+body's shape, so loose folds, coat tails and the unseen back are approximate, and an open coat leaves its back open
+too. It needs OpenCV and SciPy in the rig Python.
 
 ### Posture (`--posture`)
 
@@ -213,14 +226,14 @@ Without them the four rows above read 2.6, 5.9, 7.0 and 4.3 mm mean, and 8.1, 27
 to 1 mm worse. Exports bake the correctives at the bind pose; animated GLB/USD playback is plain linear skinning.
 Retrain with `python -m server.vhuman.body.gnm_correctives` (about 5 minutes on an RTX 5060 Ti).
 
-**Uneven vertices.** Almost half of GNM's vertices are in the head. Pixal3D colour and garment placement are therefore
+**Uneven vertices.** Almost half of GNM's vertices are in the head. Pixal3D colour is therefore
 sized from evenly spread surface points, not from raw vertices, which had put trouser colour on the back.
 
 **End-to-end run.** The `body` command ran on an RTX 5060 Ti (`low8`, standard quality) with a synthetic MetaHuman
 portrait: 2.3 mm mean fit, no neck gap, 0.905 silhouette overlap with the generated photo, and shirt, trousers and
 shoes accepted. It took 8.3 minutes without garment meshes; the three
-garments, rerun separately, took 8.7 minutes. Garments still show a strip of
-painted cloth at the waist, and bare feet can show through shoes. One subject only.
+garments, rerun separately, took 8.7 minutes. One subject only.
+This was before the current garment fit.
 
 Rebuild the stored maps with `python -m server.vhuman.body.gnm_head_link` and `gnm_runner.py --map` (neutral MHR input).
 

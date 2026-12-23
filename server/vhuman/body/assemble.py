@@ -508,7 +508,7 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     # Optional garments are registered in the photographed pose, then follow the body into the bind pose.
     from .garments import import_garments
     garment_parts, garment_mats, garment_report = import_garments(out, photo_vertices, faces, joints4, weights4,
-                                                                  rgba, meta, extent)
+                                                                  rgba, meta)
     if posture_report["applied"]:
         from .posture import repose
         before = np.stack([_state_matrix(s, bm.unit_to_m) for s in state_batch[0].astype(np.float64)])
