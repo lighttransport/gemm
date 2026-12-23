@@ -94,6 +94,13 @@ class GNMBodyModelTest(unittest.TestCase):
         w = plain.data["deformation_rig/skinning_weights"][g.joint_names.index("head")]
         self.assertLess(moved[w > .999].max(), 1e-6)
 
+    def test_surface_points_ignore_vertex_density(self):
+        from .assemble import _surface_points
+        v, f = self.g.data["template_vertex_positions"], self.g.data["triangles"]
+        dense, even = np.median(v[:, 1]), np.median(_surface_points(v, f)[:, 1])
+        self.assertGreater(dense - even, .1)     # head vertices drag the plain median up
+        self.assertLess(abs(even - .5 * (v[:, 1].min() + v[:, 1].max())), .15)
+
     def test_four_weights_keep_almost_everything(self):
         w = np.sort(self.g.data["deformation_rig/skinning_weights"], 0)
         self.assertLess(float((1 - w[-4:].sum(0)).max()), .03)

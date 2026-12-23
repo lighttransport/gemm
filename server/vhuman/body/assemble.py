@@ -104,12 +104,26 @@ def _png_material(image: np.ndarray, name: str) -> dict:
             "images": {0: png_bytes(image)}}
 
 
-def _mesh_texture(glb_path: Path | None, target: np.ndarray) -> tuple[np.ndarray, dict]:
+def _surface_points(vertices: np.ndarray, faces: np.ndarray, count: int = 40_000) -> np.ndarray:
+    """Points spread evenly over the surface, whatever the mesh density."""
+    a, b, c = vertices[faces[:, 0]], vertices[faces[:, 1]], vertices[faces[:, 2]]
+    area = np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    rng = np.random.default_rng(0)
+    tri = rng.choice(len(faces), count, p=area / area.sum())
+    u, v = rng.random((2, count, 1))
+    flip = u + v > 1
+    u, v = np.where(flip, 1 - u, u), np.where(flip, 1 - v, v)
+    return a[tri] + u * (b - a)[tri] + v * (c - a)[tri]
+
+
+def _mesh_texture(glb_path: Path | None, target: np.ndarray,
+                  extent: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
     """Nearest textured Pixal3D surface sample after silhouette-scale alignment.
 
     The generated front photograph is the visible-area anchor; these colours
     fill side and rear texels. A poor Pixal3D geometry fit is reported rather
-    than being treated as body shape or a second rig.
+    than being treated as body shape or a second rig. ``extent`` replaces the target
+    vertices for centring and scale, for bodies with very uneven vertex density.
     """
     fallback = np.tile(np.array([125, 119, 111], np.uint8), (len(target), 1))
     if glb_path is None or not glb_path.is_file():
@@ -142,13 +156,20 @@ def _mesh_texture(glb_path: Path | None, target: np.ndarray) -> tuple[np.ndarray
     if len(p) > 250_000:
         ids = np.linspace(0, len(p) - 1, 250_000).astype(np.int64)
         p, c = p[ids], c[ids]
-    p_center, t_center = np.median(p, axis=0), np.median(target, axis=0)
+    # Pixal3D textures have stray black texels at chart edges; the median of nearby samples drops them.
+    near = 1 if extent is None else 9
+    extent = target if extent is None else extent
+    p_center, t_center = np.median(p, axis=0), np.median(extent, axis=0)
     p_size = np.percentile(p, 97, axis=0) - np.percentile(p, 3, axis=0)
-    t_size = np.percentile(target, 97, axis=0) - np.percentile(target, 3, axis=0)
+    t_size = np.percentile(extent, 97, axis=0) - np.percentile(extent, 3, axis=0)
     scale = float(np.median(t_size[:2] / np.maximum(p_size[:2], 1e-6)))
     aligned = (p - p_center) * scale + t_center
-    distance, ids = cKDTree(aligned).query(target, workers=-1)
-    return c[ids], {"source": "pixal3d", "median_distance_m": round(float(np.median(distance)), 4),
+    distance, ids = cKDTree(aligned).query(target, k=near, workers=-1)
+    if near > 1:
+        distance, colors = distance[:, 0], np.median(c[ids], axis=1).astype(np.uint8)
+    else:
+        colors = c[ids]
+    return colors, {"source": "pixal3d", "median_distance_m": round(float(np.median(distance)), 4),
                     "scale": round(scale, 4)}
 
 
@@ -437,7 +458,9 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
         shutil.copyfile(face_dir / item, out / item)
     rgba = np.asarray(Image.open(out / "body_image.png").convert("RGBA"))
     pixal_glb = out / "pixal3d_full.glb"
-    colors, pixal_report = _mesh_texture(pixal_glb if pixal_glb.is_file() else None, vertices)
+    # Half of GNM's vertices are in the head, so its vertex medians sit far above the body's middle.
+    extent = _surface_points(vertices, faces) if bm.name == "gnm" else None
+    colors, pixal_report = _mesh_texture(pixal_glb if pixal_glb.is_file() else None, vertices, extent)
     body_part, tex, bake_report = _atlas_body(vertices, faces, joints4, weights4, rgba, meta, colors, res, neck_y,
                                              None if link is None else ~link[0].removed)
     Image.fromarray(tex).save(out / "body_basecolor.png")
@@ -450,7 +473,7 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     # Optional garments are registered against this exact MHR bind pose.
     from .garments import import_garments
     garment_parts, garment_mats, garment_report = import_garments(out, vertices, faces, joints4, weights4,
-                                                                  rgba, meta)
+                                                                  rgba, meta, extent)
     parts.extend(garment_parts)
     materials.update(garment_mats)
     info = {"rig_name": "avatar.json"}

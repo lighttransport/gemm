@@ -176,6 +176,15 @@ Without them the four rows above read 2.6, 5.9, 7.0 and 4.3 mm mean, and 8.1, 27
 to 1 mm worse. Exports bake the correctives at the bind pose; animated GLB/USD playback is plain linear skinning.
 Retrain with `python -m server.vhuman.body.gnm_correctives` (about 5 minutes on an RTX 5060 Ti).
 
+**Uneven vertices.** Almost half of GNM's vertices are in the head. Pixal3D colour and garment placement are therefore
+sized from evenly spread surface points, not from raw vertices, which had put trouser colour on the back.
+
+**End-to-end run.** The `body` command ran on an RTX 5060 Ti (`low8`, standard quality) with a synthetic MetaHuman
+portrait: 2.3 mm mean fit, no neck gap, 0.905 silhouette overlap with the generated photo, and shirt, trousers and
+shoes accepted. It took 8.3 minutes without garment meshes; the three
+garments, rerun separately, took 8.7 minutes. Garments still show a strip of
+painted cloth at the waist, and bare feet can show through shoes. One subject only.
+
 Rebuild the stored maps with `python -m server.vhuman.body.gnm_head_link` and `gnm_runner.py --map` (neutral MHR input).
 
 ## Fit uploaded pose or motion

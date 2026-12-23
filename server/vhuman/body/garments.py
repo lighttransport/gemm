@@ -57,7 +57,9 @@ def _source_parts(glb_path: Path):
 
 def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
                     joints: np.ndarray, weights: np.ndarray,
-                    image: np.ndarray, meta: dict):
+                    image: np.ndarray, meta: dict, extent: np.ndarray | None = None):
+    """``extent``: evenly spread surface points that replace the body vertices when
+    sizing a garment, for bodies whose vertex density varies strongly."""
     from scipy.spatial import cKDTree
     manifest = out / "garments.json"
     if not manifest.is_file():
@@ -83,6 +85,13 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
             if len(body_ids) < 30:
                 raise ValueError("garment mask does not overlap the MHR body")
             target = vertices[body_ids]
+            if extent is not None:
+                px = np.rint(_project(extent, meta)[:, :2]).astype(int)
+                seen = ((px >= 0) & (px < [image.shape[1], image.shape[0]])).all(1)
+                px = np.clip(px, 0, [image.shape[1] - 1, image.shape[0] - 1])
+                target = extent[seen & mask[px[:, 1], px[:, 0]]]
+                if len(target) < 30:
+                    raise ValueError("garment mask does not overlap the body surface")
             source = list(_source_parts(out / rec["glb"]))
             if not source:
                 raise ValueError("Pixal3D garment has no textured mesh")
