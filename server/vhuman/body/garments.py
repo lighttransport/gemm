@@ -14,7 +14,11 @@ from ..rig.build import ExportPart
 from ..rig.common import vertex_normals
 from .assemble import FLIP_CAMERA, FLIP_PIXAL, _project, is_greyscale, without_colour
 from . import garment_back as gb
-from .garment_fit import FOOTWEAR, bridges, clear_body, clearance, depth_layers, fit, weld, welded_normals
+from . import garment_shell as gs
+from .garment_fit import (FOOTWEAR, OUTER, bridges, clear_body, clearance, closed_patch, depth_layers, exposed, fit,
+                          share_legs, weld, welded_normals)
+
+MAX_EXPOSED = .25
 
 
 class _Unproject:
@@ -89,7 +93,12 @@ def _face_luminance(source, owner, tris_count):
     return out
 
 
-def _new_back(source, tris, owner, keep, layout, mask, image, unproject, top: bool):
+def _cloth_material(name, texture):
+    return {"gltf": {"name": name, "doubleSided": True, "pbrMetallicRoughness": {
+        "baseColorTexture": {"index": 0}, "metallicFactor": 0., "roughnessFactor": .9}}, "images": {0: gb.png(texture)}}
+
+
+def _new_back(source, tris, owner, keep, layout, mask, image, unproject, top: bool, shoulders=None):
     """((positions, faces, uv, texture) or None, kept faces, report); see garment_back.py."""
     side = layout["side"][tris].mean(1)
     copied, uneven = gb.judge(layout["own"], tris, _face_luminance(source, owner, len(tris)), mask.shape)
@@ -98,6 +107,8 @@ def _new_back(source, tris, owner, keep, layout, mask, image, unproject, top: bo
     def covered(faces):
         return np.isfinite(depth_layers(flat, faces, mask.shape)[0]) if len(faces) else np.zeros_like(mask)
     cover = gb.region(covered(tris[keep]), layout["on_body"], top)
+    if top and shoulders is not None:
+        cover = gb.raise_collar(cover, shoulders, layout["metres"])
     hole = 1 - (cover & covered(tris[keep & (side > .5)])).sum() / max(cover.sum(), 1)
     report = {"back_copied": round(copied, 2), "back_uneven": round(uneven, 2), "back_hole": round(float(hole), 2)}
     if copied < gb.MAX_COPIED and uneven < gb.MAX_UNEVEN and hole < gb.MAX_HOLE:
@@ -112,18 +123,44 @@ def _new_back(source, tris, owner, keep, layout, mask, image, unproject, top: bo
 
 def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
                     joints: np.ndarray, weights: np.ndarray,
-                    image: np.ndarray, meta: dict):
-    """Garment parts shaped to the body; see garment_fit.py. ``image`` is the picture ``meta`` describes."""
+                    image: np.ndarray, meta: dict, names=None):
+    """Garment parts shaped to the body; see garment_fit.py. ``image`` is the picture ``meta`` describes.
+
+    ``names`` are the joint names, which tell arms from legs. Returns parts, materials, the report and
+    (body vertices under cloth, their cloth colours)."""
     from scipy.spatial import cKDTree
     manifest = out / "garments.json"
     if not manifest.is_file():
-        return [], {}, []
+        return [], {}, [], None
     entries = json.loads(manifest.read_text())
     body = _project(vertices, meta)
     unproject = _Unproject(meta)
     body_normals = vertex_normals(vertices, faces)
     tree = cKDTree(vertices)
     parts, materials, report = [], {}, []
+    limbs = gs.Limbs.from_names(names, joints, weights) if names is not None else None
+    under, under_colour = np.zeros(len(vertices), bool), np.zeros((len(vertices), 3))
+
+    def finish(rec, candidates, mask, gap, follow, footwear):
+        """Check the garment from all sides and note the cloth colour of the body below it."""
+        used = [np.unique(p.tris) for p in candidates]
+        cloth = np.concatenate([p.positions for p in candidates]).astype(np.float64)
+        offsets = np.cumsum([0] + [len(p.positions) for p in candidates])
+        cloth_faces = np.concatenate([p.tris + o for p, o in zip(candidates, offsets)])
+        covered = np.zeros(len(vertices), bool)
+        covered[np.concatenate([n[u] for n, u in zip(follow, used)])] = True
+        claimed = closed_patch(vertices, faces, covered)
+        rec["exposed"] = round(exposed(vertices, faces, claimed, cloth, cloth_faces), 3)
+        if rec["exposed"] > MAX_EXPOSED:
+            raise ValueError(f"garment leaves {rec['exposed']:.0%} of the body below it bare")
+        if not footwear:
+            low, high = body[claimed, 1].min(), body[claimed, 1].max()
+            box = (0, int(max(low, 0)), 1, int(min(high, mask.shape[0] - 1)) + 2)
+            line = gb.cloth_texture(image, mask, box, 1 / (np.median(body[claimed, 2]) / unproject.focal))[:, 0]
+            colour = line[np.clip(np.rint(body[claimed, 1]).astype(int) - box[1], 0, len(line) - 1)]
+            fresh = claimed & ~under
+            under_colour[fresh] = colour[fresh[claimed]]
+            under[claimed] = True
     greyscale = is_greyscale(image)
     for item in entries:
         rec = dict(item)
@@ -132,6 +169,24 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
             if rec.get("status") != "reconstructed":
                 raise ValueError(rec.get("reason", "no garment reconstruction"))
             mask = np.asarray(Image.open(out / rec["mask"]).convert("L")) > 127
+            words = rec.get("prompt", name).casefold().split()
+            if limbs is not None and gs.is_legged(rec.get("prompt", name)):
+                gap = clearance(rec.get("prompt", name))
+                metres = float(np.median(body[limbs.leg > .5, 2])) / unproject.focal
+                shell, shell_report = gs.build(vertices, faces, joints, weights, limbs, mask, image,
+                                               lambda p: _project(p, meta), metres, gap)
+                candidates = []
+                for side, p, nrm, uv, tri, j4, w4, texture in shell:
+                    name_i = f"garment_{name}_{side}"
+                    materials[name_i] = _cloth_material(name_i, without_colour(texture) if greyscale else texture)
+                    candidates.append(ExportPart(name_i, name_i, p.astype(np.float32), nrm.astype(np.float32),
+                                                 uv.astype(np.float32), None, tri.astype(np.int32),
+                                                 j4.astype(np.uint16), w4.astype(np.float32)))
+                finish(rec, candidates, mask, gap, [tree.query(p.positions)[1] for p in candidates], False)
+                parts.extend(candidates)
+                rec.update(status="accepted", vertices=sum(len(p.positions) for p in candidates), **shell_report)
+                report.append(rec)
+                continue
             source = list(_source_parts(out / rec["glb"]))
             if not source:
                 raise ValueError("Pixal3D garment has no textured mesh")
@@ -139,14 +194,18 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
             starts = np.cumsum([0] + [len(p[0]) for p in source])
             tris = np.concatenate([p[3] + o for p, o in zip(source, starts)])
             gap = clearance(rec.get("prompt", name))
-            placed, keep, layout, fit_report = fit(points, tris, mask, body, faces, gap, unproject)
+            word = words[-1]
+            hangs = limbs is not None and word in OUTER
+            trunk = (limbs.arm[faces] + limbs.head[faces] < .3).all(1) if hangs else None
+            placed, keep, layout, fit_report = fit(points, tris, mask, body, faces, gap, unproject, trunk)
             group = weld(points)
             owner = np.searchsorted(starts, tris[:, 0], side="right") - 1
             back = None
-            word = rec.get("prompt", name).casefold().split()[-1]
             if word not in FOOTWEAR:
+                shoulders = None if limbs is None else np.isfinite(
+                    depth_layers(body, faces[(limbs.head[faces] < .5).all(1)], mask.shape)[0])
                 back, keep, back_report = _new_back(source, tris, owner, keep, layout, mask, image, unproject,
-                                                    word in gb.TOPS)
+                                                    word in gb.TOPS, shoulders)
                 fit_report.update(back_report)
             kept = np.flatnonzero(keep)
             keep[kept[~gb.main_pieces(tris[kept], group)]] = False
@@ -155,13 +214,24 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
             placed = gb.smooth_rim(placed, tris[keep], group, 12)
             placed, near = clear_body(placed, tris, group, vertices, body_normals, tree, gap)
             kept = np.flatnonzero(keep)
-            keep[kept[bridges(near, tris[kept], placed, vertices, faces)]] = False
+
+            def torn(follow, corners, positions):
+                """Cloth between limbs; a hanging coat may span the legs."""
+                cut = bridges(follow, corners, positions, vertices, faces)
+                return cut & ~(limbs.leg[follow][corners] > .5).all(1) if hangs else cut
+
+            def follow_body(follow, positions):
+                if hangs:
+                    return share_legs(positions, vertices, follow, limbs.left_leg, limbs.right_leg, joints, weights)
+                return joints[follow], weights[follow]
+            keep[kept[torn(near, tris[kept], placed)]] = False
             fit_report["faces_cut_between_limbs"] = int(len(kept) - keep.sum())
             kept = np.flatnonzero(keep)
             keep[kept[~gb.main_pieces(tris[kept], group, .002)]] = False
             placed = gb.smooth_rim(placed, tris[keep], group, 4)
             normals = welded_normals(placed, tris, group)
-            candidates = []
+            candidates, follow = [], []
+            j4, w4 = follow_body(near, placed)
             for si, (p, _, uv, tri, mat, images) in enumerate(source):
                 part = slice(starts[si], starts[si + 1])
                 name_i = mat_i = f"garment_{name}_{si}"
@@ -169,25 +239,26 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
                 materials[mat_i] = {"gltf": mat, "images": _drop_colour(mat, images) if greyscale else images}
                 candidates.append(ExportPart(name_i, mat_i, placed[part].astype(np.float32),
                                               normals[part].astype(np.float32), uv, None, tri[keep[owner == si]],
-                                              joints[near[part]].astype(np.uint16),
-                                              weights[near[part]].astype(np.float32)))
+                                              j4[part].astype(np.uint16), w4[part].astype(np.float32)))
+                follow.append(near[part])
             if back is not None:
                 panel, panel_tris, uv, texture = back
                 panel, near = clear_body(panel, panel_tris, np.arange(len(panel)), vertices, body_normals, tree, gap)
-                panel_tris = panel_tris[~bridges(near, panel_tris, panel, vertices, faces)]
+                panel_tris = panel_tris[~torn(near, panel_tris, panel)]
+                j4, w4 = follow_body(near, panel)
                 name_i = f"garment_{name}_back"
-                materials[name_i] = {"gltf": {"name": name_i, "doubleSided": True, "pbrMetallicRoughness": {
-                    "baseColorTexture": {"index": 0}, "metallicFactor": 0., "roughnessFactor": .9}},
-                    "images": {0: gb.png(without_colour(texture) if greyscale else texture)}}
+                materials[name_i] = _cloth_material(name_i, without_colour(texture) if greyscale else texture)
                 candidates.append(ExportPart(
                     name_i, name_i, panel.astype(np.float32),
                     welded_normals(panel, panel_tris, np.arange(len(panel))).astype(np.float32),
                     uv.astype(np.float32), None, panel_tris.astype(np.int32),
-                    joints[near].astype(np.uint16), weights[near].astype(np.float32)))
+                    j4.astype(np.uint16), w4.astype(np.float32)))
+                follow.append(near)
+            finish(rec, candidates, mask, gap, follow, word in FOOTWEAR)
             parts.extend(candidates)
             rec.update(status="accepted", vertices=sum(len(p.positions) for p in candidates),
                        **fit_report)
         except (OSError, KeyError, ValueError, IndexError) as exc:
             rec.update(status="fallback_body", reason=str(exc))
         report.append(rec)
-    return parts, materials, report
+    return parts, materials, report, (under, under_colour)

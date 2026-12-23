@@ -496,6 +496,13 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     if greyscale:  # Pixal3D invents hues for a black-and-white photo
         colors = without_colour(colors)
         pixal_report["greyscale_photo"] = True
+    # Optional garments are registered in the photographed pose, then follow the body into the bind pose.
+    from .garments import import_garments
+    garment_parts, garment_mats, garment_report, under = import_garments(out, photo_vertices, faces, joints4, weights4,
+                                                                         rgba, meta, list(rig["names"]))
+    if under is not None:  # slits in the cloth show its own colour
+        colors = np.where(under[0][:, None], without_colour(under[1][None].astype(np.uint8))[0] if greyscale else under[1],
+                          colors)
     body_part, tex, bake_report = _atlas_body(vertices, faces, joints4, weights4, rgba, meta, colors, res, neck_y,
                                              None if link is None else ~link[0].removed, photo_vertices)
     Image.fromarray(tex).save(out / "body_basecolor.png")
@@ -505,10 +512,6 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
                                    [j["name"] for j in face_joints], head_index))
     materials = {"body": _png_material(tex, "body")} | face_mats
     parts = [body_part] + face_parts
-    # Optional garments are registered in the photographed pose, then follow the body into the bind pose.
-    from .garments import import_garments
-    garment_parts, garment_mats, garment_report = import_garments(out, photo_vertices, faces, joints4, weights4,
-                                                                  rgba, meta)
     if posture_report["applied"]:
         from .posture import repose
         before = np.stack([_state_matrix(s, bm.unit_to_m) for s in state_batch[0].astype(np.float64)])

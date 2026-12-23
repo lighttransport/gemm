@@ -113,19 +113,28 @@ camera ray of its pixel, between the front and back of the body plus clearance (
 clothes, 8 mm for shoes). Sides are widened by up to 10 cm where the estimated body is wider than the clothes. Belts
 and straps that split a SAM 3 mask are filled before reconstruction; hands and background are not.
 
-`body_report.json` gives each garment's `outline_iou`; below 0.6 it stays painted on the body. Clothes follow the
-body's shape, so loose folds, coat tails and the unseen back are approximate. It needs OpenCV and SciPy in the rig
+Trousers and shorts are not taken from Pixal3D: where the legs overlap in the photo it joins them with a sheet of
+cloth. `garment_shell.py` moves the body's own legs outward to the outline in the photo instead, up to 5 cm, and colours
+them from the photo in front and with plain cloth behind. A hem that ends within 12 cm of the ankle reaches the shoe.
+
+Coats and jackets hang: their back falls from the shoulders and the seat instead of following the small of the back and
+each leg, and below the hips the cloth follows both legs, weighted by how near each one is.
+
+`body_report.json` gives each garment's `outline_iou` (`outline_covered` for trousers); below 0.6 it stays painted on the
+body. `exposed` is the share of the body under the garment, seen from all sides, with no cloth in front of it; above
+0.25 the garment is rejected too. Loose folds, coat tails and the unseen back are approximate. It needs OpenCV and SciPy in the rig
 Python.
 
 A photo from the front does not show the back, and Pixal3D often repeats the front there, lapels and buttons included,
 or leaves it open. `garment_back.py` replaces such a back with plain cloth over the body's back, in the garment's own
 colour. It does so when at least 15% of the back repeats the front (`back_copied`), its brightness is very uneven
-(`back_uneven` 0.5 or more), or at least 12% of it is missing (`back_hole`). `back` says which one was used:
+(`back_uneven` 0.45 or more), or at least 12% of it is missing (`back_hole`). `back` says which one was used:
 `pixal3d` or `plain cloth`. Seams, vents and folds of the real back are not guessed. Faces outside the garment's mask
 are dropped and open edges, such as collars, are smoothed.
 
-Pixal3D joins sleeves to the side of a coat, and trouser legs to each other, wherever they touch in the photo. Such
-faces are cut (`faces_cut_between_limbs`), so that raising an arm does not stretch cloth. The painted body shows there.
+Pixal3D joins sleeves to the side of a coat wherever they touch in the photo. Such faces are cut
+(`faces_cut_between_limbs`), so that raising an arm does not stretch cloth. The body shows there, painted in the
+garment's colour.
 
 ### Posture (`--posture`)
 

@@ -11,6 +11,7 @@ except ImportError as exc:
 
 from . import garment_back as gb
 from . import garment_fit as gf
+from . import garment_shell as gs
 from .assemble import _project
 from .garments import _Unproject
 
@@ -167,6 +168,113 @@ class GarmentBackTest(unittest.TestCase):
         keep = gb.main_pieces(faces, np.arange(403))
         self.assertTrue(keep[:-1].all())
         self.assertFalse(keep[-1])
+
+
+class HangingClothTest(unittest.TestCase):
+    def test_cloth_hangs_straight_below_what_sticks_out(self):
+        back = np.full((400, 200), np.nan)
+        back[50:350, 60:140] = 5.1
+        back[100:140, 60:140] = 5.2
+        out = gf.hang(back, .0025)
+        self.assertGreater(out[250, 100], 5.15)      # 11 cm of drop at a slope of .12 loses 3 cm
+        self.assertLess(out[340, 100], out[200, 100])
+        self.assertTrue((out[160:340, 70:130] >= back[160:340, 70:130]).all())
+
+    def test_cloth_between_the_legs_follows_both(self):
+        y = np.linspace(-.5, .5, 30)
+        legs = np.concatenate([np.column_stack([np.full(30, x), y, np.zeros(30)]) for x in (-.1, .1)])
+        left = np.repeat([1., 0.], 30)
+        joints = np.repeat([[1, 0, 0, 0], [2, 0, 0, 0]], 30, axis=0)
+        weights = np.tile([1., 0, 0, 0], (60, 1))
+        points = np.array([[-.12, 0, 0], [0, 0, 0], [.12, 0, 0]])
+        near = np.array([14, 14, 44])
+        j, w = gf.share_legs(points, legs, near, left, 1 - left, joints, weights)
+        share = lambda i, joint: w[i][j[i] == joint].sum()
+        self.assertGreater(share(0, 1), .95)
+        self.assertAlmostEqual(share(1, 1), .5, delta=.02)
+        self.assertGreater(share(2, 2), .95)
+        np.testing.assert_allclose(w.sum(1), 1)
+
+    def test_exposed_body_is_measured(self):
+        body, faces = tube(.15, .10, 1.2)
+        shirt, shirt_faces = tube(.17, .12, 1.2)
+        claimed = np.abs(body[:, 1]) < .4
+        centre = shirt[shirt_faces].mean(1)
+        self.assertLess(gf.exposed(body, faces, claimed, shirt, shirt_faces), .05)
+        half = gf.exposed(body, faces, claimed, shirt, shirt_faces[centre[:, 2] > 0])
+        self.assertAlmostEqual(half, .5, delta=.12)
+
+    def test_closed_patch_fills_slits_but_not_the_rest(self):
+        body, faces = tube(.15, .10, 1.2)
+        y = body[:, 1]
+        covered = (np.abs(y) < .3) & (np.abs(y) > .025)
+        patch = gf.closed_patch(body, faces, covered)
+        self.assertTrue(patch[np.abs(y) < .3].all())
+        self.assertFalse(patch[np.abs(y) > .38].any())
+
+    def test_collar_covers_shoulders_only(self):
+        cover = np.zeros((300, 200), bool)
+        cover[100:250, 40:160] = True
+        shoulders = np.zeros_like(cover)
+        shoulders[80:290, 50:150] = True
+        out = gb.raise_collar(cover, shoulders, .0025)
+        self.assertTrue(out[80:100, 50:150].all())
+        self.assertFalse(out[:80].any())
+        self.assertFalse(out[250:].any())
+
+
+class TrouserTest(unittest.TestCase):
+    NAMES = ["hips", "left_leg", "right_leg", "left_foot", "right_foot", "head"]
+
+    def body(self):
+        """Two legs, one 25 cm in front of the other, on small feet."""
+        parts, faces, joints = [], [], []
+        for x, z, j in ((-.07, .125, 1), (.07, -.125, 2)):
+            v, f = tube(.06, .06, 1.0, 32, 60)
+            v, f = v[:-2], f[(f < len(v) - 2).all(1)]        # open ends
+            faces.append(f + sum(map(len, parts)))
+            joints.append(np.where(v[:, 1] < -.44, j + 2, np.where(v[:, 1] > .42, 0, j)))
+            parts.append(v + [x, 0, z])
+        joints = np.concatenate(joints)
+        return (np.concatenate(parts), np.concatenate(faces),
+                np.column_stack([joints, np.zeros((len(joints), 3), int)]), np.tile([1., 0, 0, 0], (len(joints), 1)))
+
+    def test_joint_names_of_all_body_models(self):
+        cases = {"gnm_left_leg": "left_leg", "gnm_right_knee_twist_1": "right_leg", "gnm_left_foot": "foot",
+                 "mhr_l_upleg": "left_leg", "mhr_r_lowleg_twist1_proc": "right_leg", "mhr_l_ball": "foot",
+                 "mhr_r_uparm": "arm", "mhr_l_index1": "arm", "LeftShin": "left_leg", "RightForeArm": "arm",
+                 "RightToeBase": "foot", "gnm_hips": "hips", "mhr_c_neck": "head"}
+        names = list(cases)
+        joints = np.column_stack([np.arange(len(names)), np.zeros((len(names), 3), int)])
+        limbs = gs.Limbs.from_names(names, joints, np.tile([1., 0, 0, 0], (len(names), 1)))
+        for i, (name, want) in enumerate(cases.items()):
+            got = {k for k in ("left_leg", "right_leg", "foot", "arm", "hips", "head") if getattr(limbs, k)[i] > .5}
+            self.assertEqual(got, {want}, name)
+
+    def test_legs_stay_apart_and_closed(self):
+        v, f, j, w = self.body()
+        project = lambda p: _project(p, META)
+        mask = np.isfinite(gf.depth_layers(project(v), f, (600, 400))[0])
+        mask[:, 226:232] = False        # something in front, such as a sword, cuts the cloth in two
+        image = np.full((600, 400, 4), 120, np.uint8)
+        parts, report = gs.build(v, f, j, w, gs.Limbs.from_names(self.NAMES, j, w), mask, image, project, .0025, .012)
+        cloth = np.concatenate([p[1] for p in parts])
+        faces = np.concatenate([p[4] + i * len(parts[0][1]) for i, p in enumerate(parts)])
+        used = cloth[np.unique(faces)]
+        # Every point lies close to one of the legs: no sheet joins them.
+        reach = np.minimum(*(np.hypot(used[:, 0] - x, used[:, 2] - z) for x, z in ((-.07, .125), (.07, -.125))))
+        self.assertLess(reach.max(), .06 + .012 + gs.MAX_LOOSE + .01)
+        self.assertGreater(reach.min(), .055)
+        self.assertLess(used[:, 1].min(), -.40)
+        claimed = (np.abs(v[:, 1]) < .35)
+        self.assertLess(gf.exposed(v, f, claimed, cloth, faces), .02)
+        self.assertGreater(report["outline_covered"], .9)
+        np.testing.assert_allclose(parts[0][6].sum(1), 1, atol=1e-6)
+
+    def test_only_legged_garments_use_it(self):
+        self.assertTrue(gs.is_legged("dark wool trousers"))
+        self.assertFalse(gs.is_legged("skirt"))
+        self.assertFalse(gs.is_legged(""))
 
 
 if __name__ == "__main__":

@@ -352,6 +352,7 @@ def _garments(out: Path, names: list[str], mock: bool, cancel, progress,
     if not names:
         (out / "garments.json").write_text("[]")
         return []
+    from .garment_shell import is_legged
     source = np.asarray(Image.open(out / "body_image.png").convert("RGBA"))
     use_cuda = gpu.gpu_status() is not None and not mock
     sam3_model = Path(sam3_model)
@@ -386,10 +387,14 @@ def _garments(out: Path, names: list[str], mock: bool, cancel, progress,
             crop[..., 3] = np.where(mask, source[..., 3], 0)
             crop_path = out / f"garment_{slug}_input.png"
             Image.fromarray(crop).save(crop_path)
+            record.update(status="reconstructed", mask=png, pixels=int(mask.sum()))
+            if is_legged(name):  # shaped from the body's legs, see garment_shell.py
+                entries.append(record)
+                continue
             glb = f"garment_{slug}.glb"
             progress(slot_start + .08 / len(names), f"Pixal3D {name}")
             _pixal(out, crop_path, glb, "preview", False, cancel)
-            record.update(status="reconstructed", mask=png, glb=glb, pixels=int(mask.sum()))
+            record["glb"] = glb
         except gpu.Cancelled:
             raise
         except (OSError, RuntimeError, ValueError) as exc:

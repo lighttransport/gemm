@@ -131,11 +131,29 @@ def _average(values, faces, group, rounds):
     return x[group]
 
 
-def fit(points, faces, mask, body_points, body_faces, gap, unproject):
+def hang(back, metres, slope=.12, across=.24):
+    """Depth of cloth that hangs from whatever sticks out above it instead of following every hollow.
+
+    ``back`` grows away from the wearer; NaN where there is no body. ``slope`` is how fast the cloth may
+    fall back towards the body and ``across`` the width of the hollows it spans sideways, in metres."""
+    from scipy.ndimage import gaussian_filter, grey_closing
+    known = np.isfinite(back)
+    if not known.any():
+        return back
+    low = np.nanmin(back)
+    depth = grey_closing(np.where(known, back, low), size=(1, max(int(across / metres), 1)))
+    for y in range(1, len(depth)):
+        depth[y] = np.maximum(depth[y], depth[y - 1] - slope * metres * (depth[y - 1] > low))
+    depth = gaussian_filter(depth, .015 / metres)
+    return np.where(depth > low, depth, np.nan)
+
+
+def fit(points, faces, mask, body_points, body_faces, gap, unproject, trunk=None):
     """Garment vertices [V,3] (x right, y up, z to the viewer) -> (metres [V,3], kept faces, layout, report).
 
     ``body_points`` is the body as pixel x, pixel y, camera depth in metres and
     ``unproject(xy, depth)`` returns body-space positions. ``layout`` holds what a new back needs.
+    ``trunk`` selects the body faces without arms; when given, the garment hangs from them like a coat.
     """
     from scipy.ndimage import distance_transform_edt, gaussian_filter, grey_closing
     ys, xs = np.nonzero(mask)
@@ -164,6 +182,10 @@ def fit(points, faces, mask, body_points, body_faces, gap, unproject):
     b_back = grey_closing(_fill(b_back), size=span)
     sigma = .012 / metres
     b_front, b_back = gaussian_filter(b_front, sigma), gaussian_filter(b_back, sigma)
+    if trunk is not None:
+        t_front, t_back = depth_layers(body_points, body_faces[trunk], mask.shape)
+        b_back = np.fmax(b_back, hang(t_back, metres))
+        b_front = np.fmin(b_front, -hang(-t_front, metres, slope=.25))
     # The estimated body can be wider than the clothes in the picture; let their sides reach round it.
     xy = xy + np.column_stack([_widen(drawn, on_body, xy, metres), np.zeros(len(xy))])
     outside = distance_transform_edt(~on_body) * metres
@@ -233,6 +255,69 @@ def clear_body(points, faces, group, body, body_normals, tree, gap, rounds=4):
             push = .5 * push + .5 * _average(push, faces, group, 6)
         points += push
     return points, near
+
+
+def share_legs(points, vertices, near, left, right, joints, weights):
+    """(joints4, weights4) for cloth that hangs around both legs: it follows each leg by its nearness.
+
+    ``left`` and ``right`` are the shares of each body vertex that belong to a leg."""
+    from scipy.spatial import cKDTree
+    out_j, out_w = joints[near].copy(), weights[near].astype(np.float64)
+    legs = [np.flatnonzero(x > .5) for x in (left, right)]
+    around = np.flatnonzero((left + right)[near] > .5)
+    if not len(around) or not all(len(x) for x in legs):
+        return out_j, out_w
+    found = [cKDTree(vertices[x]).query(points[around]) for x in legs]
+    a, b = (np.maximum(d, 1e-4) ** -2 for d, _ in found)
+    share = a / (a + b)
+    dense = np.zeros((len(around), max(int(joints.max()) + 1, 4)))
+    rows = np.arange(len(around))[:, None]
+    for part, (_, index), ids in zip((share, 1 - share), found, legs):
+        np.add.at(dense, (rows, joints[ids[index]]), weights[ids[index]] * part[:, None])
+    top = np.argsort(-dense, axis=1)[:, :4]
+    value = np.take_along_axis(dense, top, 1)
+    out_j[around], out_w[around] = top, value / value.sum(1, keepdims=True)
+    return out_j, out_w
+
+
+def exposed(vertices, faces, claimed, cloth, cloth_faces, reach=.12):
+    """Share of the ``claimed`` body vertices with no cloth in front of them within ``reach``, seen along their normals."""
+    from scipy.spatial import cKDTree
+    ids = np.flatnonzero(claimed)
+    if not len(ids) or not len(cloth_faces):
+        return 1.
+    ids = ids[::max(len(ids) // 3000, 1)]
+    normal = welded_normals(vertices, faces, weld(vertices))[ids]
+    corner = cloth[cloth_faces]
+    # Dense enough samples of the cloth: corners, edge middles and centres.
+    samples = np.concatenate([corner.reshape(-1, 3), corner.mean(1), (corner[:, [0, 1, 2]] + corner[:, [1, 2, 0]]).reshape(-1, 3) / 2])
+    tree = cKDTree(samples)
+    covered = np.zeros(len(ids), bool)
+    for step in np.arange(0, reach + 1e-9, .01):
+        covered |= tree.query(vertices[ids] + normal * step, distance_upper_bound=.012)[0] < np.inf
+    return float(1 - covered.mean())
+
+
+def closed_patch(vertices, faces, covered, reach=.05):
+    """``covered`` body vertices plus the slits and small holes between them, up to ``reach`` from cloth on both sides."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import dijkstra
+    group = weld(vertices)
+    n = group.max() + 1
+    e = np.unique(np.sort(group[np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])], 1), axis=0)
+    e = e[e[:, 0] != e[:, 1]]
+    centre = np.zeros((n, 3))
+    centre[group] = vertices
+    length = np.maximum(np.linalg.norm(centre[e[:, 0]] - centre[e[:, 1]], axis=1), 1e-9)
+    graph = coo_matrix((length, (e[:, 0], e[:, 1])), (n, n)).tocsr()
+    on = np.zeros(n, bool)
+    on[group[covered]] = True
+
+    def within(seed):
+        if not seed.any():
+            return np.zeros(n, bool)
+        return dijkstra(graph, directed=False, indices=np.flatnonzero(seed), limit=reach, min_only=True) <= reach
+    return (~within(~within(on)) | on)[group]
 
 
 def bridges(near, faces, points, body, body_faces, slack=.08):

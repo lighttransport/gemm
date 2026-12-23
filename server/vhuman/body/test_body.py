@@ -148,6 +148,20 @@ class GarmentJobTest(unittest.TestCase):
                 records = job._garments(out, ["leather shoes", "shirt"], False, threading.Event(), lambda *_: None)
             self.assertEqual([r["pixels"] for r in records], [350, 200])
 
+    def test_trousers_skip_pixal3d(self):
+        (ROOT / "tmp").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / "tmp") as directory:
+            out = Path(directory)
+            Image.new("RGBA", (64, 64), (100, 80, 60, 255)).save(out / "body_image.png")
+            with patch.object(job.gpu, "gpu_status", return_value=None), \
+                 patch.object(job, "_sam3_missing", return_value=[]), \
+                 patch.object(job, "_sam3_masks", return_value=np.ones((1, 64, 64), bool)), \
+                 patch.object(job, "_pixal") as pixal:
+                records = job._garments(out, ["coat", "wool trousers"], False, threading.Event(), lambda *_: None)
+            self.assertEqual(pixal.call_count, 1)
+            self.assertEqual([r["status"] for r in records], ["reconstructed"] * 2)
+            self.assertEqual(["glb" in r for r in records], [True, False])
+
 
 class PhotoInputTest(unittest.TestCase):
     def setUp(self):

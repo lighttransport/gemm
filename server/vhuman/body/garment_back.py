@@ -16,7 +16,7 @@ TOPS = ("coat", "jacket", "blazer", "cardigan", "hoodie", "robe", "cape", "vest"
         "shirt", "t-shirt", "tshirt", "tee", "blouse", "sweater", "jumper", "pullover", "sweatshirt", "top", "tunic",
         "dress", "gown", "uniform", "polo", "kimono")
 MAX_COPIED = .15
-MAX_UNEVEN = .5
+MAX_UNEVEN = .45
 MAX_HOLE = .12
 
 
@@ -66,6 +66,19 @@ def region(cloth, on_body, top: bool):
     right = np.where(rows, cloth.shape[1] - 1 - np.argmax(cloth[:, ::-1], axis=1), -1)
     between = (x >= left[:, None]) & (x <= right[:, None])
     return binary_opening(binary_closing(cloth | (between & on_body), iterations=2), iterations=2) | cloth
+
+
+def raise_collar(cover, shoulders, metres, limit=.14):
+    """Extend a top's back over the bare ``shoulders`` (the body without neck and head) above its front."""
+    rows = np.flatnonzero(cover.any(1))
+    if not len(rows):
+        return cover
+    start, near = rows[0], int(.06 / metres)
+    x = np.flatnonzero(cover[start:start + near + 1].any(0))
+    band = slice(max(start - int(limit / metres), 0), start + near + 1), slice(x[0], x[-1] + 1)
+    out = cover.copy()
+    out[band] |= shoulders[band]
+    return out
 
 
 def cloth_texture(image, mask, box, scale):
