@@ -27,6 +27,13 @@ def face(size=192, hair=(.03, .02, .015), light=True, density=2.):
 
 
 class FacialHairTest(unittest.TestCase):
+    def test_near_black_hair_is_not_red(self):
+        """Dark brown hair in a deep shadow whose green and blue fell to zero stays a hair colour."""
+        h = w = 96; skin = np.broadcast_to([.32, .17, .11], (h, w, 3)).copy(); photo = skin*.5; mask = np.zeros((h, w)); mask[40:56, 20:76] = .9
+        photo[40:56, 20:76] = [.010, .0, .0]
+        colour, alpha = fh.matte(photo, skin, mask, sigma=4.); there = alpha > .5
+        self.assertGreater(there.sum(), 200); c = colour[there].mean(0); self.assertLess(c[0]/max(c@fh.LUM, 1e-6), 2.3); self.assertGreater(c[1], 0)
+
     def test_a_full_beard_keeps_its_depth_and_a_natural_colour(self):
         """The skin between the strands of a dense beard lies in the hair's own shadow: it must not come out as light skin."""
         rng = np.random.default_rng(2); n = 320; skin = np.ones((n, n, 3))*[.42, .24, .16]; hair = np.array([.03, .022, .016])
@@ -75,6 +82,23 @@ class FacialHairTest(unittest.TestCase):
                 np.testing.assert_array_equal(np.asarray(fh.preview_colour(t)), base)
             with self.assertRaises(ValueError):
                 fh.composite(base[:4], layer)
+
+    def test_scalp_hair_counts_only_where_it_outweighs_the_beard(self):
+        seen = lambda facial, scalp, head=1.: float(fh.face_seen(*map(np.float32, (facial, scalp, head))))
+        self.assertEqual(seen(.9, .2), 1.); self.assertEqual(seen(0., 0.), 1.)                     # a dense beard, bare skin
+        self.assertEqual(seen(.04, .9), 0.); self.assertEqual(seen(.9, 0., 0.), 0.)                # head hair, cloth
+        self.assertTrue(.2 < seen(.3, .5) < .5)                                                    # a sideburn running into the head hair
+
+    def test_hair_takes_the_shine_of_the_skin(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t); orm = np.full((8, 8, 3), (255, 100, 0), np.uint8); specular = np.full((8, 8), 120, np.uint8)
+            Image.fromarray(orm).save(t/'skin_orm.png'); Image.fromarray(specular).save(t/'skin_specular.png'); Image.fromarray(orm).save(t/'skin_normal.png')
+            np.testing.assert_array_equal(np.asarray(fh.preview_map(t, 'orm')), orm)          # no layer: the map itself
+            layer = np.zeros((8, 8, 4), np.uint8); layer[2:4] = (20, 15, 10, 255); Image.fromarray(layer).save(t/fh.NAME)
+            got, dull = np.asarray(fh.preview_map(t, 'orm')).astype(int), np.asarray(fh.preview_map(t, 'specular')).astype(int)
+            self.assertEqual(got[2, 0].tolist(), [255, round(fh.ROUGH*255), 0]); self.assertEqual(got[0, 0].tolist(), [255, 100, 0])
+            self.assertEqual((dull[2, 0], dull[0, 0]), (round(120*fh.GLOSS), 120)); np.testing.assert_array_equal(np.asarray(fh.preview_map(t, 'normal')), orm)
+            np.testing.assert_array_equal(np.asarray(fh.preview_map(t, 'orm', False)), orm)
 
     def test_coverage_follows_the_mask_under_hard_light(self):
         skin, truth, mask, _, _ = face(density=1.2); shade = np.where(np.arange(192) < 96, 1., .06)[None, :, None]*np.ones((192, 1, 1))      # a shadow edge through the beard

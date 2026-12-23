@@ -77,7 +77,8 @@ def micro_normal(res=512, seed=7, pore_density=28., strength=.35, grain='legacy'
     height = (height - height.mean()) / (height.std() + 1e-9) * strength
     gx = (np.roll(height, -1, 1) - np.roll(height, 1, 1)) * res / 2
     gy = (np.roll(height, -1, 0) - np.roll(height, 1, 0)) * res / 2
-    normal = np.stack((-gx, -gy, np.full_like(gx, res / 8.)), -1)
+    # green = +V up, and V runs against the image rows: with -gy (until 2026-12-23) pits were lit like saddles and read as beads
+    normal = np.stack((-gx, gy, np.full_like(gx, res / 8.)), -1)
     normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
     return ((normal * .5 + .5) * 255).round().astype(np.uint8)
 

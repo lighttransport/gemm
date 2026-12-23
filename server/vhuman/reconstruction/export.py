@@ -32,9 +32,8 @@ def bake_model_atlas(run, out, res):
     from .reference import srgb_to_linear,linear_to_srgb
     files={}
     for channel in ('basecolor','orm','normal','specular','coverage','confidence'):
-        path=run/f'skin_{channel}.png'
-        from .facial_hair import preview_colour
-        with (preview_colour(run) if channel=='basecolor' else Image.open(path)) as im:
+        from .facial_hair import preview_map
+        with preview_map(run,channel) as im:
             if im.size!=(res,res):
                 if channel=='basecolor':
                     data=srgb_to_linear(np.asarray(im.convert('RGB'))/255.)

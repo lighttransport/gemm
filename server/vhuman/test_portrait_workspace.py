@@ -309,6 +309,25 @@ class TextureTests(unittest.TestCase):
             self.assertFalse((plain/facial_hair.NAME).exists())                       # no masks, no layer, same skin map
             self.assertEqual((plain/'skin_basecolor.png').read_bytes(), (root/'small/skin_basecolor.png').read_bytes())
 
+    def test_rules_per_vertex_act_on_a_real_head(self):
+        """The real pipeline passes one surface per view (V, N, 3). Rules given per vertex of the GNM head were skipped there (2026-12-23)."""
+        from unittest import mock
+        from .reconstruction import materials, facial_hair, detail_normal
+        from .rig.gnm_model import GNMModel
+        d = GNMModel(); ext = d.group('skin_exterior'); index = np.cumsum(ext)-1; tri = d.data['triangles']; keep = ext[tri].all(1)
+        points = d.data['template_vertex_positions'][ext]; tri, uv = index[tri[keep]], d.data['triangle_uvs'][keep]
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as temp:
+            root = Path(temp); n = 256; cam = Camera(700, 128, 128, np.array([0., .25, 1.]), np.eye(3))
+            for name, colour in (('skin', (150, 104, 82)), ('masks', (90, 0, 255))):
+                Image.fromarray(np.full((n, n, 3), colour, np.uint8)).save(root/f'{name}.png')
+            np.savez(root/'normals.npz', normals=np.broadcast_to(np.float16([0, 0, 1]), (n, n, 3)))
+            view = dict(size=[n, n], image_path=str(root/'skin.png'), photo_path=str(root/'skin.png'), hair_masks_path=str(root/'masks.png'), normals_path=str(root/'normals.npz'))
+            with mock.patch.object(facial_hair, 'bake_layer', wraps=facial_hair.bake_layer) as layer, mock.patch.object(detail_normal, 'relief', wraps=detail_normal.relief) as relief:
+                materials.bake_portrait(points[None], tri, uv, [view], [cam], root/'out', res=128, delight='learned')
+            keep = layer.call_args.args[5]; folds = relief.call_args.kwargs['folds']
+            self.assertLess(keep.min(), .01); self.assertGreater(keep.max(), .99); self.assertTrue(folds.any() and not folds.all())
+
 
 class MultiviewIsolationTests(unittest.TestCase):
     def test_joint_rejection_keeps_baseline_and_records_input_provenance(self):

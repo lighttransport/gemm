@@ -543,8 +543,9 @@ def self_test(rig, look):
             out[light['kind'].split('+')[0]] = row; yield
     finally:
         a.destroy_actor(); rig.dark()
-    # a soft light is larger than the test blocker, so only the smaller kinds must go dark
-    bad = [k for k, (free, front, box, ball) in out.items() if abs(free-1) > .02 or abs(front-free) > .02 or (k in ('medium', 'small') and max(box, ball) > .02)]
+    # a soft light is larger than the test blocker, so only the smaller kinds must go dark. UE's soft shadows let up to 3 % through
+    # behind a ball (seen: .026, .029); a blocker that is not drawn, or drawn too early in solid grey, gives .3 to 1
+    bad = [k for k, (free, front, box, ball) in out.items() if abs(free-1) > .02 or abs(front-free) > .02 or (k in ('medium', 'small') and max(box, ball) > .08)]
     if bad:
         raise RuntimeError(f'self test failed for {bad}: card radiance free, blocker in front of camera, box, ball before the light: {out}')
     return out

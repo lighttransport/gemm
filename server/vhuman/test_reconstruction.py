@@ -572,6 +572,16 @@ class TestEarBand(unittest.TestCase):
         sat = (out[grey].max(1)-out[grey].min(1))/out[grey].max(1)
         self.assertGreater(float(sat.min()), .3)
 
+    def test_fill_can_keep_the_completions_own_ear(self):
+        import numpy as np
+        from server.vhuman.reconstruction.materials import gate_ear_band, fill_ear_band
+        pts, ear, dist, fused, measured, weight, grey = self._setup()
+        m, _ = gate_ear_band(dist, fused, weight, measured); normals = np.tile([0., 0., 1.], (len(pts), 1))
+        run = lambda k: fill_ear_band(dist, pts, normals, fused, m, detail=0, ao=np.full(len(pts), .6), keep=k)[0]
+        surround, both, kept = run(0.), run(.5), run(1.)
+        self.assertTrue(np.array_equal(kept, fused)); moved = np.abs(surround-fused).max(1) > .01; self.assertGreater(int(moved.sum()), 20)
+        np.testing.assert_allclose(np.log(both[moved]), .5*(np.log(surround[moved])+np.log(np.maximum(fused[moved], 1e-4))), atol=1e-6)
+
 
 class TestForeignBoundaryMask(unittest.TestCase):
     """Hair/clothing bleed band (pipeline.foreign_boundary_mask) and the rim gate (materials.gate_edge)."""

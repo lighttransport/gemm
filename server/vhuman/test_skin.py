@@ -275,6 +275,35 @@ class BorderFillTests(unittest.TestCase):
         self.assertGreater(added.std(), .2*rep['obs_hf_std'])
         self.assertLess(added.std(), 1.5*rep['obs_hf_std'])
 
+    def test_detail_has_no_streaks_on_turned_surfaces(self):
+        """Pores for the side of an ear or the neck come from skin that faces another way; they must not smear along the turn."""
+        from scipy.ndimage import gaussian_filter
+        from .reconstruction.skin_prior import synthesize_detail
+        n = 100; u, v = [a.ravel()*.0005 for a in np.mgrid[0:n, 0:n]]
+        pores = gaussian_filter(np.random.default_rng(3).normal(size=(n, n)), 1.).ravel(); pores *= .03/pores.std()
+        skin = np.c_[u, v, 0*u]; wall = np.c_[0*u - .004, v, -u]
+        points = np.r_[skin, wall]; normals = np.r_[np.tile([0., 0., 1.], (n*n, 1)), np.tile([-1., 0., 0.], (n*n, 1))]
+        colors = np.r_[.3*np.exp(pores)[:, None]*np.ones((1, 3)), np.full((n*n, 3), .3)]
+        seen = np.arange(2*n*n) < n*n
+        out, _ = synthesize_detail(points, normals, colors, seen, np.ones(2*n*n), ~seen)
+        fine = np.log(out[~seen, 0]).reshape(n, n)
+        self.assertGreater(fine.std(), .01)
+        ratio = np.diff(fine, axis=0).std()/np.diff(fine, axis=1).std()                                  # 1: round pores
+        self.assertGreater(ratio, .8); self.assertLess(ratio, 1.25)
+
+    def test_detail_from_a_narrow_strip_has_no_flat_facets_and_full_contrast(self):
+        """Copies that reach past the photographed skin repeated its last texel as flat, sharp-edged patches."""
+        from .reconstruction.skin_prior import synthesize_detail
+        n = 110; u, v = [a.ravel()*.0005 for a in np.mgrid[0:n, 0:n]]; points = np.c_[u, v, 0*u]; seen = u < .009
+        rng = np.random.default_rng(6)
+        colors = .3*np.exp(np.where(seen, .04*rng.standard_t(4, n*n), 0))[:, None]*np.ones((1, 3))        # a few strong pores, like skin
+        out, rep = synthesize_detail(points, np.tile([0., 0., 1.], (n*n, 1)), colors, seen, np.ones(n*n), ~seen)
+        fine = np.log(out[:, 0]).reshape(n, n)[20:]
+        robust = 1.4826*np.median(np.abs(fine - np.median(fine)))
+        flat = (np.abs(np.diff(fine, axis=0))[:, :-1] < .1*robust) & (np.abs(np.diff(fine, axis=1))[:-1] < .1*robust)
+        self.assertLess(flat.mean(), .01)                                                                   # was .020
+        self.assertGreater(robust, .95*rep['obs_hf_std']); self.assertLess(robust, 1.05*rep['obs_hf_std'])
+
     def test_mask_clean_closes_holes_drops_islands_keeps_regions(self):
         from .reconstruction.skin_prior import clean_observed_mask
         m = self.m.copy()
@@ -306,6 +335,22 @@ class BorderFillTests(unittest.TestCase):
         self.assertFalse(out[speck].any())
         old, _, _ = clean_observed_mask(p, m, normals=n, majority_sigma=0)
         self.assertLess(old[lips].mean(), .1)                                                 # what the plain radius did
+
+    def test_prior_follows_the_skin_tone_beside_cells_without_data(self):
+        from server.vhuman.reconstruction.skin_prior import SkinPrior
+        res, lf = 64, 16; mask = np.ones((res, res), bool); mask[24:40, 24:40] = False; mask[30, 30] = True   # a hole with one texel of data in it
+        cell = mask.reshape(lf, 4, lf, 4).any((1, 3)); mean = np.where(cell[..., None], -1.5, 0).repeat(3, -1).astype(np.float32)
+        level = np.full((res, res, 3), -1.5, np.float32)                # every training head has this tone + c: the fit stores data - upsample(LF)
+        with tempfile.TemporaryDirectory() as tmp:
+            np.savez(tmp+'/p.npz', res=res, lf_res=lf, mask=mask, lf_mean=mean, lf_basis=np.where(cell[..., None], 1, 0).repeat(3, -1).reshape(1, -1).astype(np.float32),
+                     lf_sigma=np.ones(1, np.float32), hf_mean=np.where(mask[..., None], level - SkinPrior.upsample(mean, res), 0).astype(np.float32),
+                     hf_basis=np.zeros((0, res*res*3), np.float16), hf_sigma=np.zeros(0, np.float32), cavity_mean=np.where(mask, .5, 1).astype(np.float32))
+            prior = SkinPrior(tmp+'/p.npz')
+            out = prior.reconstruct(dict(lf=np.array([-1.], np.float32), hf=None, res=res))
+        self.assertTrue(prior.mask[:2].all())                           # the atlas edge is not a hole
+        inner = np.s_[4:-4, 4:-4]
+        np.testing.assert_allclose(out[inner], -2.5, atol=1e-3)         # one e-fold darker everywhere, also around and in the hole
+        np.testing.assert_allclose(prior.cavity_mean, .5, atol=1e-3)
 
     def test_prior_has_no_white_gaps(self):
         """Texels the prior has no data for take the colour next to them, not log value 0 = white."""

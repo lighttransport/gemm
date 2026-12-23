@@ -53,6 +53,7 @@ class SkinPrior:
         self.cavity_mean = z['cavity_mean'].astype(np.float32) if 'cavity_mean' in z.files else None
         if self.cavity_mean is not None:
             self.cavity_mean = self.close_gaps(self.cavity_mean, self.res)
+        self.mask &= self.follows_tone(); self._gaps = {}
         report = self.path.with_name(self.path.stem + '.report.json')
         self.report = json.loads(report.read_text()) if report.is_file() else {}
 
@@ -92,6 +93,14 @@ class SkinPrior:
             return np.stack([rs(a[..., c], mode) for c in range(a.shape[-1])], -1)
         mask = rs(self.mask.astype(np.float32), Image.BILINEAR) > .5
         return mask, rs(self.hf_mean, Image.BILINEAR), rs(self.normal_mean, Image.BILINEAR), rs(self.cavity_mean, Image.BILINEAR)
+
+    def follows_tone(self):
+        """Texels whose low-frequency tone comes only from grid cells with data. A cell without data stores a constant, and
+        upsampling mixes it into the texels beside it: those keep the average person's tone, dark dots in the ear folds of
+        light skin and light ones on dark skin (2026-12-23; 5 dE from the truth, 2 once they count as gaps)."""
+        n, f = self.lf_res, self.res//self.lf_res
+        cell = self.mask.reshape(n, f, n, f).any((1, 3)).astype(np.float32)[..., None]
+        return (self.upsample(cell, self.res)/np.maximum(self.upsample(np.ones_like(cell), self.res), 1e-6))[..., 0] > .999
 
     # ---- fitting --------------------------------------------------------------------------------------------------
     def fit_coefficients(self, log_rgb, weight, *, ridge=1.0, hf=True):
@@ -347,19 +356,34 @@ def complete_with_prior(prior, res, yy, xx, fused, weight, measured, points, nor
     return completed, confidence, report
 
 
+def unit(v):
+    return v/np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-12)
+
+
+def rotation_between(a, b):
+    """(n,3,3) smallest rotations that take the unit vectors a to b; identity for opposite ones, whose surfaces are parallel."""
+    v = np.cross(a, b); c = (a*b).sum(-1); z = np.zeros(len(v))
+    k = np.stack([np.stack([z, -v[:, 2], v[:, 1]], -1), np.stack([v[:, 2], z, -v[:, 0]], -1), np.stack([-v[:, 1], v[:, 0], z], -1)], 1)
+    r = np.eye(3) + k + k@k/np.maximum(1 + c, 1e-3)[:, None, None]
+    r[c < -.99] = np.eye(3)
+    return r
+
+
 def synthesize_detail(points, normals, colors, measured, weight, target, *, min_weight=.5, lowpass=.0012, patch=.006,
                       region_k=2048, gain=1., clip=2.5, seed=0, source=None, density=1.):
     """Per-region high-frequency detail for prior-filled texels (2026-12-20, mh-texsource.md "Border detail").
 
     The completion (prior LF + harmonic residual, then texture_completion.feather) is smooth: next to pore-detailed
     photographed skin it reads as a blurred patch (HF std of filled texels ~.1-.3x the observed side, s1..s6 and
-    wild photos). For every ~`patch` surface cell of `target` texels:
+    wild photos). One seed for every ~`patch` surface cell of `target` texels, front and back of an ear apart:
       1. region statistics: the `region_k` nearest well-observed texels (measured, weight >= min_weight) give the
-         per-channel robust std of the log high-pass (log - Gaussian surface low-pass of radius `lowpass`);
-      2. exemplar: the high-pass of a random texel of that region set is copied with the cell's rigid offset
-         (ear_texture.exemplar_residual, but seeded from the same region instead of the whole face);
-      3. the copied field is scaled to sqrt(max(s_obs^2 - s_fill^2, 0)) per channel, s_fill the detail the fill
-         already has (prior HF modes), and clipped to +-clip x s_obs, so filled texels never exceed observed detail.
+         per-channel robust std s_obs of the log high-pass (log - Gaussian surface low-pass of radius `lowpass`);
+      2. exemplar: the high-pass around a random texel of that region set, well inside it, is copied, turned from the seed's surface
+         direction to the source's (a plain shift smears the pores into streaks where the two are far apart, e.g. ears);
+      3. every texel blends the copies of its three nearest seeds with weights whose squares add up to one: no patch edges, and
+         unlike an average the blend keeps the contrast. Copies that reach past the photographed skin are left out;
+      4. the field is scaled to sqrt(max(s_obs^2 - s_fill^2, 0)) per channel, s_fill the detail the fill already has (prior HF
+         modes), all robust, and clipped to +-clip x s_obs, so filled texels never exceed observed detail.
     source: optional bool mask of measured texels allowed as statistics/exemplar (keeps stubble out); ignored if it leaves < 256.
     density: texels per texel of the 1024 atlas (ear_texture.thin).
     Returns (colors with detail on target texels, report). Non-target texels are unchanged byte for byte."""
@@ -379,7 +403,9 @@ def synthesize_detail(points, normals, colors, measured, weight, target, *, min_
     hp_src -= np.median(hp_src, 0)
     tp = points[target]
     hp_tgt = log[target] - surface_lowpass(tp, log[target], lowpass, k=32, density=density)
-    cells = np.floor(tp/patch).astype(np.int64)
+    tn = unit(np.asarray(normals, float)[target])
+    axis = np.abs(tn).argmax(1)                                                      # front and back of an ear are separate cells
+    cells = np.c_[np.floor(tp/patch).astype(np.int64), 2*axis + (tn[np.arange(len(tn)), axis] < 0)]
     _, cell_id = np.unique(cells, axis=0, return_inverse=True); cell_id = cell_id.ravel()
     nc = cell_id.max()+1; cnt = np.bincount(cell_id, minlength=nc)
     centres = np.stack([np.bincount(cell_id, tp[:, c], nc) for c in range(3)], 1)/np.maximum(cnt[:, None], 1)
@@ -388,19 +414,43 @@ def synthesize_detail(points, normals, colors, measured, weight, target, *, min_
     _, near = (tree if len(pool) == len(sp) else cKDTree(sp[pool])).query(centres, k=k)
     near = pool[near.reshape(nc, -1)]
     s_obs = 1.4826*np.median(np.abs(hp_src[near]), 1)                               # (nc,3) robust region std
-    pick = near[np.arange(nc), rng.integers(0, near.shape[1], nc)]
-    query = sp[pick][cell_id] + (tp - centres[cell_id])
-    d, j = tree.query(query)
-    hp_clip = np.clip(hp_src, -clip*s_obs.max(0), clip*s_obs.max(0))
-    field = hp_clip[j]*(d < patch)[:, None]
-    smooth = surface_lowpass(tp, field, patch*.18, normals=np.asarray(normals, float)[target], k=16, density=density)
-    field = field*.6 + smooth*.4                                                      # soften cell borders
+    # copy from places well inside the photographed skin: past its border the nearest texel repeats as a flat facet
+    rest = points[~src]; depth = cKDTree(rest[thin(len(rest), density)]).query(sp)[0] if len(rest) else np.full(len(sp), np.inf)
+    inside = depth[near]; inside = np.minimum(inside, patch) + 1e-6*rng.random(inside.shape)
+    order = np.argsort(-inside, 1); ok = np.maximum((inside >= patch).sum(1), min(64, near.shape[1]))
+    pick = near[np.arange(nc), order[np.arange(nc), (rng.random(nc)*ok).astype(int)]]
+    facing = unit(np.stack([np.bincount(cell_id, tn[:, c], nc) for c in range(3)], 1))
+    turn = rotation_between(facing, unit(np.asarray(normals, float)[src][pick]))
+    some = thin(len(tp), density); cs = cell_id[some]; ns = np.bincount(cs, minlength=nc); mid = np.cumsum(ns) - ns + ns//2
+    big = ns >= 24                                                                    # smaller cells: too few texels for a median
+
     def cell_std(x):
-        return np.sqrt(np.stack([np.bincount(cell_id, x[:, c]**2, nc) for c in range(3)], 1)/np.maximum(cnt[:, None], 1))
+        std = np.sqrt(np.stack([np.bincount(cell_id, x[:, c]**2, nc) for c in range(3)], 1)/np.maximum(cnt[:, None], 1))
+        for c in range(3 if big.any() else 0):
+            v = x[some, c]; at = np.minimum(mid, len(v)-1)
+            dev = np.abs(v - v[np.lexsort((v, cs))][at][cs])
+            std[big, c] = 1.4826*dev[np.lexsort((dev, cs))][at][big]
+        return std
+    near_seeds = min(4, nc)
+    ds, js = cKDTree(np.c_[centres, facing*patch]).query(np.c_[tp, tn*patch], k=near_seeds)
+    ds, js = ds.reshape(len(tp), -1), js.reshape(len(tp), -1)
+    w = np.maximum(1 - ds[:, :3]/np.maximum(ds[:, -1:], 1e-9), 0) if near_seeds == 4 else np.ones((len(tp), 1))
+    js = js[:, :w.shape[1]]
+    hp_clip = np.clip(hp_src, -clip*s_obs.max(0), clip*s_obs.max(0)); copies = np.empty((w.shape[1], len(tp), 3))
+    for i in range(w.shape[1]):
+        c = js[:, i]
+        d, j = tree.query(sp[pick][c] + np.einsum('nij,nj->ni', turn[c], tp - centres[c]))
+        copies[i] = hp_clip[j]*(d < patch)[:, None]
+        w[:, i] = w[:, i]*np.clip((.0013 - d)/.0006, 1e-3, 1) + 1e-9
+    w /= np.sqrt((w**2).sum(1, keepdims=True))
+    field = np.einsum('ni,inc->nc', w, copies); del copies
     s_fill = cell_std(hp_tgt); s_field = cell_std(field)
     want = np.sqrt(np.maximum(s_obs**2 - s_fill**2, 0))
     scale = gain*want/np.maximum(s_field, 1e-6)
-    add = np.clip(field*scale[cell_id], -clip*s_obs[cell_id], clip*s_obs[cell_id])
+    scale[~big] = np.median(scale[big], 0) if big.any() else scale[~big]
+    mix = lambda x: np.einsum('ni,nic->nc', w**2, x[js])                               # of the seeds' values, without steps
+    limit = clip*mix(s_obs)
+    add = np.clip(field*mix(scale), -limit, limit)
     out = colors.copy()
     out[target] = np.clip(np.exp(log[target] + add), 0, 1)
     return out, dict(status='applied', method='per-region exemplar high-pass (region = nearest observed skin)',

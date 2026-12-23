@@ -40,6 +40,7 @@ MAPS = ('albedo', 'normal', 'paint', 'skin', 'hair')      # columns of maps.exr 
 GRID = 4
 LIT_LEVEL = 45.                                           # OpenEXR DWA quality of the lit images; albedo and normals are lossless ZIP
 MAX_CHANGE = dict(skin=.03, hair=.15)                     # allowed difference of the same view and light before and after all others
+MAX_DARK = 3                                              # lights per camera that may miss everything in the picture
 TRIAL_LOOKS = 10                                          # more than this needs --eula-accepted
 CHUNK = 120                                               # looks are rendered in blocks that are each a fair mix of the whole list
 MIN_FREE_GB = 25
@@ -156,19 +157,23 @@ def convert(look, raw, out, size, params, source=None):
             raise ValueError(f'{name}: alpha does not cover the skin')
         write_half(out/f'{name}_albedo.exr', albedo); write_half(out/f'{name}_normal.exr', normal)
         cv2.imwrite(str(out/f'{name}_masks.png'), m[..., [2, 1, 0, 3]], [cv2.IMWRITE_PNG_COMPRESSION, 6])
-        lit = read_half(raw/f'{name}.exr'); empty = m[..., 3] == 0; skin = (m[..., 0] > 250) & (m[..., 1:3].max(-1) == 0)
+        lit = read_half(raw/f'{name}.exr'); skin = (m[..., 0] > 250) & (m[..., 1:3].max(-1) == 0)
         if not np.isfinite(lit).all():
             raise ValueError(f'{name}: not finite')
+        empty = cv2.erode((m[..., 3] == 0).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0     # not right at the outline: a hair tip on 1/500 of a pixel still shines in a rim light
         first = first or (np.clip(cut(lit, 0, 0, size), 0, None), skin, m[..., 2] > 128)
         if row == len(cams)-1:                                                   # L00 of the first camera, taken again at the end
             again = np.clip(cut(lit, len(LIGHT_KINDS) % GRID, len(LIGHT_KINDS)//GRID, size), 0, None)
             repeat = dict(skin=round(change(first[0], again, first[1]), 5), hair=round(change(first[0], again, first[2]), 5))
             if repeat['skin'] > MAX_CHANGE['skin'] or repeat['hair'] > MAX_CHANGE['hair']:
                 raise ValueError(f'the look changed while it was rendered: {repeat}')
+        dark = 0
         for i in range(len(LIGHT_KINDS)):
-            x = np.clip(cut(lit, i % GRID, i//GRID, size), 0, None)
-            if x.max() < .005 or x.max() > 2000:
+            x = np.clip(cut(lit, i % GRID, i//GRID, size), 0, None); dark += bool(x.max() < .005)
+            if x.max() > 2000:
                 raise ValueError(f'{name} light {i}: brightest value {x.max():.4g}')
+            if dark > MAX_DARK:                                                      # a few: behind the head, or a close-up inside the blocker's shadow
+                raise ValueError(f'{name}: {dark} of the first {i+1} lights reach nothing')
             if empty.any() and x[empty].max() > .02:                             # a visible blocker or a stray object
                 raise ValueError(f'{name} light {i}: something is lit in the background ({x[empty].max():.3g})')
             write_half(out/f'{name}_L{i:02d}.exr', x, LIT_LEVEL)
@@ -233,7 +238,8 @@ def verify_look(folder, look, size):
             if x.shape != (size, size, 3) or x.dtype != np.float16 or not np.isfinite(x).all():
                 raise ValueError(f'{f}: shape {x.shape}, {x.dtype}')
         n = np.linalg.norm(read_half(folder/f'{c}_normal.exr').astype(np.float32), axis=-1)[m[..., 2] > 128]
-        if np.abs(n-1).max() > .01:
+        none = n == 0                       # at a crease two surfaces can face away from each other inside one pixel: no direction there
+        if none.sum() > max(4, 1e-4*len(n)) or np.abs(n[~none]-1).max() > .01:
             raise ValueError(f'{c}: normals are not unit length')
 
 

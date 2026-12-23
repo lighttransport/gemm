@@ -967,18 +967,23 @@ def gate_ear_band(distance, fused, weight, measured, *, band=None, ring=.04, min
 
 def fill_ear_band(distance, points, normals, completed, measured, source_log=None, source_points=None, *,
                   band=None, fade=.003, source_max=.02, k=48, detail=.5, structure=None, ao=None, ao_gamma=None,
-                  lum_clip=.25, chroma_clip=.05, density=1.):
+                  lum_clip=.25, chroma_clip=.05, density=1., keep=None):
     """Replace unmeasured ear-band texels by a smooth tone from reliable skin around the ear (texels
     ``band``..``source_max`` m away, measured or prior-filled), plus bounded high-pass detail from photographed
-    face skin; cross-fade over ``fade`` m. Measured texels are unchanged."""
+    face skin; cross-fade over ``fade`` m. Measured texels are unchanged.
+
+    keep: share of the completion's own colour that is kept instead, 0..1 (VHUMAN_EAR_KEEP; bake_portrait: 1, i.e. no fill). The
+    texture prior knows real ears (lighter folds, pinker rim): given the true face colours its ears are 3 dE from the truth, this
+    fill 7, with dark blobs in the bowl and a ring behind the ear."""
     from scipy.spatial import cKDTree
     from .ear_texture import exemplar_residual, thin
     band = float(os.environ.get('VHUMAN_EAR_BAND', '.010')) if band is None else band
     source_max = max(source_max, band+.014)
     target = (distance < band+fade) & ~measured
     source = (distance >= band) & (distance < source_max)
-    if not target.any() or source.sum() < 64:
-        return completed, dict(filled=0)
+    keep = 0. if keep is None else keep
+    if not target.any() or source.sum() < 64 or keep >= 1:
+        return completed, dict(filled=0, keep=keep)
     log = np.log(np.maximum(completed, 1e-4))
     pool = np.flatnonzero(source); pool = pool[thin(len(pool), density)]                # density: texels per texel of the 1024 atlas
     d, j = cKDTree(points[pool]).query(points[target], k=min(k, len(pool)))
@@ -1002,12 +1007,12 @@ def fill_ear_band(distance, points, normals, completed, measured, source_log=Non
     detail = float(os.environ.get('VHUMAN_EAR_DETAIL', detail))
     if detail and source_log is not None and len(source_points) >= 256:
         tone = tone + detail*exemplar_residual(points[target], normals[target], source_points, source_log, density=density)
-    t = np.clip((band+fade-distance[target])/fade, 0, 1); t = t*t*(3-2*t)
+    t = np.clip((band+fade-distance[target])/fade, 0, 1); t = t*t*(3-2*t)*(1-keep)
     out = completed.copy()
     out[target] = np.exp(t[:, None]*tone+(1-t[:, None])*log[target])
     out[measured] = completed[measured]
     return np.clip(out, 0, 1), dict(filled=int(target.sum()), source_texels=int(source.sum()), detail=detail,
-                                    structure=structure, ao_gamma=ao_gamma if ao is not None else 0.)
+                                    structure=structure, ao_gamma=ao_gamma if ao is not None else 0., keep=keep)
 
 
 def estimate(rgb, normals, confidence):
@@ -1141,6 +1146,25 @@ def magnification_weight(pixels, yy, xx, res, cap):
     return np.clip((2*cap - mag)/cap, 0, 1)
 
 
+def outline_guard(depth, px, py, width, *, excluded=None, step=.006):
+    """Weight 0..1 of texels seen at raster pixels (px, py): 0 at the outline of the head and behind the edge of a nearer surface
+    (the cheek beside the nose), 1 from ``width`` pixels on.
+
+    depth: (H,W) metres, inf outside the mesh; excluded: optional (H,W) bool, background and hair in the photo. Only what is connected
+    to the outside of the head counts, not the eyes and the mouth. At an outline a photo pixel, and more so a pixel of the skin
+    estimator, mixes both sides, and the fitted head is off by 1.5-4 mm. In a photo gate_skin finds such texels by their colour; the
+    estimator turns hair and background beside the skin almost into skin colour, so only the outline itself tells."""
+    from scipy.ndimage import binary_propagation, distance_transform_edt, minimum_filter
+    inside = np.isfinite(depth) & (depth > 0)
+    d = np.where(inside, depth, np.inf); behind = inside & (d - minimum_filter(d, 3) > step)
+    outside = ~inside if excluded is None else binary_propagation(~inside, mask=~inside | excluded)
+    away = distance_transform_edt(~outside) if outside.any() else np.full(depth.shape, np.inf)
+    if behind.any():
+        far, at = distance_transform_edt(~behind, return_indices=True)
+        away = np.minimum(away, np.where(d > d[tuple(at)] - step/2, far, np.inf))            # the nearer surface itself is not affected
+    return np.clip(2*away[py, px]/max(width, 1e-6) - 1, 0, 1)
+
+
 def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=512, roughness=.55, f0=.028, spatial_materials=False,
                   protect_front=False, silhouette_guard_px=0., feather_px=0., gain_match=False, front_blend=False, background_reject=False,
                   min_facing=0., magnification_cap=0., skin_prior=None, delight='sh1', ear_points=None,
@@ -1171,7 +1195,8 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         F0 = f0 x level/.5. Artist priors, labelled so.
       delight='learned': the view images already are estimated skin colour (server/vhuman/skin_estimator): they are sampled as
         they are, and every rule that repairs photographed shading is skipped (SH light, shadow and rim lift, shade chroma, mirror,
-        blotch, tone anchor, fine contrast cap). Masks, gates and the completion of unseen skin stay.
+        blotch, tone anchor, fine contrast cap). Masks, gates and the completion of unseen skin stay. The front view fades out over
+        the 4 mm beside the head's outline and behind the edge of the nose (outline_guard; $VHUMAN_OUTLINE_GUARD in mm, 0 = off).
       skin_tone: overall brightness of the finished atlas (reconstruction/skin_tone.py): 'auto', 'none', a linear luminance or
         '#rrggbb'. None: $VHUMAN_SKIN_TONE, else 'auto' with a skin prior and 'none' without.
       views[i]['normals_path']: Sapiens portrait normals npz (agentic/sapiens_normals.py --portrait) for that view; its
@@ -1272,6 +1297,11 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
                 conf = conf*~near[np.clip(iy, 0, h-1), np.clip(ix, 0, w-1)]
         if min_facing > 0:
             conf = conf*np.clip((agree-min_facing)/.2, 0, 1)
+        guard_mm = float(_os.environ.get('VHUMAN_OUTLINE_GUARD', '4') or 0) if learned and vi == 0 else 0.
+        if guard_mm > 0 and np.isfinite(depth).any():
+            near = float(np.median(depth[np.isfinite(depth)]))
+            hidden = None if mask is None else np.asarray(Image.fromarray(np.uint8(mask > 127)*255).resize(size, Image.Resampling.BOX)) > 0
+            conf = conf*outline_guard(depth, dx, dy, guard_mm*1e-3*smallcam.focal/near, excluded=hidden)
         if magnification_cap > 0:
             conf = conf*magnification_weight(pixels, yy, xx, res, magnification_cap)
         if silhouette_guard_px > 0:
@@ -1322,7 +1352,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
             conf = conf*~highlight
         elif learned:
             rgb = srgb_to_linear(sampled/255.)
-            light = dict(model='none', status='view image is estimated skin colour (skin_estimator)')
+            light = dict(model='none', status='view image is estimated skin colour (skin_estimator)', outline_guard_mm=guard_mm)
         elif delight == 'sh9':
             guide_fit = None
             if view.get('flat_gain_path') and _os.environ.get('VHUMAN_GUIDE_SH', 'all') == 'exclude':
@@ -1354,7 +1384,12 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
             if net_n.shape[:2] != (h, w):
                 raise ValueError('normals dimensions mismatch')
             if detail_mode == 'swap':
-                detail_views.append(detail_normal.relief(surface, triangles, triangle_uvs, t, b, yy, xx, res, cam, net_n, conf, keep=lips))
+                def fold_texels():
+                    folds = detail_normal.fold_vertices()
+                    return (folds[triangles[t]]*b).sum(1) > .5 if len(folds) == len(neutral) else None
+                detail_views.append(detail_normal.relief(surface, triangles, triangle_uvs, t, b, yy, xx, res, cam, net_n, conf, keep=lips,
+                                                         folds=fold_texels(),
+                                                         hidden=(agree < .25) | (valid & (abs(depth[dy,dx]-z) >= .002))))
             else:
                 detail_views.append(detail_normal.detail(surface, triangles, triangle_uvs, t, b, yy, xx, res, cam, net_n, conf,
                                                          sigma_mm=detail_sigma_mm))
@@ -1441,8 +1476,10 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
             # texel gain of the shadow guide, confidence-weighted over the views (the gate also judges the unguided value)
             cw = np.asarray(confidences)
             guide = dict(gain=(np.asarray(guide_gains)*cw).sum(0)/np.maximum(cw.sum(0), 1e-9), cap=guide_cap)
+        # gate_edge looks for the shade of hair and collars on the skin beside them; an estimated skin colour has none (2026-12-23: varas's eye corner)
         measured, skin_gate_report = gate_skin(accum/np.maximum(weight[:,None],1e-9), weight, measured, neutral_points, uv=(yy, xx, res),
                                                foreign=near_foreign if have_foreign else None, guide=guide, masks=skin_gate_masks,
+                                               **(dict(edge_m=0.) if learned and 'VHUMAN_EDGE_GATE' not in _os.environ else {}),
                                                protect=lips if lips.any() and _os.environ.get('VHUMAN_LIP_GATE', '1') != '0' else None,
                                                protect_m=float(_os.environ.get('VHUMAN_LIP_GATE_MM', '.5'))*1e-3)
         skin_gate_report = dict(skin_gate_report, other_lip=other_lip_texels)
@@ -1672,12 +1709,15 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
                                   accum/np.maximum(weight[:,None],1e-9),measured,yy,xx,res)
     stage_prior = completed.copy()                                      # debug dump: completion before ear/shadow fill
     rim_gain = rim_gain if skin_prior is not None else None             # robust_rim gain on the photographed rim (opt-in)
+    ear_keep = float(_os.environ.get('VHUMAN_EAR_KEEP', '1'))
+    # fill_ear_band brings its own tone and detail, so the later fill steps skip its band; the prior's own ears are fill like any other
+    fillable = ~measured if ear_report is None or ear_keep >= 1 else ~measured & (ear_dist > .013)
     if ear_report is not None:
         face = measured & (ear_dist > .02)
         tv = transfer_vectors(neutral, triangles)
         texel_ao = np.clip((tv[triangles[t]]*b[..., None]).sum(1)[:, 0]/np.pi, 0, 1)
         completed, fill_report = fill_ear_band(ear_dist, neutral_points, neutral_normals, completed, measured,
-                                               np.log(np.maximum(completed[face], 1e-4)), neutral_points[face], ao=texel_ao, density=(res/1024)**2)
+                                               np.log(np.maximum(completed[face], 1e-4)), neutral_points[face], ao=texel_ao, density=(res/1024)**2, keep=ear_keep)
         ear_report = dict(ear_report, fill=fill_report)
         completion_report = dict(completion_report, ear_band=ear_report)
     if shadow_report is not None and os.environ.get('VHUMAN_SHADOW_FILL', '1') != '0':
@@ -1688,6 +1728,14 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
                                             robust=int(os.environ.get('VHUMAN_SHADOW_ROBUST_FILL', '0')),
                                             robust_scale=float(os.environ.get('VHUMAN_SHADOW_ROBUST_SCALE', '.1')))
         shadow_report = dict(shadow_report, fill_pass=fill_lift)
+    if skin_prior is not None and float(_os.environ.get('VHUMAN_FILL_MOTTLE', '1')) > 0:
+        # The prior's most likely skin varies half as much as real skin does at 1-18 mm; what is missing comes from a real one.
+        from .skin_mottle import SkinMottle
+        bank = SkinMottle.beside(prior.path)
+        if bank is not None:
+            completed, mottle_report = bank.add(neutral_points, completed, measured, np.clip(weight, 0, 1), yy, xx, res, target=fillable,
+                                                gain=float(_os.environ.get('VHUMAN_FILL_MOTTLE', '1')))
+            completion_report = dict(completion_report, mottle=mottle_report)
     from .texture_completion import feather
     stage_prefeather = completed.copy()
     completed,seam_report=feather(neutral_points,neutral_normals,completed,np.clip(weight,0,1))
@@ -1696,8 +1744,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     if skin_prior is not None and _os.environ.get('VHUMAN_FILL_LF', '1') != '0':
         # Border LF match (mh-texsource.md, 2026-12-20): fade the fill's low frequencies to the observed side over 6 mm.
         from .skin_prior import match_border_lf
-        tgt = ~measured if ear_report is None else ~measured & (ear_dist > .013)
-        completed, lf_report = match_border_lf(neutral_points, neutral_normals, completed, measured, tgt,
+        completed, lf_report = match_border_lf(neutral_points, neutral_normals, completed, measured, fillable,
                                                band=float(_os.environ.get('VHUMAN_FILL_LF_BAND', '.006')), density=(res/1024)**2,
                                                obs_ref=None if rim_gain is None else completed*rim_gain)
         completion_report = dict(completion_report, border_lf=lf_report)
@@ -1705,10 +1752,9 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     detail_report = None
     if skin_prior is not None and float(_os.environ.get('VHUMAN_FILL_DETAIL', '1')) > 0:
         # Border detail (mh-texsource.md, 2026-12-20): per-region photographed high-pass on prior-filled texels, after
-        # feather (which would blur it). The ear band keeps fill_ear_band's own detail.
+        # feather (which would blur it).
         from .skin_prior import synthesize_detail
-        tgt = ~measured if ear_report is None else ~measured & (ear_dist > .013)
-        completed, detail_report = synthesize_detail(neutral_points, neutral_normals, completed, measured, np.clip(weight, 0, 1), tgt,
+        completed, detail_report = synthesize_detail(neutral_points, neutral_normals, completed, measured, np.clip(weight, 0, 1), fillable,
                                                      gain=float(_os.environ.get('VHUMAN_FILL_DETAIL', '1')), source=fine_source, density=(res/1024)**2)
         completion_report = dict(completion_report, fill_detail=detail_report)
     if skin_prior is not None:
@@ -1725,8 +1771,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         # Two-sided two-band observed/fill composite (mh-texsource.md "Observed -> fill compositing", 2026-12-21);
         # on top of the fill-side match_border_lf (VHUMAN_FILL_BLEND=0: that alone). After detail so the fill carries HF.
         from .skin_prior import blend_observed_fill
-        tgt = ~measured if ear_report is None else ~measured & (ear_dist > .013)
-        completed, blend_report = blend_observed_fill(neutral_points, neutral_normals, completed, measured, closed & tgt, tgt,
+        completed, blend_report = blend_observed_fill(neutral_points, neutral_normals, completed, measured, closed & fillable, fillable,
                                                       lf_sigma=float(_os.environ.get('VHUMAN_FILL_BLEND_SIGMA', '.003')),
                                                       lf_width=float(_os.environ.get('VHUMAN_FILL_BLEND_WIDTH', '.006')),
                                                       obs_ref=None if rim_gain is None else completed*rim_gain)
@@ -1777,7 +1822,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         num = sum(d[0]*d[1][..., None] for d in detail_views); den = sum(d[1] for d in detail_views)
         dxy = num/np.maximum(den, 1e-6)[..., None]; dw = np.clip(den, 0, 1)*gate
         if detail_mode == 'swap':
-            n3 = detail_normal.swap(prior_xy, dxy, dw, detail_views[0][2]['texel_mm'], gain=detail_normal_gain)
+            n3 = detail_normal.swap(prior_xy, dxy, dw, detail_views[0][2]['texel_mm'], gain=detail_normal_gain, band_mm=float(_os.environ.get('VHUMAN_RELIEF_BAND', '8')))
         else:
             n3 = detail_normal.combine(prior_xy, dxy, dw, gain=detail_normal_gain, mode=detail_mode)
         n3[~covered] = n3[nearest[0][~covered], nearest[1][~covered]]
@@ -1871,7 +1916,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     if hair_texels is not None:
         from . import facial_hair
         lids = facial_hair.off_lids()
-        layer, hair_report = facial_hair.bake_layer(hair_texels, yy, xx, res, covered, (lids[triangles[t]]*b).sum(1) if len(lids) == len(vertices) else None)
+        layer, hair_report = facial_hair.bake_layer(hair_texels, yy, xx, res, covered, (lids[triangles[t]]*b).sum(1) if len(lids) == len(neutral) else None)
         Image.fromarray(layer).save(out/facial_hair.NAME); manifest['maps']['facial_hair'] = facial_hair.NAME; manifest['facial_hair'] = hair_report
         manifest['semantics']['facial_hair'] = 'sRGB hair colour, straight alpha, over basecolor (which is hair-free)'
     if protect_front:

@@ -317,6 +317,24 @@ def lip_mask(labels, confidence, rgb=None, ipd=None):
     return mask
 
 
+CLOTH, HAIR_BAND, EYE_OPENING, MOUTH_OPENING, MOUTH_RIM = 20, 40, 80, 160, 240     # values of face_openings
+
+
+def face_openings(labels, confidence, rim=None, band=None):
+    """uint8 mask of the photo's pixels between the lids (EYE_OPENING), between the lips (MOUTH_OPENING), and of the skin and lips that are
+    left out of the bake only because they are close to an open mouth (rim: MOUTH_RIM) or to hair and clothes (band: HAIR_BAND). The last two
+    are there because of the shade in such places, which an estimated skin colour does not have (learned_colour.attach, openings.cover).
+    CLOTH: clothes and necklaces themselves (facial_hair.off_cloth)."""
+    labels, sure = np.asarray(labels), np.asarray(confidence) >= .5
+    out = np.where(np.isin(labels, [15, 16]) & sure, CLOTH, 0).astype(np.uint8)
+    if band is not None:
+        out[band] = HAIR_BAND
+    if rim is not None:
+        out[rim] = MOUTH_RIM
+    out[np.isin(labels, [4, 5]) & sure] = EYE_OPENING; out[(labels == 11) & sure] = MOUTH_OPENING
+    return out
+
+
 def background_exclusions(views, out, guard=SKIN_PRIOR_BG_GUARD_PX, foreign_boundary=True):
     """Remove the photo background (face parser) from the skin bake so backdrop pixels at the head's
     outline are refilled by the texture prior instead of baked in as grey or white patches.
@@ -324,32 +342,34 @@ def background_exclusions(views, out, guard=SKIN_PRIOR_BG_GUARD_PX, foreign_boun
     import os
     from PIL import Image
     from scipy.ndimage import binary_dilation
-    from ..face_parsing import FaceParser
+    from ..face_parsing import FaceParser, parse_face
     from .occlusion import skin_bake_mask
     foreign_boundary = foreign_boundary and os.environ.get('VHUMAN_MASK_BOUNDARY', '1') != '0'
     result = []
     with FaceParser() as parser:
         for i, view in enumerate(views):
             rgb = np.asarray(Image.open(view['image_path']).convert('RGB'))
-            labels, confidence = parser.predict(rgb)
+            labels, confidence = parse_face(parser, rgb, view.get('anchors'))
             excluded = skin_bake_mask(labels, confidence)
             excluded |= binary_dilation(np.isin(labels, [0, 16, 17, 18]) & (confidence >= .5), iterations=guard)
-            report = None
-            mouth_guard = float(os.environ.get('VHUMAN_MOUTH_GUARD', MOUTH_GUARD_IPD))
-            if mouth_guard > 0:
-                excluded |= open_mouth_guard(labels, confidence, _view_ipd(view, labels, confidence), mouth_guard)
-            if foreign_boundary:
-                extra, report = foreign_boundary_mask(rgb, labels, confidence, _view_ipd(view, labels, confidence))
-                excluded |= extra
             if view.get('exclusion_mask_path'):
                 excluded |= np.asarray(Image.open(view['exclusion_mask_path']).convert('L')) > 0
+            report = band = None
+            if foreign_boundary:
+                extra, report = foreign_boundary_mask(rgb, labels, confidence, _view_ipd(view, labels, confidence))
+                band = extra & ~excluded; excluded |= extra
+            mouth_guard = float(os.environ.get('VHUMAN_MOUTH_GUARD', MOUTH_GUARD_IPD)); rim = np.zeros(labels.shape, bool)
+            if mouth_guard > 0:
+                rim = open_mouth_guard(labels, confidence, _view_ipd(view, labels, confidence), mouth_guard) & ~excluded; excluded |= rim
+            opath = Path(out)/f'openings_{i}.png'
+            Image.fromarray(face_openings(labels, confidence, rim, band)).save(opath)
             path = Path(out)/f'background_exclusion_{i}.png'
             Image.fromarray(excluded.astype(np.uint8)*255).save(path)
             fpath = Path(out)/f'foreign_near_{i}.png'
             Image.fromarray(foreign_proximity_mask(labels, confidence, _view_ipd(view, labels, confidence)).astype(np.uint8)*255).save(fpath)
             lpath = Path(out)/f'lips_{i}.png'
             Image.fromarray(lip_mask(labels, confidence, rgb, _view_ipd(view, labels, confidence))).save(lpath)
-            result.append(dict(view, exclusion_mask_path=str(path), foreign_mask_path=str(fpath), lip_mask_path=str(lpath),
+            result.append(dict(view, exclusion_mask_path=str(path), foreign_mask_path=str(fpath), lip_mask_path=str(lpath), openings_mask_path=str(opath),
                                **({'foreign_boundary': report} if report else {})))
     return result
 
@@ -566,7 +586,7 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
             full_report=dict(bake_views[0]['full_resolution'],source_sha256=observations.sha256(full_image),use='texture sampling of the front view only')
         if learned:                                                       # after the enlargement: the model reads the photo at the size it is baked from
             from . import learned_colour
-            bake_views,learned_report=learned_colour.learned_views(bake_views,staging,skin_estimator)
+            bake_views,learned_report=learned_colour.learned_views(bake_views,staging,skin_estimator,px_mm=learned_colour.pixel_mm(bake_cams[0],captured[0]))
         material = materials.bake_portrait(captured,src.triangles,src.triangle_uvs,bake_views,bake_cams,staging,res=texture_res,roughness=roughness,f0=f0,spatial_materials=spatial_materials,
                                           protect_front=protect_front,skin_prior=skin_prior,
                                           # With a texture prior, grazing front-view texels (highlight and background bleed) are refilled.

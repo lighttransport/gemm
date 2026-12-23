@@ -16,10 +16,10 @@ from .baking import sample, seam_correct
 def skin_textures(candidate, scene, assets, description, out):
     candidate, scene, out = map(Path, (candidate, scene, out))
     result = {name: candidate/('skin_'+name+'.png') for name in ('basecolor', 'normal', 'orm')}
-    from ..reconstruction.facial_hair import preview_colour
-    base = np.array(preview_colour(candidate).convert('RGB'))          # with the facial-hair layer, when there is one
+    from ..reconstruction.facial_hair import preview_map
+    base = np.array(preview_map(candidate, 'basecolor').convert('RGB'))          # with the facial-hair layer, when there is one
     normal = np.array(Image.open(result['normal']).convert('RGB'))
-    orm = np.array(Image.open(result['orm']).convert('RGB'))
+    orm = np.array(preview_map(candidate, 'orm').convert('RGB'))
     if base.shape != normal.shape or base.shape != orm.shape or base.shape[0] != base.shape[1]:
         raise ValueError('mobile skin atlases must have matching square dimensions')
     resolution = len(base); uv = assets['skin_uvs']; triangles = assets['skin_triangles']

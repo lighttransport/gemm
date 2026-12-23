@@ -66,6 +66,8 @@ def render(candidate, out, *, device='hip', preset='draft', accessories='keep',
         raise ValueError('exposure must be -3..3 EV and SSS weight 0..1')
     if quality not in QUALITY or any(a not in ABLATIONS for a in ablate):
         raise ValueError('quality must be baseline/full; ablate entries must be stage ids 2a..2f')
+    if skin_normal_map and (quality!='full' or '2c' in ablate):
+        raise ValueError("the baseline skin ignores the normal map: skin_normal_map needs quality='full' (with stage 2c)")
     from . import skin_profile
     material_overrides=skin_profile.default_overrides(quality,ablate,material_overrides)
     skin_profile.preflight(dict(quality=quality,ablate=ablate,material_overrides=material_overrides))

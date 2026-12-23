@@ -11,6 +11,8 @@ relief/swap: relief finer than a few mm is taken from the photo instead of the a
 belong to this person). With perfect normals on five test heads, seen from the front: relief correlates .82 with the truth at
 .87 of its strength, against .64 and .78 when added, and .23 and .44 with the average map alone (2026-12-23).
 """
+import os
+
 import numpy as np
 from scipy.ndimage import gaussian_filter
 
@@ -25,7 +27,8 @@ def sample(normals, pixels):
     u = pixels[:, 0]-.5; v = pixels[:, 1]-.5
     n = np.stack([map_coordinates(normals[..., c].astype(np.float32), [v, u], order=1, mode='constant') for c in range(3)], 1)
     ok = (u >= 0) & (u < w-1) & (v >= 0) & (v < h-1)
-    return n/np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-6), ok
+    size = np.linalg.norm(n, axis=1, keepdims=True)
+    return n/np.maximum(size, 1e-6), ok & (size[:, 0] > .5)                # zero: nothing known (learned_colour)
 
 
 def world_normals(net, cam):
@@ -102,13 +105,15 @@ def _ramp(x, lo, hi):
 
 
 def relief(surface, triangles, triangle_uvs, t, b, yy, xx, res, cam, normals, conf, *, keep=None, texel_mm=None, trust=(.05, .3),
-           agree_deg=(20., 35.), step=.35, step_reach_mm=2., step_grow_mm=2.):
+           agree_deg=(20., 35.), step=.35, step_reach_mm=2., step_grow_mm=2., folds=None, hidden=None, hidden_reach_mm=12.):
     """Tangent-space normal xy (res,res,2) of one view, how far to trust it (res,res) and a report.
 
     conf: the view's texel confidence, trusted between the two `trust` values. Two checks, because the fitted head is a few mm off:
     texels whose normal, averaged over 1.5 mm, turns away from the mesh by more than agree_deg show another part of the head; and
     where the normal changes by more than `step` across 2 x step_reach_mm, one part ends in front of another (jaw over neck). Left
-    in, that edge became a second jaw line below the first. keep: texels exempt from the second check (lips, which meet there)."""
+    in, that edge became a second jaw line below the first. keep: texels exempt from the second check (lips, which meet there).
+    folds, hidden: texels where a sharp change may be a fold (fold_vertices), and texels that this view cannot show, behind another part
+    of the head or turned away. The second check passes the former unless they are within hidden_reach_mm of a patch of the latter: there nothing can end in front of something else, and a sharp change is a deep fold (lao's cheeks)."""
     from ..metahuman.normal_map import corner_frames, texel_frames
     p = (surface[triangles[t]]*b[..., None]).sum(1)
     frames = texel_frames(corner_frames(surface, triangles, triangle_uvs), t, b.astype(np.float64))
@@ -132,8 +137,28 @@ def relief(surface, triangles, triangle_uvs, t, b, yy, xx, res, cam, normals, co
         near = distance_transform_edt(~edge) <= texels(step_grow_mm)
         if keep is not None:
             near &= ~grid(np.asarray(keep, bool))
+        if folds is not None and hidden is not None and os.environ.get('VHUMAN_RELIEF_FOLDS', '1') != '0':
+            away = grid(np.asarray(hidden, bool)); r = int(round(texels(2.)))
+            away = distance_transform_edt(away) > r                         # not the thin strips at the lids
+            beside = distance_transform_edt(~away) <= texels(hidden_reach_mm) if away.any() else np.zeros(seen.shape, bool)
+            near &= beside | ~grid(np.asarray(folds, bool))
         weight = np.where(near, 0., weight)
     return xy, weight.astype(np.float32), dict(texel_mm=texel_mm, texels=int((weight > .5).sum()), edge_texels=int(edge.sum()))
+
+
+def fold_vertices(under=-.25, edge=.010):
+    """Per GNM skin_exterior vertex: True where a sharp change of the photographed normal is a fold of the skin. False on the nose, on the
+    neck and within `edge` metres of the jaw's underside, where one part of the head ends in front of another."""
+    from scipy.spatial import cKDTree
+    from ..rig.gnm_model import GNMModel
+    model = GNMModel(); ext = model.group('skin_exterior'); points = model.data['template_vertex_positions']; tri = model.data['triangles']
+    normal = np.zeros(points.shape); face = np.cross(points[tri[:, 1]]-points[tri[:, 0]], points[tri[:, 2]]-points[tri[:, 0]])
+    for c in range(3):
+        np.add.at(normal, tri[:, c], face)
+    normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-12)
+    lips = points[model.group('upper_lip') | model.group('lower_lip')]; low = points[:, 1] < lips[:, 1].min()
+    down = ext & low & ((normal[:, 1] < under) | (normal[:, 2] < 0) | (points[:, 1] < points[model.group('chin_region')][:, 1].min()))
+    return (~model.group('nose_region') & (cKDTree(points[down]).query(points)[0] > edge))[ext]
 
 
 def swap(prior_xy, xy, weight, texel_mm, *, band_mm=8., feather_mm=1.1, gain=1.):

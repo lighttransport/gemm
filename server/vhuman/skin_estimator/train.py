@@ -24,7 +24,7 @@ from . import DATA, TASK_NAMES
 from . import guard, model
 from .data import LightMix, Pasted, Resumed
 
-KEEP = ('data', 'photos', 'real_share', 'size', 'pixel_crop', 'batch', 'rank', 'lr', 'warmup', 'decay', 'seed', 'tasks', 'perceptual', 'average')
+KEEP = ('data', 'photos', 'tones', 'even_tones', 'real_share', 'size', 'pixel_crop', 'batch', 'rank', 'lr', 'warmup', 'decay', 'seed', 'tasks', 'perceptual', 'pattern', 'average')
 
 
 class Mixed(torch.utils.data.Dataset):
@@ -73,12 +73,32 @@ def store_blocks(transformer, count):
     transformer._gradient_checkpointing_func = lambda block, *x: block(*x) if id(block) in kept else checkpoint(block, *x, use_reentrant=False)
 
 
-def image_loss(pred, target, weight, task, vgg, perceptual):
-    """pred, target (B,3,H,W) in [-1, 1]; weight (B,1,H,W). Returns per-item loss and L1 (in 0..1 units)."""
-    l1 = ((pred-target).abs()*weight).sum((1, 2, 3))/(3*weight.sum((1, 2, 3)).clamp_min(1.))/2
-    loss = l1
+def pattern_loss(pred, target, weight, cells=(1, 8, 32)):
+    """Per item: how far the skin's colour pattern is off once its overall brightness and tint are right, at three scales.
+
+    The overall tone of a face is the most uncertain part of the answer. An absolute loss follows the sign of the error, so that part
+    decides the gradient everywhere, and a small steady one, like skin at a slant 5 % too red, stays for thousands of steps."""
+    w = weight*(weight > .2); code = lambda x: (x*.5+.5).clamp_min(.03).log()                    # skin only, not the backdrop
+    e = code(pred)-code(target); total = w.sum((2, 3), keepdim=True).clamp_min(1.); e = e-(e*w).sum((2, 3), keepdim=True)/total
+    out = 0.
+    for n in cells:
+        ew, wn = (torch.nn.functional.avg_pool2d(x, n) for x in (e*w, w)) if n > 1 else (e*w, w)
+        out = out+ew.abs().sum((1, 2, 3))/(3*wn.sum((1, 2, 3)).clamp_min(1./n**2))
+    return out/len(cells)
+
+
+def image_loss(pred, target, weight, task, vgg, perceptual, pattern=None):
+    """pred, target (B,3,H,W) in [-1, 1]; weight (B,1,H,W); pattern: weight of pattern_loss per item (colour only). Returns per-item loss
+    and L1 (in 0..1 units)."""
+    error = (pred-target).abs()/2; mean = lambda x: (x*weight).sum((1, 2, 3))/(3*weight.sum((1, 2, 3)).clamp_min(1.))
+    l1 = mean(error)
+    # Hair masks: squared error. The absolute one answers "none" wherever hair is less likely than not; after 3750 steps the pilot had not
+    # found one eyebrow. The squared one answers with the likely share.
+    loss = torch.where(task == 2, 3*mean(error**2), l1)
+    if pattern is not None:
+        loss = loss+pattern*(task == 0)*pattern_loss(pred, target, weight)
     if perceptual > 0:
-        scale = torch.tensor([1., .5, 0.], device=pred.device)[task]      # hair masks: L1 only
+        scale = torch.tensor([1., .5, 0.], device=pred.device)[task]      # not for hair masks
         if (scale > 0).any():
             loss = loss+perceptual*scale*vgg(pred.clamp(-1.2, 1.2), target, weight)
     return loss, l1
@@ -105,6 +125,19 @@ def cut_window(x, at, cells, scale=1):
     return torch.stack([y[..., r*scale:r*scale+n, c*scale:c*scale+n] for y, (r, c) in zip(x, at)])
 
 
+def retone(answer, tone, skin):
+    """An sRGB answer (B, 3, H, W in -1..1) with its skin moved to mean luminance `tone` (B; NaN: unchanged), along the line on which skins go from dark
+    to light: red falls and blue rises against green (photo_tone.SLOPE). skin (B, 1, H, W) is the soft head mask; the rest keeps its colour."""
+    from .photo_tone import SLOPE
+    lum = answer.new_tensor([.2126, .7152, .0722]); x = ((answer.float()+1)/2).clamp(0, 1)
+    lin = torch.where(x <= .04045, x/12.92, ((x+.055)/1.055)**2.4); w = (skin > .8).float()
+    mean = (lin*w).sum((2, 3))/w.sum((2, 3)).clamp_min(1.); more = (tone/(mean @ lum).clamp_min(1e-3)).clamp(.25, 4.)
+    gain = more[:, None]**torch.stack([torch.full_like(lum[0], v) for v in (1-SLOPE, 1., 1+SLOPE)]); gain = gain*(more*(mean @ lum)/((mean*gain) @ lum).clamp_min(1e-6))[:, None]
+    gain = torch.where(torch.isfinite(gain) & (w.sum((2, 3)) > 0), gain, 1.)[..., None, None]
+    lin = (lin*(1+(gain-1)*((skin-.5)/.4).clamp(0, 1))).clamp(0, 1)                              # the soft rim of the mask lies on the backdrop
+    return torch.where(lin <= .0031308, 12.92*lin, 1.055*lin.clamp_min(1e-8)**(1/2.4)-.055).to(answer.dtype)*2-1
+
+
 def train_step(nets, batch, params, a, *, target_from_model=False, rng=None):
     """Forward and both backward passes for one batch; gradients are left in params. Returns (loss, per-item L1, prediction).
 
@@ -120,7 +153,10 @@ def train_step(nets, batch, params, a, *, target_from_model=False, rng=None):
             k = batch['real'].to(dev)
             with model.amp(dev):
                 clean = model.predict(transformer, model.encode(vae, target[k]), prompts[task[k]])
-            target = target.clone(); target[k] = model.decode(vae, clean).clamp(-1, 1)
+            own = model.decode(vae, clean).clamp(-1, 1)
+            if 'tone' in batch:                               # with the skin as bright as white cloth in the photo says (photo_tone.py)
+                own = retone(own, batch['tone'].to(dev)[k], batch['skin'].to(dev)[k])
+            target = target.clone(); target[k] = own.to(target.dtype)
     with model.amp(dev):
         z = model.predict(transformer, z0, prompts[task])
     leaf = z.detach().requires_grad_(True); part = leaf; crop = a.pixel_crop
@@ -129,7 +165,8 @@ def train_step(nets, batch, params, a, *, target_from_model=False, rng=None):
         part = cut_window(leaf, at, cells); target, weight = (cut_window(x, at, cells, model.GRID) for x in (target, weight))
         rim = torch.zeros_like(weight); rim[..., 8:-8, 8:-8] = 1.; weight = weight*rim       # the decoder sees no neighbours there
     pred = model.decode(vae, part)
-    loss, l1 = image_loss(pred, target, weight, task, vgg, a.perceptual)
+    pattern = a.pattern*(~batch['real']).float().to(dev) if a.pattern > 0 else None                # photos come without a skin mask
+    loss, l1 = image_loss(pred, target, weight, task, vgg, a.perceptual, pattern)
     loss.mean().backward()
     z.backward(leaf.grad)
     return loss.detach(), l1.detach(), pred.detach()
@@ -196,8 +233,8 @@ def build(a, device='cuda'):
 
 
 def datasets(a):
-    renders = LightMix(a.data, 'train', a.size, tasks=a.tasks, seed=a.seed, backgrounds=sorted(glob.glob(a.backgrounds)) if a.backgrounds else ()) if a.data else None
-    photos = Pasted(sorted(glob.glob(a.photos)), a.size, seed=a.seed) if a.photos else None
+    renders = LightMix(a.data, 'train', a.size, tasks=a.tasks, seed=a.seed, backgrounds=sorted(glob.glob(a.backgrounds)) if a.backgrounds else (), even_tones=a.even_tones) if a.data else None
+    photos = Pasted(sorted(glob.glob(a.photos)), a.size, seed=a.seed, tones=a.tones, answers=a.answers) if a.photos else None
     if renders is None and photos is None:
         raise SystemExit('give --data and/or --photos')
     return Mixed(renders, photos, a.real_share, a.seed)
@@ -209,7 +246,7 @@ def loop(a, log=print):
     if state is not None:
         old = json.loads((state/'state.json').read_text())
         now = json.loads(json.dumps({k: getattr(a, k) for k in KEEP}))
-        diff = [k for k in KEEP if old['config'].get(k) != now[k]]
+        diff = [k for k in KEEP if old['config'].get(k, parser().get_default(k)) != now[k]]           # runs from before an option had its default
         if diff and not a.allow_change:
             raise SystemExit(f'{state} was trained with other settings ({", ".join(diff)}); use another --out or --allow-change')
         start = old['step']
@@ -276,6 +313,9 @@ def parser():
     p.add_argument('--out', required=True)
     p.add_argument('--data', default=None, help=f'one-light MetaHuman renders ({DATA})')
     p.add_argument('--photos', default=None, help='glob of real portraits for the pasted-shadow batches')
+    p.add_argument('--tones', default=None, help='tone.json of photo_tone.py: measured skin brightness of the photos; the ones it holds out are not used')
+    p.add_argument('--answers', default=None, help="folder with the estimator's earlier albedo and masks of the photos (with --tones)")
+    p.add_argument('--even-tones', action='store_true', help='draw light and dark skinned renders equally often')
     p.add_argument('--backgrounds', default=None, help='glob of images used as blurred backgrounds')
     p.add_argument('--real-share', type=float, default=.15)
     p.add_argument('--real-target', choices=('model', 'photo'), default='model', help='what a pasted-shadow photo must match')
@@ -290,6 +330,7 @@ def parser():
     p.add_argument('--warmup', type=int, default=200)
     p.add_argument('--decay', type=int, default=20000)
     p.add_argument('--perceptual', type=float, default=.2)
+    p.add_argument('--pattern', type=float, default=0., help='weight of the colour pattern without the overall tone (pattern_loss), rendered images only')
     p.add_argument('--average', type=float, default=.999, help='decay per step of the running mean of the weights (0 = none)')
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--init', default=None, help='LoRA file to start from')

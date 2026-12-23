@@ -196,23 +196,56 @@ def test_pack_round_trip(setup, tmp_path):
     lights = json.loads((d/'lights.json').read_text()); assert list(lights['cameras']) == sorted(look['cameras']) and len(lights['cameras']['c00']) == 14
 
 
-@pytest.mark.parametrize('damage, words', [('stray light', 'lit in the background'), ('no skin matte', 'skin covers only'), ('changed on the way', 'changed while'), ('missing file', 'c01.exr')])
+@pytest.mark.parametrize('damage, words', [('stray light', 'lit in the background'), ('no skin matte', 'skin covers only'), ('changed on the way', 'changed while'), ('missing file', 'c01.exr'),
+                                           ('lights off', 'reach nothing')])
 def test_bad_raw_looks_are_not_published(setup, tmp_path, damage, words):
     look = the_look(setup[3]); raw = tmp_path/'_raw'/look['look_id']; fake_raw(raw, look)
     if damage == 'missing file':
         (raw/'c01.exr').unlink()
     else:
-        f = raw/{'stray light': 'c01.exr', 'no skin matte': 'maps.exr', 'changed on the way': 'c03.exr'}[damage]; a = OpenEXR.File(str(f)).parts[0].channels['RGBA'].pixels.copy()
+        f = raw/{'stray light': 'c01.exr', 'no skin matte': 'maps.exr', 'changed on the way': 'c03.exr', 'lights off': 'c01.exr'}[damage]; a = OpenEXR.File(str(f)).parts[0].channels['RGBA'].pixels.copy()
         if damage == 'stray light':
             a[:3, :3, :3] = .5
         elif damage == 'changed on the way':
             a[3*SIZE:, 2*SIZE:3*SIZE] *= 1.1
+        elif damage == 'lights off':
+            a[:SIZE, :, :3] = 0                                              # lights 0 to 3
         else:
             a[:, 3*SIZE:4*SIZE] = 0
         OpenEXR.File({'compression': OpenEXR.NO_COMPRESSION, 'type': OpenEXR.scanlineimage}, {'RGBA': a}).write(str(f))
     lid, state, *_ = ep.pack_look(look, SIZE, tmp_path, params=dict(coefficients=[0.], eyes={}))
     assert words in state and not (tmp_path/'train'/lid).exists() and not any((tmp_path/'_tmp').iterdir())
     assert json.loads((raw/'record.json').read_text())['ok'] is False and (raw/'c00.exr').exists()                                  # rendered again next time
+
+
+def test_a_hair_tip_in_a_strong_light_is_not_a_stray_object(setup, tmp_path):
+    look = the_look(setup[3]); raw = tmp_path/'_raw'/look['look_id']; fake_raw(raw, look); f = raw/'c01.exr'; a = OpenEXR.File(str(f)).parts[0].channels['RGBA'].pixels.copy()
+    maps = OpenEXR.File(str(raw/'maps.exr')).parts[0].channels['RGBA'].pixels; some = np.maximum(maps[SIZE:2*SIZE, 3*SIZE:4*SIZE, :3].max(-1), maps[SIZE:2*SIZE, 4*SIZE:5*SIZE, :3].max(-1)) > 0
+    edge = np.argwhere(~some & (np.roll(some, 2, 1) | np.roll(some, -2, 1)))[0]; a[edge[0], edge[1], :3] = .05
+    OpenEXR.File({'compression': OpenEXR.NO_COMPRESSION, 'type': OpenEXR.scanlineimage}, {'RGBA': a}).write(str(f))
+    assert ep.pack_look(look, SIZE, tmp_path, params=dict(coefficients=[0.], eyes={}))[1] == 'ok'
+
+
+def test_a_light_that_misses_the_picture_is_fine(setup, tmp_path):
+    look = the_look(setup[3]); raw = tmp_path/'_raw'/look['look_id']; fake_raw(raw, look); f = raw/'c01.exr'; a = OpenEXR.File(str(f)).parts[0].channels['RGBA'].pixels.copy()
+    a[3*SIZE:, :SIZE, :3] = 0                                                # light 12
+    OpenEXR.File({'compression': OpenEXR.NO_COMPRESSION, 'type': OpenEXR.scanlineimage}, {'RGBA': a}).write(str(f))
+    lid, state, *_ = ep.pack_look(look, SIZE, tmp_path, params=dict(coefficients=[0.], eyes={}))
+    assert state == 'ok' and ep.read_half(tmp_path/'train'/lid/'c01_L12.exr').max() == 0
+
+
+def test_single_pixels_without_a_normal_are_fine(setup, tmp_path):
+    """Two surfaces that face away from each other inside one pixel leave it without a direction; that must not cost the whole look."""
+    cv2 = pytest.importorskip('cv2'); look = the_look(setup[3]); fake_raw(tmp_path/'_raw'/look['look_id'], look)
+    lid, state, _, _ = ep.pack_look(look, SIZE, tmp_path, params=dict(coefficients=[0.], eyes={})); assert state == 'ok'
+    d = tmp_path/'train'/lid; f = d/'c00_normal.exr'; ys, xs = np.nonzero(cv2.imread(str(d/'c00_masks.png'), cv2.IMREAD_UNCHANGED)[..., 2] > 250); good = ep.read_half(f)
+    for count, value, fine in ((3, 0., True), (len(ys)//4, 0., False), (1, .5, False)):
+        n = good.copy(); n[ys[:count], xs[:count]] *= value; ep.write_half(f, n)
+        if fine:
+            ep.verify_look(d, look, SIZE)
+        else:
+            with pytest.raises(ValueError, match='unit length'):
+                ep.verify_look(d, look, SIZE)
 
 
 def test_paint_cover_on_any_skin_colour():

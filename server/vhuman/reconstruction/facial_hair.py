@@ -3,7 +3,7 @@
 The estimator (server/vhuman/skin_estimator) returns the skin without hair and a coarse hair mask; the photo shows both. With the
 light divided out, every photo pixel lies between the skin colour behind it and the colour of the hair in front of it, so the
 coverage of single strands can be solved (`matte`). The bake writes the result as skin_facial_hair.png: sRGB hair colour, straight
-alpha. skin_basecolor.png stays hair-free. Previews put the layer back on (`preview_colour`, and a mix node in Cycles) unless
+alpha. skin_basecolor.png stays hair-free. Previews put the layer back on (`preview_map`, and mix nodes in Cycles) unless
 VHUMAN_FACIAL_HAIR=0 or the caller switches it off; strands can replace it.
 """
 import os
@@ -17,6 +17,7 @@ from .reference import linear_to_srgb, srgb_to_linear
 
 NAME = 'skin_facial_hair.png'
 LUM = np.array([.2126, .7152, .0722])
+ROUGH, GLOSS = .85, .25        # hair breaks up the reflection of the skin under it: its roughness, and what is left of the shine (also in cycles_scene.py)
 
 
 def enabled(choice=None):
@@ -78,11 +79,12 @@ def shading(photo, skin, cover, *, sigma, skin_seen=None):
     return out, dark
 
 
-def matte(photo, skin, mask, skin_seen=None, *, sigma=None, support=(.01, .06)):
+def matte(photo, skin, mask, skin_seen=None, *, sigma=None, support=(.06, .16)):
     """Hair colour (H, W, 3) and coverage (H, W) from the photo and the hair-free skin colour, all linear.
 
     mask: estimated facial-hair coverage 0..1. It decides how much hair there is (at least, in a full beard); the photo decides which pixels carry it.
-    skin_seen: weight of pixels that show face skin or facial hair (0 on scalp hair, eyes, background)."""
+    skin_seen: weight of pixels that show face skin or facial hair (0 on scalp hair, eyes, background).
+    support: mask values below the first are no hair (bare skin reads .02-.05), above the second they count fully."""
     photo, skin = np.asarray(photo, float), np.asarray(skin, float); h, w = mask.shape
     sigma = max(h, w)*.012 if sigma is None else sigma
     seen = np.ones((h, w)) if skin_seen is None else np.asarray(skin_seen, float); mask = np.clip(np.asarray(mask, float), 0, 1)*seen
@@ -99,7 +101,9 @@ def matte(photo, skin, mask, skin_seen=None, *, sigma=None, support=(.01, .06)):
         contrast = np.linalg.norm(hair-skin, axis=-1)/np.maximum(np.linalg.norm(skin, axis=-1), 1e-4)
         y = np.maximum(hair@LUM, 1e-4)[..., None]; warm = np.clip((hair[..., :1]-hair[..., 2:])/(.15*y), 0, 1)
         goal = (np.minimum(y[..., 0], .8*limit) if dark else np.maximum(y[..., 0], 1.2*limit)).clip(.004, 1)[..., None]
-        hair = np.clip((y+(hair-y)*warm)*goal/y, 0, 1)                         # hair is grey or warm, never bluish
+        tint = np.maximum(y+(hair-y)*warm, 0)                                  # hair is grey or warm, never bluish; at most auburn: in near-black pixels
+        tint = np.maximum(tint, tint.max(-1, keepdims=True)*np.array([0, .33, .18]))
+        hair = np.clip(tint/np.maximum((tint@LUM)[..., None], 1e-6)*goal, 0, 1)     # the ratio of the channels is noise (a red brow, s1, 2026-12-23)
         axis = hair-skin; alpha = np.clip(((flat-skin)*axis).sum(-1)/np.maximum((axis**2).sum(-1), 1e-6), 0, 1); alpha = alpha*sure+cover*(1-sure)
         for _ in range(3):                                                     # as much hair as the mask says, pixel pattern as in the photo
             have = blur(alpha, 1.5*sigma)
@@ -108,12 +112,18 @@ def matte(photo, skin, mask, skin_seen=None, *, sigma=None, support=(.01, .06)):
     return hair, alpha*room*room*(3-2*room)*seen*np.clip((contrast-.1)/.15, 0, 1)      # hair of the skin's own colour cannot be told apart
 
 
+def face_seen(facial, scalp, head):
+    """Weight of photo pixels that show the face or hair on it, from the three masks of the estimator: 0 on cloth and background, and where
+    there is more scalp hair than facial hair. A dense beard reads .1-.2 as scalp hair as well and must not lose its density for it."""
+    return np.clip(head/.6, 0, 1)*np.clip(1-np.maximum(scalp-facial, 0)/.3, 0, 1)
+
+
 def from_view(view, pixels):
     """Hair colour and coverage per texel from a view that carries 'photo_path' and 'hair_masks_path' (learned_colour.learned_views)
     next to its estimated skin colour. pixels (N, 2): where each texel falls in the view."""
     read = lambda key: np.asarray(Image.open(view[key]).convert('RGB'), np.float32)/255
-    masks = read('hair_masks_path')
-    colour, alpha = matte(srgb_to_linear(read('photo_path')), srgb_to_linear(read('image_path')), masks[..., 0], np.clip(masks[..., 0]+masks[..., 2], 0, 1))
+    facial, scalp, head = np.moveaxis(read('hair_masks_path'), -1, 0)           # head: its surface, also under hair; cloth and background are 0
+    colour, alpha = matte(srgb_to_linear(read('photo_path')), srgb_to_linear(read('image_path')), facial, face_seen(facial, scalp, head))
     from scipy.ndimage import map_coordinates
     at = [pixels[:, 1]-.5, pixels[:, 0]-.5]; take = lambda x: map_coordinates(x, at, order=1, mode='nearest')
     a = np.clip(take(alpha), 0, 1); c = np.stack([take(colour[..., k]*alpha) for k in range(3)], -1)/np.maximum(a, 1e-6)[:, None]
@@ -128,6 +138,15 @@ def off_lids(near=.006, far=.009):
     model = GNMModel(); exterior = model.group('skin_exterior'); points = model.data['template_vertex_positions']
     d = cKDTree(points[model.group('eye_sockets')]).query(points[exterior])[0]
     return np.clip((d-near)/(far-near), 0, 1)
+
+
+def off_cloth(cloth, px_mm, near=2., far=8.):
+    """Weight per photo pixel: 0 on clothes and up to `near` mm beside them, 1 from `far` mm on. The dark line along a collar looks like hair to
+    the estimator (.1-.4 in its mask; varas, 2026-12-23), and a beard that reaches the shirt may as well end in a soft edge there."""
+    if not cloth.any():
+        return np.ones(cloth.shape, np.float32)
+    away = cv2.distanceTransform(np.uint8(~cloth), cv2.DIST_L2, 5)*px_mm
+    return np.clip((away-near)/(far-near), 0, 1)
 
 
 def bake_layer(texels, yy, xx, res, covered, keep=None):
@@ -157,6 +176,24 @@ def preview_colour(folder, choice=None):
     if not (enabled(choice) and (folder/NAME).is_file()):
         return base
     return Image.fromarray(composite(np.asarray(base.convert('RGB')), np.asarray(Image.open(folder/NAME).convert('RGBA'))))
+
+
+def preview_map(folder, channel, choice=None):
+    """The map skin_<channel>.png as a preview shows it. Under facial hair the skin loses its shine, which would whiten dark brows."""
+    folder = Path(folder)
+    if channel == 'basecolor':
+        return preview_colour(folder, choice)
+    image = Image.open(folder/f'skin_{channel}.png')
+    if channel not in ('orm', 'specular') or not (enabled(choice) and (folder/NAME).is_file()):
+        return image
+    a = np.asarray(Image.open(folder/NAME).convert('RGBA').getchannel('A'), float)/255; x = np.array(image.convert('RGB' if channel == 'orm' else 'L'))
+    if a.shape != x.shape[:2]:
+        raise ValueError(f'the facial-hair layer does not have the size of the {channel} map')
+    if channel == 'orm':
+        x[..., 1] = np.uint8(x[..., 1]*(1-a)+ROUGH*255*a+.5)
+    else:
+        x = np.uint8(x*(1-(1-GLOSS)*a)+.5)
+    return Image.fromarray(x)
 
 
 def mirrored(colour, alpha, seen, *, feather=6.):

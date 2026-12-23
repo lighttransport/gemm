@@ -134,7 +134,10 @@ def skin(candidate, out):
 
 
 def sides(candidate, detail, out):
-    """Transfer fine cheek texture across UV islands in physical space."""
+    """Transfer fine cheek texture across UV islands in physical space.
+
+    Only for bakes without detail of their own on the filled skin: skin_prior.synthesize_detail does this better (turned with the
+    surface, no patch edges), and both together drew streaks on the ears. Then only the map of generated texels is written."""
     from ..rig.gnm_model import GNMModel
     from ..reconstruction import ear_texture as et
     from ..reconstruction.reference import srgb_to_linear
@@ -152,7 +155,13 @@ def sides(candidate, detail, out):
     src = np.flatnonzero(cheek & observed[valid] & (confidence > 64))
     dst = np.flatnonzero((ears | cheek) & ~observed[valid])
     synthetic = np.zeros_like(observed)
-    if len(src) >= 64 and len(dst):
+    material = candidate/'skin_material.json'
+    completion = json.loads(material.read_text()).get('completion') if material.is_file() else None
+    baked = ((completion or {}).get('fill_detail') or {}).get('status') == 'applied'
+    if baked:
+        yy, xx = np.nonzero(valid)
+        synthetic[yy[dst], xx[dst]] = True
+    elif len(src) >= 64 and len(dst):
         rng = np.random.default_rng(19)
         if len(src) > 32768:
             src = rng.choice(src, 32768, replace=False)
@@ -165,7 +174,8 @@ def sides(candidate, detail, out):
         synthetic[yy[dst], xx[dst]] = True
     Image.fromarray(base).save(out/'skin_basecolor.png')
     Image.fromarray(synthetic.astype(np.uint8)*255).save(out/'synthetic_detail.png')
-    return dict(seed=19, method='bounded cheek log residual on unobserved ear and lateral cheek skin',
+    return dict(seed=19, method='none: the bake added its own detail' if baked else
+                'bounded cheek log residual on unobserved ear and lateral cheek skin',
                 source_samples=len(src), synthetic_texels=int(synthetic.sum()),
                 ear_texels=int(ears.sum()), observed_ear_texels=int((observed[valid] & ears).sum()))
 
@@ -180,7 +190,9 @@ def assemble(candidate, root, out):
     manifest = validate_candidate(dst)
     shutil.copyfile(root/'sides/skin_basecolor.png', dst/'skin_basecolor.png')
     shutil.copyfile(root/'sides/synthetic_detail.png', dst/'skin_generated_support.png')
-    completion = dict(schema='vhuman.synthetic_skin_completion.v1', method='cheek_residual',
+    report = root/'sides/report.json'
+    baked = report.is_file() and json.loads(report.read_text()).get('method', '').startswith('none')
+    completion = dict(schema='vhuman.synthetic_skin_completion.v1', method='bake_fill_detail' if baked else 'cheek_residual',
                       new_view_evidence=False, source_geometry_sha256=manifest['geometry_sha256'],
                       basecolor_sha256=sha256(dst/'skin_basecolor.png'),
                       generated_support_sha256=sha256(dst/'skin_generated_support.png'))

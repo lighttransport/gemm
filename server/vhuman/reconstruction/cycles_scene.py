@@ -828,13 +828,14 @@ def run(request):
         raise ValueError('refined ear scene has no native animation bindings')
     color=image_node(nodes,out/'ear_color.png' if request.get('ear_color') else candidate/'skin_basecolor.png');skin_color=color.outputs['Color']
     hair_share=float((request.get('material_overrides') or {}).get('facial_hair',float(os.environ.get('VHUMAN_FACIAL_HAIR','1')!='0')))
+    hair_cover=None
     if hair_share>0 and (candidate/'skin_facial_hair.png').is_file():
         # facial hair is its own layer over the hair-free skin (reconstruction/facial_hair.py); material_overrides facial_hair=0 leaves it off
         layer=image_node(nodes,candidate/'skin_facial_hair.png');layer.image.alpha_mode='CHANNEL_PACKED'
         share=nodes.new('ShaderNodeMath');share.operation='MULTIPLY';share.inputs[1].default_value=hair_share;links.new(layer.outputs['Alpha'],share.inputs[0])
         over=nodes.new('ShaderNodeMix');over.data_type='RGBA';links.new(share.outputs['Value'],over.inputs['Factor'])
         socket=lambda sockets,name:next(s for s in sockets if s.name==name and s.type=='RGBA')
-        links.new(skin_color,socket(over.inputs,'A'));links.new(layer.outputs['Color'],socket(over.inputs,'B'));skin_color=socket(over.outputs,'Result')
+        links.new(skin_color,socket(over.inputs,'A'));links.new(layer.outputs['Color'],socket(over.inputs,'B'));skin_color=socket(over.outputs,'Result');hair_cover=share.outputs['Value']
     links.new(skin_color,node.inputs['Base Color'])
     if (out/'expression_appearance.npz').is_file():
         appearance=np.load(out/'expression_appearance.npz',allow_pickle=False)
@@ -881,6 +882,18 @@ def run(request):
     full=request.get('quality','baseline')=='full';ablate=set(request.get('ablate',[]))
     skin_full=full and '2c' not in ablate and (out/'skin_templates.npz').is_file()
     if skin_full:full_skin_graph(skin,node,bound,out,request)
+    if hair_cover is not None:
+        # hair breaks up the reflection of the skin under it, else the shine turns dark brows grey (same numbers as facial_hair.ROUGH, GLOSS)
+        def hair_math(operation,*values):
+            m=nodes.new('ShaderNodeMath');m.operation=operation
+            for slot,v in zip(m.inputs,values):
+                if hasattr(v,'links'):links.new(v,slot)
+                else:slot.default_value=v
+            return m.outputs['Value']
+        now=lambda name:node.inputs[name].links[0].from_socket if node.inputs[name].is_linked else node.inputs[name].default_value
+        for name in ('Specular IOR Level','Coat Weight'):
+            links.new(hair_math('MULTIPLY',now(name),hair_math('MULTIPLY_ADD',hair_cover,.25-1.,1.)),node.inputs[name])
+        rough=now('Roughness');links.new(hair_math('MULTIPLY_ADD',hair_cover,hair_math('SUBTRACT',.85,rough),rough),node.inputs['Roughness'])
     for kind, side in ((k,s) for k in ('side','ear') for s in ('left','right')):
         if kind+'_uv_'+side in data:
             layer=image_node(nodes,out/f'{kind}_{side}.png',linear=kind=='side')

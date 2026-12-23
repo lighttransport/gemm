@@ -105,11 +105,11 @@ class Estimator:
         self.each(1, lambda i: photo, lambda i, maps: got.update(maps), tasks)
         return got
 
-    def large(self, count, load, save, tasks=TASK_NAMES):
-        """`each` for photos of any size: beyond about 1.2K the photo is also read in tiles at its own resolution (split, fuse)."""
+    def large(self, count, load, save, tasks=TASK_NAMES, tile=TILE):
+        """`each` for photos of any size: beyond about 1.15 x tile the photo is also read in tiles at its own resolution (split, fuse)."""
         items = []; shapes = []
         for i in range(count):
-            photo = load(i); shapes.append(photo.shape[:2]); items += [(i, at, part) for at, part in split(photo)]
+            photo = load(i); shapes.append(photo.shape[:2]); items += [(i, at, part) for at, part in split(photo, tile)]
         got = [[] for _ in range(count)]; left = [sum(j == i for j, _, _ in items) for i in range(count)]
 
         def keep(n, maps):
@@ -131,6 +131,7 @@ def main(argv=None):
     p.add_argument('--weights', default=str(MODELS/'current'))
     p.add_argument('--out', required=True)
     p.add_argument('--tasks', nargs='+', default=list(TASK_NAMES), choices=TASK_NAMES)
+    p.add_argument('--tile', type=int, default=TILE, help='px the model sees at once: the whole photo reduced to this, and tiles of this size')
     p.add_argument('--cap-mib', type=int, default=11264)
     a = p.parse_args(argv)
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
@@ -138,7 +139,7 @@ def main(argv=None):
         def save(i, maps):
             for k, v in maps.items():
                 cv2.imwrite(str(out/f'{Path(a.photos[i]).stem}_{k}.png'), (v[..., ::-1]*255+.5).astype(np.uint8))
-        Estimator(a.weights).large(len(a.photos), lambda i: cv2.imread(a.photos[i], cv2.IMREAD_COLOR)[..., ::-1].astype(np.float32)/255, save, a.tasks)
+        Estimator(a.weights).large(len(a.photos), lambda i: cv2.imread(a.photos[i], cv2.IMREAD_COLOR)[..., ::-1].astype(np.float32)/255, save, a.tasks, a.tile)
         print(f'peak {torch.cuda.max_memory_reserved()/2**20:.0f} MiB')
 
 

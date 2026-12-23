@@ -89,6 +89,8 @@ def enlarge_view(view, camera, full, reference, out, index, *, max_side=4096):
     path = out/f'bake_full_{index}.png'; big.save(path); view['image_path'] = str(path)
     if view.get('lip_mask_path'):                                       # keeps its values: upper and lower lip
         p = out/f'full_lip_mask_{index}.png'; Image.fromarray(grow(np.asarray(Image.open(view['lip_mask_path']).convert('L')), Image.NEAREST)).save(p); view['lip_mask_path'] = str(p)
+    if view.get('openings_mask_path'):
+        p = out/f'full_openings_{index}.png'; Image.fromarray(grow(np.asarray(Image.open(view['openings_mask_path']).convert('L')), Image.NEAREST)).save(p); view['openings_mask_path'] = str(p)
     for key in ('exclusion_mask_path', 'foreign_mask_path', 'silhouette_mask_path'):
         if view.get(key):
             m = np.asarray(Image.open(view[key]).convert('L')); p = out/f'full_{key[:-10]}_{index}.png'

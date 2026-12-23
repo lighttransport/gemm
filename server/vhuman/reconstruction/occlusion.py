@@ -13,8 +13,9 @@ def parsing_masks(view, out, parser, *, strict_skin=False):
     """Image-only masks, computed before fitting; manual annotations win."""
     from scipy.ndimage import binary_dilation
     from pathlib import Path
+    from ..face_parsing import parse_face
     image = np.asarray(Image.open(view['image_path']).convert('RGB'))
-    labels, confidence = parser.predict(image)
+    labels, confidence = parse_face(parser, image, view.get('anchors'))
     occluders = np.isin(labels, [6, 9, 15, 16, 17, 18])
     exclusion = binary_dilation(occluders, iterations=2) | (confidence < .4) | mouth_mask(labels,confidence)
     if strict_skin:

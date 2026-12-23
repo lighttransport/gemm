@@ -9,6 +9,7 @@ Pasted     a photo with synthetic cast shadows, shading, colour casts and shine 
 Item i is a pure function of (seed, i): resuming at step n gives the batches an uninterrupted run would have seen.
 """
 import json
+import os
 from pathlib import Path
 
 import cv2
@@ -68,8 +69,11 @@ def camera(lin, rng, *, degrade=True):
     y = tone_curve(lin, rng)
     grey = (y @ LUM)[..., None]
     y = np.clip(grey+(y-grey)*rng.uniform(.82, 1.2), 0, 1).astype(np.float32)
-    if not degrade:
-        return y
+    return wear(y, rng) if degrade else y
+
+
+def wear(y, rng):
+    """What happens to a photo on its way (float sRGB): resizing, blur, sharpening, noise, JPEG; each only sometimes."""
     h, w = y.shape[:2]
     if rng.random() < .35:                                     # upscaled small image
         s = rng.uniform(.4, .95)
@@ -188,31 +192,60 @@ def crop_box(rng, h, w, zoom, skin=None):
 
 
 class Pasted(torch.utils.data.Dataset):
-    """(altered photo, original photo) pairs from ordinary portraits; the albedo task only."""
+    """(altered photo, original photo) pairs from ordinary portraits; the albedo task only.
 
-    def __init__(self, photos, size, *, seed=0, length=1 << 30):
-        self.photos, self.size, self.seed, self.length = [str(p) for p in photos], size, seed, length
+    tones: tone.json of photo_tone.build, with the estimator's earlier albedo and masks of the same photos in `answers`. Then the photos held out
+    for testing are left out, the loss looks at the head, and where the skin's real brightness was measured the item carries it as 'tone' (mean
+    luminance the bare skin of this crop should have, else NaN). `measured` is the share of items with such a photo; dark and light skin come equally often."""
+
+    def __init__(self, photos, size, *, seed=0, length=1 << 30, tones=None, answers=None, measured=.7):
+        self.size, self.seed, self.length, self.answers, self.measured = size, seed, length, answers, measured
+        self.tones = json.loads(Path(tones).read_text()) if tones else {}
+        self.photos = [str(p) for p in photos if not tones or (Path(p).stem in self.tones and not self.tones[Path(p).stem]['test'])]
         if not self.photos:
             raise ValueError('no photos')
+        lum = np.array([self.tones.get(Path(p).stem, {}).get('lum') or np.nan for p in self.photos], float); known = np.isfinite(lum)
+        self.known = np.flatnonzero(known); self.other = np.flatnonzero(~known)
+        self.share = balance(np.log(lum[known]), .12) if known.any() else None
 
     def __len__(self):
         return self.length
 
+    def pick(self, rng):
+        if not len(self.known) or (len(self.other) and rng.random() >= self.measured):
+            return int(self.other[int(rng.integers(len(self.other)))])
+        return int(rng.choice(self.known, p=self.share))
+
     def __getitem__(self, i):
-        rng = np.random.default_rng((self.seed, 7, i))
-        img = cv2.imread(self.photos[int(rng.integers(len(self.photos)))], cv2.IMREAD_COLOR)[..., ::-1].astype(np.float32)/255
-        h, w = img.shape[:2]; box = crop_box(rng, h, w, float(np.clip(.8*self.size/min(h, w), .25, .8)))
-        clean = np.clip(cut([img], box, self.size, rng.random() < .5)[0], 0, 1)
+        rng = np.random.default_rng((self.seed, 7, i)); path = Path(self.photos[self.pick(rng)]); note = self.tones.get(path.stem)
+        read = lambda p: cv2.imread(str(p), cv2.IMREAD_COLOR)[..., ::-1].astype(np.float32)/255
+        img = read(path); h, w = img.shape[:2]; layers = [img]; zoom = float(np.clip(.8*self.size/min(h, w), .25, .8))
+        if note:
+            masks = read(Path(self.answers)/f'{path.stem}_masks.png'); layers += [masks, (linear(read(Path(self.answers)/f'{path.stem}_albedo.png')) @ LUM)[..., None]]
+        box = crop_box(rng, h, w, zoom, masks[..., 2] if note else None)
+        clean, *more = cut(layers, box, self.size, rng.random() < .5); clean = np.clip(clean, 0, 1); one = np.ones((self.size, self.size), np.float32)
+        head = weight = one; tone = np.nan
+        if note:
+            _, scalp, head = np.moveaxis(np.clip(more[0], 0, 1), -1, 0); weight = (.05+.95*head)*(1-.85*scalp); bare = (head > .8) & (scalp < .1)
+            if note['lum'] and bare.mean() > .02:              # brighter and darker parts of the face keep their place around the measured median
+                tone = note['lum']*float(more[1].reshape(self.size, self.size)[bare].mean())/note['answer']
         lin = alter_light(linear(clean), rng)*np.exp(rng.normal(0, .35))*np.exp(rng.normal(0, .06, 3))
-        dirty = camera(lin.astype(np.float32), rng)
-        one = np.ones((1, self.size, self.size), np.float32)
-        return dict(photo=to_tensor(dirty), target=to_tensor(clean), weight=torch.from_numpy(one), task=0, real=True)
+        dirty = camera(lin.astype(np.float32), rng); plane = lambda v: torch.from_numpy(np.ascontiguousarray(v, np.float32))[None]
+        return dict(photo=to_tensor(dirty), target=to_tensor(clean), weight=plane(weight), task=0, real=True, tone=np.float32(tone), skin=plane(head))
+
+
+def balance(x, width, target=None):
+    """Probability per item so that the values x are drawn evenly over their range (or like target(x)); no item more than 5 x its fair share."""
+    density = np.exp(-.5*((x[:, None]-x[None])/width)**2).mean(1); w = (np.ones(len(x)) if target is None else target(x))/density
+    w = w/w.mean(); w = np.minimum(w, 5.); return w/w.sum()
 
 
 class LightMix(torch.utils.data.Dataset):
-    """MetaHuman looks rendered one light at a time, under <root>/<split>/<look>/ (layout: metahuman/estimator_pack.py)."""
+    """MetaHuman looks rendered one light at a time, under <root>/<split>/<look>/ (layout: metahuman/estimator_pack.py).
 
-    def __init__(self, root, split, size, *, tasks=(.6, .25, .15), seed=0, length=1 << 30, backgrounds=(), task=None, room_share=.2):
+    even_tones: draw light and dark skin equally often (usual_tones). As generated, 39 % of the looks are darker than any but the darkest real skin."""
+
+    def __init__(self, root, split, size, *, tasks=(.6, .25, .15), seed=0, length=1 << 30, backgrounds=(), task=None, room_share=.2, even_tones=False):
         self.looks = sorted(p.parent for p in (Path(root)/split).glob('*/look.json'))
         if not self.looks:
             raise ValueError(f'no looks under {root}/{split}')
@@ -222,6 +255,8 @@ class LightMix(torch.utils.data.Dataset):
         self.groups = [(w, g) for w, g in self.groups if g]
         self.backgrounds = [str(p) for p in backgrounds]
         self.meta = {}
+        tone = look_tones(Path(root), split, self.looks) if even_tones else None
+        self.shares = [balance(np.array([lightness(tone[p.name]) for p in g]), 3., usual_tones) if even_tones and len(g) > 9 else None for _, g in self.groups]
 
     def __len__(self):
         return self.length
@@ -286,7 +321,7 @@ class LightMix(torch.utils.data.Dataset):
         lit, tint = self.lit(look, cam, rng, seen, mode, albedo)
         # automatic exposure follows the skin only partly, so dark skin still photographs darker
         tone = float(np.median((albedo @ LUM)[seen]))
-        level = .20*(max(tone, .01)/.15)**.4*2**rng.normal(0, .5)
+        level = .20*(max(tone, .01)/.15)**.5*2**rng.normal(0, .45)              # 169 official portraits: exponent .54, scatter .3 stops
         h, w = seen.shape
         lit = lit+background(h, w, rng, self.backgrounds)/max(level, .02)*(1-masks['alpha'][..., None])
         balance = np.exp(-np.log(np.maximum(tint, 1e-3))*rng.uniform(.5, 1.05)+rng.normal(0, .045, 3))
@@ -300,16 +335,19 @@ class LightMix(torch.utils.data.Dataset):
         elif task == 1:
             n = read_exr(look/f'{cam}_normal.exr'); out = n/np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-6)*.5+.5
         else:
-            out = np.stack([facial, scalp, skin], -1)
+            # Strands are thinner than a pixel and cannot be placed one by one: the share of hair around a pixel is asked for, as fine as the bake
+            # needs it (facial_hair.matte finds the strands in the photo).
+            facial, scalp = (cv2.GaussianBlur(np.asarray(m, np.float32), (0, 0), .004*max(m.shape)) for m in (facial, scalp)); out = np.stack([facial, scalp, skin], -1)
         # skin counts fully; under hair the answer is a guess, and outside the head only the backdrop is asked for
         weight = .05+.95*skin
-        weight = weight*(1-.85*scalp)*(1-.4*facial) if task < 2 else np.maximum(weight, .5)
+        # facial hair (brows included) covers about 3 % of the skin: in the pilot its mask was still empty when the scalp hair was learned
+        weight = weight*(1-.85*scalp)*(1-.4*facial) if task < 2 else np.maximum(weight, .5)*(1+5*facial)
         return out.astype(np.float32), weight.astype(np.float32)
 
     def __getitem__(self, i):
         rng = np.random.default_rng((self.seed, 3, i))
-        group = self.groups[-1][1] if len(self.groups) == 1 or rng.random() >= self.groups[0][0] else self.groups[0][1]
-        look = group[int(rng.integers(len(group)))]; cams = sorted(self.lights(look)); cam = cams[int(rng.integers(len(cams)))]
+        which = -1 if len(self.groups) == 1 or rng.random() >= self.groups[0][0] else 0; group, share = self.groups[which][1], self.shares[which]
+        look = group[int(rng.integers(len(group)) if share is None else rng.choice(len(group), p=share))]; cams = sorted(self.lights(look)); cam = cams[int(rng.integers(len(cams)))]
         draw = int(np.searchsorted(self.tasks, rng.random()*self.tasks[-1])); task = draw if self.task is None else self.task
         lin, albedo, masks = self.scene(look, cam, rng)
         target, weight = self.target(look, cam, task, albedo, masks)
@@ -318,7 +356,34 @@ class LightMix(torch.utils.data.Dataset):
         if task == 1 and flip:                                 # a mirrored face has mirrored normals
             target = target.copy(); target[..., 0] = 1-target[..., 0]
         return dict(photo=to_tensor(camera(np.maximum(lin, 0), rng)), target=to_tensor(np.clip(target, 0, 1)),
-                    weight=torch.from_numpy(np.ascontiguousarray(weight))[None], task=task, real=False)
+                    weight=torch.from_numpy(np.ascontiguousarray(weight))[None], task=task, real=False,
+                    tone=np.float32(np.nan), skin=torch.zeros(1, self.size, self.size))
+
+
+def lightness(y):
+    """CIE L* of a luminance."""
+    return 116*np.cbrt(np.maximum(y, .009))-16
+
+
+def usual_tones(l):
+    """How often a skin of lightness L* should be seen: evenly from 31 up, nearly as often at 28 (the darkest real skin), rarely the darker ones the generator
+    also makes. With 38 in place of 31 dark skin (.04-.06) came out a third too light after 2,500 steps."""
+    return np.where(l < 31, np.exp(-.5*((31-l)/8)**2), 1.)
+
+
+def look_tones(root, split, looks):
+    """{look: median luminance of its skin colour}, kept in <root>/_tones_<split>.json so only new looks are read."""
+    from concurrent.futures import ThreadPoolExecutor
+    keep = root/f'_tones_{split}.json'; got = json.loads(keep.read_text()) if keep.is_file() else {}; new = [p for p in looks if p.name not in got]
+
+    def read(p):
+        m = cv2.imread(str(p/'c00_masks.png'), cv2.IMREAD_UNCHANGED)[..., [2, 1, 0]]; s = (m[..., 0] > 230) & (m[..., 1] < 25) & (m[..., 2] < 25)
+        return p.name, float(np.median((read_exr(p/'c00_albedo.exr') @ LUM)[s if s.sum() > 500 else m[..., 0] > 128]))
+    if new:
+        with ThreadPoolExecutor(4) as pool:
+            got.update(pool.map(read, new))
+        part = keep.with_suffix(f'.{os.getpid()}.part'); part.write_text(json.dumps(got)); part.replace(keep)
+    return {p.name: got[p.name] for p in looks}
 
 
 class Resumed(torch.utils.data.Sampler):

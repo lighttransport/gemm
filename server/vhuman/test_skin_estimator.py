@@ -117,8 +117,66 @@ class DataTest(unittest.TestCase):
             self.assertGreaterEqual(changed, 6)
 
 
+    def test_white_cloth_gives_the_skin_brightness(self):
+        from server.vhuman.skin_estimator import photo_tone as P
+        from server.vhuman.skin_estimator.data import LUM, srgb
+        y, x = np.mgrid[0:400, 0:400]; labels = np.zeros((400, 400), np.uint8); labels[(y > 60) & (y < 250) & (abs(x-200) < 70)] = P.SKIN; sure = np.ones(labels.shape, np.float32)
+        labels[(y > 270) & (abs(x-200) < 60)] = P.CLOTH; labels[130:136, 165:175] = 4; labels[130:136, 225:235] = 5
+        for true in (.09, .28):
+            skin = np.array([2.1*(true/.28)**-P.SLOPE, 1, .68*(true/.28)**P.SLOPE]); skin *= true/(skin @ LUM)
+            scene = np.full((400, 400, 3), .05, np.float32); scene[labels == P.CLOTH] = P.WHITE; scene[labels == P.SKIN] = skin*(1+P.SHINE/true)*P.LIGHT
+            rgb = np.uint8(255*np.clip(srgb(scene*np.array([1.02, 1, .97])), 0, 1)+.5); m = P.measure(rgb, labels, sure)
+            self.assertTrue(P.usable(m)); self.assertLess(abs(np.log(P.from_cloth(m['skin'], m['cloth'])/true)), .25)
+        grey = rgb.copy(); grey[labels == P.CLOTH] = grey[labels == P.CLOTH]*.8; self.assertFalse(P.usable(P.measure(grey, labels, sure)))
+        labels[labels == P.CLOTH] = 0; m = P.measure(rgb, labels, sure); self.assertFalse(P.usable(m))
+        self.assertEqual(np.isfinite(P.signs(m, .2)).tolist(), [False, True, False, True]); self.assertIsNone(P.measure(rgb, np.zeros_like(labels), sure))
+
+    def test_signs_of_skin_tone_are_weighed_and_dark_skin_stays_dark(self):
+        from server.vhuman.skin_estimator import photo_tone as P
+        rng = np.random.default_rng(0); n = 500; dark = rng.random(n) < .15; t = np.where(dark, rng.normal(np.log(.10), .25, n), rng.normal(np.log(.28), .15, n))
+        x = np.array([0, -.4, .9, -.5])+np.array([1, .9, .6, .3])*t[:, None]+rng.standard_t(4, (n, 4))*[.14, .1, .25, .12]
+        x[rng.random(n) < .5, 0] = np.nan; x[rng.random(n) < .3, 2] = np.nan; x[0] = [np.log(.3), -.4+.9*np.log(.08), np.nan, -.5+.3*np.log(.15)]       # these three contradict each other
+        q = P.fit(x, 100); m, sd = P.combine(x, q); sure = (sd < P.UNSURE) & (np.arange(n) > 0); d = m-t
+        self.assertGreater(sure.mean(), .6); self.assertLess(np.median(abs(d[sure])), np.log(1.13)); self.assertGreater(sd[0], P.UNSURE)
+        self.assertLess(d[sure & dark].mean()-d[sure & ~dark].mean(), .06)                     # dark skin is not pulled towards the usual one
+
+    def test_measured_photos_bring_their_tone_and_test_photos_stay_out(self):
+        from server.vhuman.skin_estimator.data import LUM, Pasted, linear
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t); notes = {}
+            for name, lum, test in (('a', .3, False), ('b', None, False), ('c', .2, True)):
+                cv2.imwrite(str(t/f'{name}.png'), np.full((90, 90, 3), 128, np.uint8)); own = np.full((90, 90, 3), 100, np.uint8); cv2.imwrite(str(t/f'{name}_albedo.png'), own)
+                m = np.zeros((90, 90, 3), np.uint8); m[20:, :, 0] = 255; m[70:, :, 1] = 255; cv2.imwrite(str(t/f'{name}_masks.png'), m)      # BGR: head, scalp hair
+                notes[name] = dict(lum=lum, answer=float(linear(np.float32(100/255))), test=test)
+            (t/'tone.json').write_text(json.dumps(notes)); d = Pasted([t/f'{n}.png' for n in 'abc'], 48, tones=t/'tone.json', answers=t)
+            self.assertEqual([Path(p).stem for p in d.photos], ['a', 'b']); seen = []
+            for i in range(40):
+                x = d[i]; seen.append(float(x['tone'])); self.assertEqual(x['weight'].shape, x['skin'].shape)
+                self.assertGreater(float(x['weight'].max()), .9)
+            seen = np.array(seen); known = seen[np.isfinite(seen)]; self.assertTrue(15 < len(known) < 38); np.testing.assert_allclose(known, .3, rtol=.02)
+
+    def test_even_tones_make_up_for_too_many_dark_looks(self):
+        from server.vhuman.skin_estimator import data as D
+        l = np.concatenate([np.linspace(30, 40, 60), np.linspace(40, 68, 20)]); p = D.balance(l, 3.)
+        self.assertAlmostEqual(p.sum(), 1.); self.assertTrue(.25 < p[:60].sum() < .45); self.assertLessEqual(p.max()/p.mean(), 5.01)
+        with tempfile.TemporaryDirectory() as t:
+            for i in range(10):
+                fake_look(t, f'mh_{i:06d}_a', seed=i)
+            d = D.LightMix(t, 'train', 32, even_tones=True); self.assertEqual(len(d.shares[0]), 10); d[0]
+            self.assertAlmostEqual(json.loads((Path(t)/'_tones_train.json').read_text())['mh_000003_a'], float(np.array([.4, .25, .18]) @ D.LUM), 3)
+
+
 @unittest.skipIf(torch is None or AutoencoderKLFlux2 is None, 'needs diffusers with FLUX.2 and peft')
 class TrainTest(unittest.TestCase):
+    def test_own_answer_takes_the_measured_tone(self):
+        from server.vhuman.skin_estimator import train
+        from server.vhuman.skin_estimator.data import LUM, linear, srgb
+        skin = np.array([.30, .17, .11], np.float32); img = np.full((2, 3, 32, 32), .5, np.float32); img[:, :, 8:24] = srgb(skin)[None, :, None, None]
+        mask = torch.zeros(2, 1, 32, 32); mask[:, :, 8:24] = 1; answer = torch.from_numpy(img)*2-1
+        got = train.retone(answer, torch.tensor([.30, float('nan')]), mask); new = linear((got[0, :, 16, 16].numpy()+1)/2)
+        self.assertAlmostEqual(float(new @ LUM), .30, 3); self.assertLess(new[0]/new[1], skin[0]/skin[1]); self.assertGreater(new[2]/new[1], skin[2]/skin[1])
+        self.assertLess(float((got[1]-answer[1]).abs().max()), 1e-4); self.assertLess(float((got[0, :, :8]-answer[0, :, :8]).abs().max()), 1e-4)
+
     def test_latents_follow_the_klein_pipeline(self):
         from diffusers.pipelines.flux2.pipeline_flux2_klein import Flux2KleinPipeline as P
         from server.vhuman.skin_estimator import model
@@ -231,6 +289,15 @@ class TrainTest(unittest.TestCase):
             self.assertAlmostEqual(right['lum'], 1, places=2); self.assertLess(right['soft'], .5); self.assertLess(right['normal_deg'], 1.)
             self.assertGreater(photo['soft'], 5*right['soft'])
 
+    def test_training_looks_can_be_scored_next_to_the_held_out_ones(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from server.vhuman.skin_estimator import evaluate
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(evaluate, 'CACHE', Path(t)/'cache'), mock.patch.object(evaluate, 'ProcessPoolExecutor', ThreadPoolExecutor):
+            fake_look(t, 'mh_000000_a', n=64, split='test'); fake_look(t, 'mh_000001_a', n=64, split='train'); fake_look(t, 'room_00000', n=64, split='train')
+            got = evaluate.items(['lights', 'seen'], t, 2)
+            self.assertEqual({(i['set'], i['subject']) for i in got}, {('lights', 'mh_000000_a'), ('seen', 'mh_000001_a')})          # rooms have a light setup of their own
+            self.assertEqual(sum(i['set'] == 'seen' for i in got), 4); self.assertTrue(all('mh_000001_a' in i['path'] for i in got if i['set'] == 'seen'))
+
     def test_pilot_gate_wants_every_tone_group(self):
         from server.vhuman.skin_estimator import evaluate
         row = lambda group, **k: dict(dict(set='lights', method='model', group=group, lum=1/1.2, soft=5., fine_r=.6), **k)
@@ -267,6 +334,28 @@ class TrainTest(unittest.TestCase):
         self.assertTrue((side >= 409).all() and (side <= 1024).all()); self.assertGreater((side < 560).mean(), .2); self.assertGreater((side > 900).mean(), .1)
         share = np.array([skin[y:y+s, x:x+s].mean() for y, x, s in boxes]); self.assertGreater((share > .19).mean(), .9)
 
+    def test_pattern_loss_ignores_the_overall_tone_and_sees_a_tint_on_one_side(self):
+        import torch
+        from server.vhuman.skin_estimator import train
+        rng = torch.Generator().manual_seed(0); target = (.5+.03*torch.randn(2, 3, 64, 64, generator=rng))*2-1; weight = torch.ones(2, 1, 64, 64); weight[:, :, :8] = .05
+        code = lambda x: x*.5+.5; back = lambda x: x*2-1; gain = torch.tensor([1.1, .95, 1.05])[None, :, None, None]
+        self.assertLess(float(train.pattern_loss(back(code(target)*gain), target, weight).max()), 1e-5)                     # brightness and tint of the whole
+        side = torch.ones(1, 3, 64, 64); side[:, 0, :, 32:] = 1.05
+        one, two = (float(train.pattern_loss(back(code(target)*side**k), target, weight)[0]) for k in (1, 2)); self.assertGreater(one, .006); self.assertAlmostEqual(two/one, 2, delta=.05)
+        pred = back(code(target)*side*1.08).requires_grad_(True); task = torch.tensor([0, 1])                               # too bright as a whole, redder on the right
+        plain, _ = train.image_loss(pred, target, weight, task, None, 0.); full, _ = train.image_loss(pred, target, weight, task, None, 0., torch.ones(2))
+        self.assertGreater(float(full[0]-plain[0]), .006); self.assertEqual(float(full[1]), float(plain[1]))                # colour only, not normals
+        g, = torch.autograd.grad(train.pattern_loss(pred, target, weight)[0], pred); self.assertGreater(float(g[0, 0, 10:, 32:].mean()), 0); self.assertLess(float(g[0, 0, 10:, :32].mean()), 0)
+
+    def test_mask_loss_asks_for_the_likely_share_of_hair(self):
+        """Hair in one image of five, impossible to tell apart: the best answer is a fifth, not nothing. Colours keep the absolute error."""
+        import torch
+        from server.vhuman.skin_estimator import train
+        target = torch.full((5, 3, 8, 8), -1.); target[0] = 1.; weight = torch.ones(5, 1, 8, 8); grid = torch.linspace(-1, 1, 41)
+        best = lambda task: float(grid[int(np.argmin([float(train.image_loss(torch.full_like(target, float(v)), target, weight, torch.full((5,), task), None, 0.)[0].mean()) for v in grid]))])*.5+.5
+        self.assertAlmostEqual(best(2), .2, delta=.03); self.assertAlmostEqual(best(0), 0., delta=.01)
+        loss, l1 = train.image_loss(target*0, target, weight, torch.tensor([0, 1, 2, 2, 2]), None, 0.); np.testing.assert_allclose(l1.numpy(), .5); np.testing.assert_allclose(loss.numpy(), [.5, .5, .75, .75, .75])
+
     def test_resumed_run_equals_an_uninterrupted_one(self):
         from server.vhuman.skin_estimator import model, train
         with tempfile.TemporaryDirectory() as t:
@@ -294,6 +383,77 @@ class TrainTest(unittest.TestCase):
             self.assertLess(max(float((m[k]-n[k]).abs().max()) for k in m), 1e-7)
             gap = lambda x: max(float((x[k]-a[k]).abs().max()) for k in a)
             self.assertGreater(gap(m), 1e-6); self.assertLess(gap(m), gap(start))                # behind the last step, ahead of the start
+
+
+class DetailTests(unittest.TestCase):
+    """skin_estimator/detail.py: the estimate is softer than skin, the photo has the detail but mixed with shading."""
+
+    @staticmethod
+    def scene(n=256, px=.4, seed=0):
+        rng = np.random.default_rng(seed); noise = lambda mm: (lambda x: x/x.std())(cv2.GaussianBlur(rng.standard_normal((n, n)).astype(np.float32), (0, 0), mm/px))
+        spots, broad, relief = noise(.4), noise(2.), noise(.45)
+        pigment = .04*spots+.05*broad; truth = np.stack([.30*np.exp(.6*pigment), .19*np.exp(1.2*pigment), .13*np.exp(1.5*pigment)], -1)
+        light = np.exp(.06*relief+np.linspace(-.6, .3, n)[None, :]); photo = truth*light[..., None]
+        estimate = np.stack([cv2.GaussianBlur(truth[..., c].astype(np.float32), (0, 0), 1./px) for c in range(3)], -1)
+        return truth.astype(np.float32), photo.astype(np.float32), estimate, px
+
+    def fitted(self):
+        from .skin_estimator import detail
+        rows = []
+        for seed in range(1, 4):
+            truth, photo, estimate, px = self.scene(seed=seed); skin = np.ones(truth.shape[:2])
+            x = [np.concatenate([t, *f], -1) for t, f in zip(detail.bands(detail.tones(truth), skin, px), detail.features(estimate, photo, skin, px))]
+            rows.append(np.stack(x, 2)[20:-20:3, 20:-20:3].reshape(-1, len(detail.BANDS), 10))
+        return detail.fit(np.concatenate(rows))
+
+    def test_tones_and_back(self):
+        from .skin_estimator import detail
+        rgb = np.random.default_rng(0).uniform(.02, .8, (9, 7, 3)).astype(np.float32)
+        np.testing.assert_allclose(detail.colour(detail.tones(rgb)), rgb, rtol=1e-4)
+
+    def test_wide_blur_is_close_to_the_exact_one(self):
+        from .skin_estimator import detail
+        x = cv2.GaussianBlur(np.random.default_rng(1).standard_normal((300, 260)).astype(np.float32), (0, 0), 6)
+        exact = cv2.GaussianBlur(x, (0, 0), 17.); self.assertLess(np.abs(detail._blur(x, 17.)-exact)[20:-20, 20:-20].max(), .05*np.abs(exact).max())
+
+    def test_restored_detail_is_closer_to_the_skin_and_as_strong(self):
+        from .skin_estimator import detail
+        mix = json.loads(json.dumps(self.fitted())); truth, photo, estimate, px = self.scene(seed=9); skin = np.ones(truth.shape[:2])
+        out = detail.restore(estimate, photo, skin, px, mix); fine = lambda x: detail.bands(detail.tones(x), skin, px)[0][24:-24, 24:-24, 0].ravel()
+        t, e, o = fine(truth), fine(estimate), fine(out)
+        self.assertGreater(np.corrcoef(t, o)[0, 1], np.corrcoef(t, e)[0, 1]+.05)
+        self.assertLess(e.std()/t.std(), .5); self.assertAlmostEqual(o.std()/t.std(), 1., delta=.12)
+        broad = lambda x: cv2.GaussianBlur(np.log(x[..., 1]), (0, 0), 14./px)[60:-60, 60:-60]
+        self.assertLess(np.abs(broad(out)-broad(estimate)).max(), .02)                     # the photo's shading stays out
+
+    def test_only_bare_skin_changes(self):
+        from .skin_estimator import detail
+        mix = self.fitted(); truth, photo, estimate, px = self.scene(seed=5); skin = np.ones(truth.shape[:2], np.float32); skin[:, 150:] = 0
+        photo[:, 150:] = .9                                                                 # an eye or a white collar next to the skin
+        out = detail.restore(estimate, photo, skin, px, mix)
+        np.testing.assert_array_equal(out[:, 150:], estimate[:, 150:]); self.assertGreater(np.abs(out-estimate)[:, :100].max(), .003)
+        self.assertLess(np.abs(np.log(out/estimate))[:, 130:150].max(), .4)
+
+    def test_lips_get_the_photos_tint_and_keep_their_brightness(self):
+        from .skin_estimator import detail
+        h = 200; yy, xx = np.mgrid[0:h, 0:h]; lips = ((yy-110)/12.)**2+((xx-100)/45.)**2 < 1; skin = np.ones((h, h), np.float32); skin[lips] = .9
+        face, natural, pink = np.float32([.42, .27, .20]), np.float32([.30, .13, .115]), np.float32([.30, .13, .16]); light = np.float32([1.3, 1., .7])
+        photo = np.where(lips[..., None], natural, face)*light*np.exp(-.004*(xx-100))[..., None]; estimate = np.where(lips[..., None], pink, face).astype(np.float32)
+        photo[104:108, 80:120] = 1.                                                                                                     # shine
+        out, shift = detail.lip_tint(estimate, photo.astype(np.float32), lips, skin, .4); t = detail.tones(out)[110, 100]-detail.tones(np.float32([[natural]]))[0, 0]
+        self.assertLess(abs(t[1]), .03); self.assertLess(abs(t[2]), .03); self.assertLess(shift[1], -.2)
+        np.testing.assert_allclose(detail.tones(out)[110, 100, 0], detail.tones(estimate)[110, 100, 0], atol=1e-3); np.testing.assert_array_equal(out[:80], estimate[:80])
+        beard = photo.copy(); beard[70:170, 25:175][~lips[70:170, 25:175]] *= .08                                                     # hair all around the mouth
+        same, shift = detail.lip_tint(estimate, beard.astype(np.float32), lips, skin, .4); self.assertIsNone(shift); np.testing.assert_array_equal(same, estimate)
+        self.assertIsNone(detail.lip_tint(estimate, photo.astype(np.float32), np.zeros((h, h)), skin, .4)[1])
+
+    def test_shadow_borders_and_hairs_leave_the_estimate_alone(self):
+        from .skin_estimator import detail
+        mix = self.fitted(); truth, photo, estimate, px = self.scene(seed=3); skin = np.ones(truth.shape[:2]); photo = photo.copy()
+        photo[40:110, 30:200:7] *= .25; photo[180:, :] *= np.float32([.12, .15, .2])               # hairs; the border of a hard, bluish shadow
+        out = detail.restore(estimate, photo, skin, px, mix); change = np.abs(np.log(out/estimate)).max(-1)
+        self.assertLess(change[50:100, 40:190].mean(), .35*change[130:165, 40:190].mean())
+        self.assertLess(change[176:184, 40:-40].mean(), .5*change[130:165, 40:190].mean()); self.assertGreater(change[130:165, 40:190].mean(), .01)
 
 
 if __name__ == '__main__':

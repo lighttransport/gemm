@@ -5,6 +5,7 @@
 Sets
   v1      the 11 held-out MetaHuman heads of the texture data set, 3 views x 2 light rigs
   lights  held-out heads of estimator_v1/test under four light moods (soft, hard, key and fill, two colours)
+  seen    the same with 49 of the training looks. Clearly better than `lights`: more looks would help; equal: more steps would
   emily   Digital Emily 2 (CC BY-NC-SA, test only, never for training): real photos of 7 calibrated cameras under soft light and a
           hard flash; the answer is her measured diffuse colour map rendered into each view. Its absolute scale is as published
 Methods
@@ -104,11 +105,11 @@ def v1_item(job):
 
 
 def light_item(job):
-    """One held-out look, camera and light mood; exposure and colour drawn from a fixed seed (cached)."""
-    root, look, cam, mood = job
-    out = CACHE/f'lights_{look}_{cam}_{mood}.npz'
+    """One look, camera and light mood; exposure and colour drawn from a fixed seed (cached)."""
+    root, look, cam, mood, *split = job; split = split[0] if split else 'test'; group = 'lights' if split == 'test' else 'seen'
+    out = CACHE/f'{group}_{look}_{cam}_{mood}.npz'
     if not out.is_file():
-        d = LightMix(root, 'test', 512); path = Path(root)/'test'/look
+        d = LightMix(root, split, 512); path = Path(root)/split/look
         rng = np.random.default_rng([ord(c) for c in f'{look}{cam}{mood}'])
         lin, truth, m = d.scene(path, cam, rng, MOODS[mood])
         photo = camera(np.maximum(lin, 0), rng, degrade=False)
@@ -120,7 +121,7 @@ def light_item(job):
         np.savez_compressed(tmp, photo=(photo*65535+.5).astype(np.uint16), truth=truth.astype(np.float16), skin=skin, px_mm=1000*c['distance_m']/c['vhuman']['focal_px'],
                             normal=n.astype(np.float16), facial=(m['facial']*255).astype(np.uint8), bare=(m['skin']*255).astype(np.uint8))
         tmp.replace(out)
-    return dict(set='lights', name=f'{look}_{cam}_{mood}', path=str(out), subject=look, view=cam, light=mood)
+    return dict(set=group, name=f'{look}_{cam}_{mood}', path=str(out), subject=look, view=cam, light=mood)
 
 
 def emily_item(cam_id):
@@ -181,6 +182,11 @@ def items(sets, data, workers):
             looks = sorted(p.parent.name for p in (Path(data)/'test').glob('*/look.json'))
             cams = {k: sorted(json.loads((Path(data)/'test'/k/'lights.json').read_text())['cameras']) for k in looks}
             out += list(pool.map(light_item, [(str(data), k, c, m) for k in looks for c in cams[k] for m in MOODS]))
+        if 'seen' in sets:
+            looks = sorted(p.parent.name for p in (Path(data)/'train').glob('*/look.json') if not p.parent.name.startswith('room_'))
+            looks = [looks[i] for i in np.unique(np.linspace(0, len(looks)-1, min(49, len(looks))).astype(int))]
+            cams = [sorted(json.loads((Path(data)/'train'/k/'lights.json').read_text())['cameras']) for k in looks]
+            out += list(pool.map(light_item, [(str(data), k, c[i % len(c)], m, 'train') for i, (k, c) in enumerate(zip(looks, cams)) for m in MOODS]))
     return out
 
 
@@ -198,8 +204,8 @@ def atlas_file(root, name, item):
 
 # --- methods ---------------------------------------------------------------------------------------------------------------
 
-def predict_all(todo, weights, out, tasks, cap_mib):
-    """Run the estimator once per item and keep 16-bit PNGs under out/pred."""
+def predict_all(todo, weights, out, tasks, cap_mib, tile=None):
+    """Run the estimator once per item and keep 16-bit PNGs under out/pred. tile: px it sees at once (infer.TILE)."""
     import torch
     from . import guard, infer
     pred = out/'pred'; pred.mkdir(parents=True, exist_ok=True)
@@ -210,7 +216,7 @@ def predict_all(todo, weights, out, tasks, cap_mib):
         def save(k, maps):
             for t, y in maps.items():
                 cv2.imwrite(str(pred/f"{todo[k]['name']}_{t}.png"), (y[..., ::-1]*65535+.5).astype(np.uint16))
-        infer.Estimator(weights).each(len(todo), lambda k: load(todo[k])['photo'], save, tasks)
+        infer.Estimator(weights).large(len(todo), lambda k: load(todo[k])['photo'], save, tasks, tile or infer.TILE)
         print(f'estimator: {len(todo)} photos, peak {torch.cuda.max_memory_reserved()/2**20:.0f} MiB', flush=True)
 
 
@@ -318,7 +324,7 @@ def draw(path, chosen, out, atlases, model):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--out', type=Path, required=True)
-    p.add_argument('--sets', nargs='+', default=['v1'], choices=('v1', 'lights', 'emily'))
+    p.add_argument('--sets', nargs='+', default=['v1'], choices=('v1', 'lights', 'seen', 'emily'))
     p.add_argument('--data', default=str(DATA))
     p.add_argument('--weights', default=None)
     p.add_argument('--tasks', nargs='+', default=['albedo'])
@@ -327,13 +333,14 @@ def main(argv=None):
     p.add_argument('--score-only', action='store_true')
     p.add_argument('--workers', type=int, default=12)
     p.add_argument('--cap-mib', type=int, default=11264)
+    p.add_argument('--tile', type=int, default=None, help='px the model sees at once (infer.TILE); smaller ones are read as a reduced photo plus tiles')
     a = p.parse_args(argv)
     a.out.mkdir(parents=True, exist_ok=True); atlases = dict(x.split('=', 1) for x in a.atlas)
     todo = items(a.sets, a.data, a.workers)
     if a.limit and len(todo) > a.limit:
         todo = todo[::int(np.ceil(len(todo)/a.limit))]
     if a.weights and not a.score_only:
-        predict_all(todo, a.weights, a.out, a.tasks, a.cap_mib)
+        predict_all(todo, a.weights, a.out, a.tasks, a.cap_mib, a.tile)
     with ProcessPoolExecutor(a.workers) as pool:
         rows = [r for rs in pool.map(rows_of, [(i, a.out, atlases, bool(a.weights)) for i in todo]) for r in rs]
     (a.out/'scores.json').write_text(json.dumps(rows, indent=1)); text = summary(rows)

@@ -109,3 +109,63 @@ class PortraitTests(unittest.TestCase):
             scores = compare_eyes(root, root, root/'render.png')
             self.assertEqual(scores['left']['mae_rgb8'], 0)
             self.assertEqual(scores['left']['edge_mae'], 0)
+
+
+class SideDetailTests(unittest.TestCase):
+    def test_a_bake_with_its_own_detail_stays_unchanged(self):
+        """The bake copies pores onto filled skin itself. This older pass on top of it drew streaks on the ears (2026-12-23)."""
+        import json
+        from pathlib import Path
+        import tempfile
+        from PIL import Image
+        from .agentic.portrait_detail import sides
+        from .rig.gnm_model import GNMModel
+        d = (model := GNMModel()).data; skin = model.group('skin_exterior'); keep = skin[d['triangles']].all(1); n = 256
+        remap = np.cumsum(skin) - 1; tri = remap[d['triangles'][keep]]; rng = np.random.default_rng(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            c = Path(tmp)/'candidate'; detail = Path(tmp)/'skin'; c.mkdir(); detail.mkdir()
+            np.savez(c/'geometry.npz', neutral=d['template_vertex_positions'][skin], triangles=tri, triangle_uvs=d['triangle_uvs'][keep])
+            base = np.uint8(np.clip(rng.normal(150, 12, (n, n, 3)), 0, 255)); Image.fromarray(base).save(c/'skin_basecolor.png')
+            seen = np.zeros((n, n), np.uint8); seen[:, 80:176] = 255; masks = np.zeros((10, n, n), np.float32); masks[8:, :, 60:196] = 1
+            for name in ('coverage', 'confidence'): Image.fromarray(seen).save(c/f'skin_{name}.png')
+            np.savez(detail/'skin_detail.npz', region_masks=masks)
+            for status, same in (('applied', True), ('skipped', False)):
+                (c/'skin_material.json').write_text(json.dumps(dict(completion=dict(fill_detail=dict(status=status)))))
+                out = Path(tmp)/status; out.mkdir(); report = sides(c, detail, out)
+                self.assertEqual(np.array_equal(np.asarray(Image.open(out/'skin_basecolor.png')), base), same)
+                self.assertGreater(report['synthetic_texels'], 500)                         # still marked as not photographed
+
+
+class FaceFramingTests(unittest.TestCase):
+    """A small face in a wide photo gets a second look at the size the parser was trained on."""
+    def parser(self):
+        from types import SimpleNamespace
+        p = SimpleNamespace(seen=[])
+        def predict(rgb):                                      # first answer: all background; the closer look: all skin, with the crop's red channel as confidence
+            p.seen.append(rgb.shape); first = len(p.seen) == 1
+            return np.full(rgb.shape[:2], 0 if first else 1, np.uint8), np.full(rgb.shape[:2], .5) if first else rgb[..., 0]/255.
+        p.predict = predict; return p
+
+    def test_the_face_is_parsed_again_where_it_is_and_only_there(self):
+        from server.vhuman.face_parsing import parse_face
+        rgb = np.zeros((400, 600, 3), np.uint8); rgb[..., 0] = np.arange(600)*255//600; a = {'eye_right': dict(xy=[280, 150]), 'eye_left': dict(xy=[330, 150])}
+        p = self.parser(); labels, sure = parse_face(p, rgb, a); self.assertEqual(p.seen, [(400, 600, 3), (200, 200, 3)])
+        ys, xs = np.nonzero(labels); top, left = 150+.45*50-100, 305-100
+        self.assertLess(abs(ys.min()-top-8), 2); self.assertLess(abs(xs.min()-left-8), 2); self.assertEqual(np.ptp(ys), 200-16-1); self.assertEqual(np.ptp(xs), 200-16-1)
+        inside = labels == 1; np.testing.assert_allclose(sure[inside], rgb[..., 0][inside]/255.); self.assertTrue((sure[~inside] == .5).all())
+
+    def test_a_crop_at_the_photos_border_goes_right_up_to_it(self):
+        from server.vhuman.face_parsing import parse_face
+        rgb = np.zeros((400, 600, 3), np.uint8); a = {'eye_right': dict(xy=[10, 40]), 'eye_left': dict(xy=[60, 40])}
+        labels, _ = parse_face(self.parser(), rgb, a); self.assertEqual(labels[0, 0], 1); self.assertEqual(labels[191, 191], 1); self.assertEqual(labels[193, 193], 0)
+
+    def test_turned_heads_large_faces_and_missing_eyes(self):
+        from server.vhuman.face_parsing import face_box, parse_face
+        eyes = {'eye_right': dict(xy=[300, 300]), 'eye_left': dict(xy=[320, 300])}
+        self.assertEqual(face_box(eyes, (1000, 1000))[2], 80)
+        self.assertEqual(face_box({**eyes, 'upper_lip': dict(xy=[300, 405]), 'lower_lip': dict(xy=[300, 415])}, (1000, 1000))[2], 402)      # as wide as the eyes are above the mouth
+        self.assertIsNone(face_box(eyes, (80, 80))); self.assertIsNone(face_box({'eye_right': dict(xy=[1, 1])}, (1000, 1000))); self.assertIsNone(face_box(None, (9, 9)))
+        p = self.parser(); parse_face(p, np.zeros((90, 90, 3), np.uint8), None); self.assertEqual(len(p.seen), 1)
+        import os; from unittest import mock
+        with mock.patch.dict(os.environ, VHUMAN_PARSE_FACE='0'):
+            p = self.parser(); parse_face(p, np.zeros((400, 600, 3), np.uint8), {'eye_right': dict(xy=[280, 150]), 'eye_left': dict(xy=[330, 150])}); self.assertEqual(len(p.seen), 1)

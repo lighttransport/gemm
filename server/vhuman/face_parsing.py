@@ -9,6 +9,22 @@ LABELS = ('background', 'skin', 'left_brow', 'right_brow', 'left_eye', 'right_ey
           'lower_lip', 'neck', 'necklace', 'clothes', 'hair', 'hat')
 
 
+def face_box(anchors, shape, frame=4.):
+    """(top, left, side) of a square around the face, `frame` pupil distances wide; None without both eyes or when it is hardly smaller than the photo."""
+    point = lambda k: np.asarray(anchors[k]['xy'], float)
+    if not anchors or 'eye_right' not in anchors or 'eye_left' not in anchors:
+        return None
+    eyes = np.stack([point('eye_right'), point('eye_left')]); middle = eyes.mean(0); size = float(np.linalg.norm(eyes[0]-eyes[1])); down = np.float64([0, 1])
+    lips = [point(k) for k in ('upper_lip', 'lower_lip') if k in anchors]
+    if lips:                                                                            # a turned head: the pupils move together, the mouth stays as far below
+        drop = np.mean(lips, 0)-middle; reach = float(np.linalg.norm(drop)); size = max(size, reach/1.1); down = drop/reach if reach > 1 else down
+    h, w = shape; side = int(round(frame*size))
+    if not np.isfinite(size) or side < 32 or side > .9*min(h, w):
+        return None
+    x, y = middle+.45*size*down-side/2
+    return int(np.clip(round(y), 0, h-side)), int(np.clip(round(x), 0, w-side)), side
+
+
 class FaceParser:
     def __init__(self, model=None, *, threads=4, assets=None):
         from .native_landmarks import Graph
@@ -48,3 +64,23 @@ class FaceParser:
     def close(self):self.graph.close()
     def __enter__(self):return self
     def __exit__(self,*unused):self.close()
+
+
+def parse_face(parser, rgb, anchors, *, frame=4.):
+    """parser.predict(), then a second look at the face alone, framed like the pictures the network was trained on.
+
+    The network sees 512 x 512 pixels. In a wide photo it misses small features: with 109 px between the pupils in 1024 it found
+    no nose, no lips and one eyebrow; the crop finds them all (2026-12-23). Outside the crop the first answer stays.
+    anchors: the view's detected points; without both eyes, or when the face fills the photo, this is parser.predict().
+    VHUMAN_PARSE_FACE=0 turns the second look off."""
+    import os
+    rgb = np.asarray(rgb, dtype=np.uint8); labels, confidence = parser.predict(rgb)
+    box = face_box(anchors, rgb.shape[:2], frame) if os.environ.get('VHUMAN_PARSE_FACE', '1') != '0' else None
+    if box is None:
+        return labels, confidence
+    top, left, side = box; near, sure = parser.predict(rgb[top:top+side, left:left+side]); h, w = rgb.shape[:2]; rim = max(side//25, 1)
+    a, b = (0 if top == 0 else rim), (side if top+side == h else side-rim)          # the network is unsure along a cut, not along the photo's own border
+    c, d = (0 if left == 0 else rim), (side if left+side == w else side-rim)
+    labels, confidence = np.array(labels), np.array(confidence)
+    labels[top+a:top+b, left+c:left+d] = near[a:b, c:d]; confidence[top+a:top+b, left+c:left+d] = sure[a:b, c:d]
+    return labels, confidence

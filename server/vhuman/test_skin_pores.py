@@ -9,6 +9,14 @@ from .reconstruction import skin_templates as skin
 
 
 class SkinPoreTests(unittest.TestCase):
+    def test_a_pore_is_a_pit(self):
+        """Blender's tangent convention (x with U, green with V, rows run against V): around a pit all normals lean towards its middle."""
+        n = skin.micro_normal(256, pore_density=1., grain='none').astype(float)/127.5-1
+        y, x = np.argwhere(n[..., 2] < n[..., 2].min()+.02).mean(0).astype(int)
+        lean = lambda part, c: part[abs(part[..., c]) > .02][:, c].mean()
+        self.assertLess(lean(n[:y], 1), -.1); self.assertGreater(lean(n[y:], 1), .1)
+        self.assertGreater(lean(n[:, :x], 0), .1); self.assertLess(lean(n[:, x:], 0), -.1)
+
     def test_isotropic_grain_has_no_dominant_grid_frequency(self):
         peaks=[]
         for mode in ('legacy','isotropic'):

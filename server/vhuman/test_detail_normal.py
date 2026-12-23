@@ -113,6 +113,20 @@ class SwapTest(unittest.TestCase):
         _, w, _ = self.relief(chin, keep=np.ones(len(self.t), bool))
         self.assertGreater(w[100:150, 125:131].min(), .99)
 
+    def test_deep_fold_stays_where_nothing_is_hidden(self):
+        fold = np.zeros((512, 512)); fold[:, 256:] = np.sin(np.radians(-18)); fold[:, :256] = np.sin(np.radians(10))
+        for hidden, near in ((self.xx < 0, False), (abs(self.xx-128) < 1, False), (abs(self.xx-150) < 10, True), (self.xx > 200, False)):
+            _, w, _ = self.relief(fold, folds=np.ones(len(self.t), bool), hidden=hidden)               # nothing hidden; a strip as thin as a lid; a patch beside the edge; one far off
+            (self.assertLess if near else self.assertGreater)(w[100:150, 125:131].mean(), .5)
+        _, w, _ = self.relief(fold, folds=np.zeros(len(self.t), bool), hidden=self.xx < 0); self.assertLess(w[100:150, 125:131].max(), .01)     # nose, jaw
+
+    def test_folds_are_on_the_face_not_on_nose_and_jaw(self):
+        from server.vhuman.rig.gnm_model import GNMModel
+        model = GNMModel(); ext = model.group('skin_exterior'); folds = dn.fold_vertices(); self.assertEqual(len(folds), int(ext.sum()))
+        share = lambda name: folds[model.group(name)[ext]].mean()
+        self.assertEqual(share('nose_region'), 0); self.assertGreater(share('forehead_region'), .99); self.assertGreater(share('left_orbital_region'), .95)
+        points = model.data['template_vertex_positions'][ext]; self.assertFalse(folds[points[:, 1] < .15].any())
+
     def test_thin_lines_are_not_an_edge(self):
         lines = np.tile(np.where(np.arange(512) % 8 < 2, .35, -.1), (512, 1))            # 1.25 mm grooves every 5 mm
         _, w, rep = self.relief(lines)
