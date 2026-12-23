@@ -161,13 +161,20 @@ Measured distance from the MHR surface (same gate as SOMA-X, mean at most 1 cm):
 
 | Input | mean | p99 | max |
 |---|---|---|---|
-| Studio A-pose photo | 2.6 mm | 8.1 mm | 19.9 mm |
-| Outdoor dancing photo | 5.9 mm | 27.6 mm | 56.6 mm |
-| Six random MHR bodies and poses | 3.3 mm | 10.6 mm | 31.7 mm |
+| Studio A-pose photo | 2.6 mm | 8.2 mm | 18.1 mm |
+| Outdoor dancing photo | 4.5 mm | 17.8 mm | 36.1 mm |
+| 60 unseen MHR poses, neutral body | 4.6 mm | 19.4 mm | 106.5 mm |
+| 30 unseen MHR poses, random bodies | 3.6 mm | 13.8 mm | 66.7 mm |
 
-These numbers compare GNM with SAM 3D Body's own mesh, not with the real person. Legs are the weakest part of the
-dancing pose (11 mm mean): this GNM release has no pose correctives, so strong bends differ from MHR. The largest
-skin weight dropped by the four-influence limit is 2%.
+These numbers compare GNM with SAM 3D Body's own mesh, not with the real person. The largest skin weight dropped by
+the four-influence limit is 2%.
+
+**Pose correctives.** This GNM release ships none, so bent hips and raised shoulders lose shape. `gnm_correctives.npz`
+adds linear ones learned from 480 random MHR poses (21 joints, 64 components; the head itself is never changed),
+smoothed over the mesh because unsmoothed ones left a sawtooth in the hip crease.
+Without them the four rows above read 2.6, 5.9, 7.0 and 4.3 mm mean, and 8.1, 27.6, 34.9 and 18.5 mm p99. Feet get up
+to 1 mm worse. Exports bake the correctives at the bind pose; animated GLB/USD playback is plain linear skinning.
+Retrain with `python -m server.vhuman.body.gnm_correctives` (about 5 minutes on an RTX 5060 Ti).
 
 Rebuild the stored maps with `python -m server.vhuman.body.gnm_head_link` and `gnm_runner.py --map` (neutral MHR input).
 

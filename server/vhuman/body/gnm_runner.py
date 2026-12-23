@@ -55,8 +55,8 @@ def _canonical(rotations):
 
 
 class Fitter:
-    def __init__(self, device="cpu"):
-        self.g = GNMBody(device=device, dtype=torch.float32)
+    def __init__(self, device="cpu", correctives=True):
+        self.g = GNMBody(device=device, dtype=torch.float32, correctives=correctives)
         g = self.g
         self.ids = np.concatenate([g.groups[k] for k in ("skel", "body", "hand", "face")])
         self.skel = len(g.groups["skel"])
@@ -140,6 +140,70 @@ class Fitter:
                 break
         t, r, latent = unpack(x)
         return latent.cpu().numpy(), _canonical(r.cpu().numpy().astype(np.float64)), t.cpu().numpy(), history
+
+    def place(self, evaluate, z, rots, targets, weight):
+        """Translations that centre each posed frame on its target."""
+        g = self.g
+        with torch.no_grad():
+            v = np.concatenate([evaluate(self.shape(g.array(z)), g.array(r)[None], g.array(np.zeros((1, 3))))[0].cpu().numpy() for r in rots])
+        return np.average(targets - v, axis=1, weights=weight ** 2)
+
+    def solve_poses(self, evaluate, targets, weight, z, rots, trans, *, inits=None, steps=8, batch=16):
+        """Pose-only Gauss-Newton over many frames of one shape; frames are independent but solved together."""
+        g, n = self.g, len(self.free)
+        free = torch.as_tensor(self.free, device=g.device)
+        shape, w = self.shape(g.array(z)), g.array(weight)[:, None] / len(weight) ** .5
+        out_r, out_t = [], []
+        for lo in range(0, len(targets), batch):
+            goal, rot0 = g.array(targets[lo:lo + batch]), g.array(rots[lo:lo + batch])
+            init = rot0 if inits is None else g.array(inits[lo:lo + batch])
+            b = len(goal)
+
+            def unpack(x):
+                return rot0.index_add(1, free, x[:, 3:].reshape(b, n, 3)), x[:, :3]
+
+            def residual(x):
+                r, t = unpack(x)
+                v, _ = evaluate(shape, r, t)
+                return torch.cat([((v - goal) * w).reshape(b, -1),
+                                  (self.rot_prior * (r - init)[:, free]).reshape(b, -1) / n ** .5], 1)
+
+            x = torch.cat([g.array(trans[lo:lo + batch]), torch.zeros(b, 3 * n, dtype=g.dtype, device=g.device)], 1)
+            eye = torch.eye(x.shape[1], dtype=x.dtype, device=x.device)
+            r = residual(x)
+            cost, damp = (r * r).sum(1), torch.full((b,), 1e-3, dtype=torch.float64, device=x.device)
+            active = torch.ones(b, dtype=torch.bool, device=x.device)
+            for _ in range(steps):
+                # One tangent moves the same parameter of every frame, so B Jacobians cost one sweep.
+                J = torch.func.vmap(lambda e: torch.func.jvp(residual, (x,), (e.expand(b, -1),))[1], chunk_size=64)(eye)
+                J = J.permute(1, 2, 0)
+                A, rhs = (J.transpose(1, 2) @ J).double(), (J.transpose(1, 2) @ r[..., None]).double()
+                diag = torch.diag_embed(torch.diagonal(A, dim1=1, dim2=2) + 1e-9)
+                pending, gain = active.clone(), torch.zeros_like(cost)
+                for _ in range(5):
+                    L, info = torch.linalg.cholesky_ex(A + damp[:, None, None] * diag)
+                    if not torch.isfinite(A).all():
+                        raise ValueError("GNM pose fit produced a non-finite Jacobian")
+                    dx = -torch.cholesky_solve(rhs, L)[..., 0].to(x.dtype)
+                    dx = torch.where((info == 0)[:, None], dx, torch.zeros_like(dx))
+                    x2 = torch.where(pending[:, None], x + dx, x)
+                    r2 = residual(x2)
+                    c2 = (r2 * r2).sum(1)
+                    good = pending & (c2 < cost)
+                    gain = torch.where(good, (cost - c2) / cost, gain)
+                    x, r = torch.where(good[:, None], x2, x), torch.where(good[:, None], r2, r)
+                    cost = torch.where(good, c2, cost)
+                    damp = torch.where(good, (damp / 5).clamp(min=1e-7), torch.where(pending, damp * 8, damp))
+                    pending = pending & ~good
+                    if not pending.any():
+                        break
+                active = active & (gain > 1e-3)
+                if not active.any():
+                    break
+            rot, t = unpack(x)
+            out_r.append(_canonical(rot.cpu().numpy().astype(np.float64)))
+            out_t.append(t.cpu().numpy())
+        return np.concatenate(out_r), np.concatenate(out_t)
 
     def world(self, rot):
         """Bone-aligned local axis-angle [64,3] -> world rotations [64,3,3]."""
@@ -278,15 +342,18 @@ def fit_bodies(fit: Fitter, vertices, state, names, *, samples=2500, same_shape=
     world = _quat_matrix(state[:, jid, 3:7]) @ corr["rotation_offset"]
     zeros = np.zeros((CONTROL, 3))
     latents, rots, trans = [], [], []
-    for b in range(len(points)):
-        z = latents[0] if latents and same_shape else corr["latent"].astype(np.float64)
-        rot = fit.local(world[b])
-        with torch.no_grad():
-            v0 = ev(fit.shape(g.array(z)), g.array(rot)[None], g.array(np.zeros((1, 3))))[0][0].cpu().numpy()
-        t = np.average(points[b, ids] - v0, axis=0, weights=w ** 2)
-        new = not latents or not same_shape
-        z, rot, t, _ = fit.solve(ev, points[b, ids], w, z, rot, t, fit_shape=new, steps=steps if new else 8)
+    for b in range(1 if same_shape else len(points)):
+        z, rot = corr["latent"].astype(np.float64), fit.local(world[b])
+        t = fit.place(ev, z, rot[None], points[b:b + 1, ids], w)[0]
+        z, rot, t, _ = fit.solve(ev, points[b, ids], w, z, rot, t, fit_shape=True, steps=steps)
         latents.append(z), rots.append(rot), trans.append(t)
+    if same_shape and len(points) > 1:
+        start = np.stack([fit.local(m) for m in world[1:]])
+        more_r, more_t = fit.solve_poses(ev, points[1:, ids], w, latents[0], start,
+                                         fit.place(ev, latents[0], start, points[1:, ids], w))
+        latents += [latents[0]] * len(more_r)
+        rots += list(more_r)
+        trans += list(more_t)
     full = g.evaluator(identity_ids=fit.ids)
     out_v, R, P = [], [], []
     with torch.no_grad():
@@ -322,7 +389,7 @@ def main(argv=None) -> int:
     names = [n.removeprefix("mhr_") for n in json.loads(args.joint_names)]
     if vertices.ndim != 3 or vertices.shape[1:] != (18439, 3) or state.shape != (len(vertices), 127, 8):
         raise ValueError("expected MHR vertices [B,18439,3] and joint state [B,127,8]")
-    fit = Fitter(args.device)
+    fit = Fitter(args.device, correctives=not args.map)
     if args.map:
         report = build_map(fit, vertices[0], state[0], np.load(args.mhr_faces, allow_pickle=False).astype(np.int64), names, args.map)
     else:

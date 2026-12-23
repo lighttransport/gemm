@@ -109,4 +109,5 @@ SOMA-X additionally requires `torch` and `warp-lang` in a separate interpreter.
 The optional GNM Body model (`--body-model gnm`) uses `gnm_body.npz` from https://huggingface.co/google/gnm-v4
 (Apache-2.0), fetched at setup time and not bundled. `body/gnm_body.py` reimplements the equations of
 https://github.com/google/GNM (Apache-2.0). `body/gnm_mhr_map.npz` and `body/gnm_head_body_map.npz` are
-correspondences derived from the GNM and MHR (Apache-2.0) template meshes.
+correspondences derived from the GNM and MHR (Apache-2.0) template meshes;
+`body/gnm_correctives.npz` is learned from posed MHR meshes.

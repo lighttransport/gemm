@@ -77,6 +77,23 @@ class GNMBodyModelTest(unittest.TestCase):
             self.assertAlmostEqual(angle(f"left_elbow_twist_{i}"), want, places=4)
         self.assertAlmostEqual(angle("left_elbow"), 0, places=4)
 
+    def test_correctives_act_on_bends_and_leave_the_head_alone(self):
+        from .gnm_body import CORRECTIVES, GNMBody
+        self.assertTrue(CORRECTIVES.is_file())
+        g, plain = self.g, GNMBody(correctives=False)
+        rot = np.zeros((1, 64, 3))
+        rot[0, [g.joint_names.index(n) for n in ("left_leg", "neck")], 0] = 1.2, .4
+        args = (np.zeros(352), rot, np.zeros((1, 3)))
+        moved = np.linalg.norm(g.evaluator()(*args)[0][0] - plain.evaluator()(*args)[0][0], axis=1)
+        self.assertGreater(moved.max(), .003)
+        self.assertLess(moved.max(), .1)
+        # Neighbouring offsets must agree: per-vertex noise shows up as a sawtooth in creases.
+        q, basis = g.data["quads"], g.correctives[2]
+        step = np.linalg.norm(basis[:, q] - basis[:, np.roll(q, -1, 1)], axis=-1)
+        self.assertLess((step ** 2).sum() / (np.linalg.norm(basis[:, q], axis=-1) ** 2).sum(), .028)   # unsmoothed: .038
+        w = plain.data["deformation_rig/skinning_weights"][g.joint_names.index("head")]
+        self.assertLess(moved[w > .999].max(), 1e-6)
+
     def test_four_weights_keep_almost_everything(self):
         w = np.sort(self.g.data["deformation_rig/skinning_weights"], 0)
         self.assertLess(float((1 - w[-4:].sum(0)).max()), .03)
