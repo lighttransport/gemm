@@ -51,6 +51,21 @@ python3 -m server.vhuman.cli body --head HEAD_ID --quality standard \
   --outfit "blue shirt, dark trousers and shoes" --garments shirt,pants,shoes
 ```
 
+To use an existing head-to-toe photo instead of a generated image, pass
+`--body-image`; Qwen is then not needed:
+
+```sh
+python3 -m server.vhuman.cli body --head HEAD_ID --body-image photo.jpg \
+  --garments jacket,pants,shoes
+```
+
+A transparent background is kept. Otherwise SAM 3 cuts out the largest person,
+or RMBG if the SAM 3 files are missing (RMBG keeps every foreground object). The
+person must not touch the photo's edge and must be at least 256 pixels tall.
+`--outfit`, `--seed`, `--steps` and `--qwen-preset` have no effect with a photo.
+This is a command-line option only: the HTTP API does not accept it, so web
+clients cannot make the server open local files.
+
 `--qwen-preset auto` is the default: it selects `low8` when less than 15,000 MiB
 of GPU memory is free, or `fast12` otherwise. The CLI, job request and rig page
 also accept an explicit `low8` or `fast12` choice.

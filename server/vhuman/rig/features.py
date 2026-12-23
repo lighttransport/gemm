@@ -311,14 +311,25 @@ def neck_cut(P: np.ndarray, tris: np.ndarray, n: int = 48, lift: float = 0.004) 
     return {"y": y, "center": np.array([c[0], y, c[2]]), "ring": ring}
 
 
+def _portrait_eyes(subj: Subject, cam: PixalCamera) -> list:
+    """The eyes in the portrait. The colour filter is meant for cut-out portraits and can lock onto
+    the background of a photo, so its eyes must agree with the fitted eyeballs; else use the tracker."""
+    try:
+        eyes = L.find_eyes(subj.portrait)
+    except L.LandmarkError:
+        return L.tracked_eyes(subj.portrait)
+    fitted = {e["side"]: cam.project(subj.frame.to_glb(np.asarray(e["center"])[None]))[0] for e in subj.eyes}
+    ipd = np.linalg.norm(fitted["left"] - fitted["right"])
+    if max(np.linalg.norm(fitted[e.side] - [e.cx, e.cy]) for e in eyes) > 0.25 * ipd:
+        return L.tracked_eyes(subj.portrait)
+    return eyes
+
+
 def extract(subj: Subject, fov_deg: float | None = None) -> Features:
     cam_d = subj.fit["camera"]
     fov = math.radians(fov_deg if fov_deg is not None else cam_d["fov_deg"])
     cam = PixalCamera.from_portrait(subj.portrait, fov)
-    try:
-        eyes2d = L.find_eyes(subj.portrait)
-    except L.LandmarkError:
-        eyes2d = L.tracked_eyes(subj.portrait)
+    eyes2d = _portrait_eyes(subj, cam)
     caster = Caster(subj, cam)
     eyes = []
     for e2, pose in zip(eyes2d, subj.eyes):

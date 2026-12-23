@@ -112,5 +112,82 @@ class GarmentJobTest(unittest.TestCase):
                 self.assertTrue((out / f"garment_{entry['name']}_input.png").is_file())
 
 
+class PhotoInputTest(unittest.TestCase):
+    def setUp(self):
+        (ROOT / "tmp").mkdir(exist_ok=True)
+        directory = tempfile.TemporaryDirectory(dir=ROOT / "tmp")
+        self.addCleanup(directory.cleanup)
+        self.out = Path(directory.name)
+
+    def photo(self, box, size=(400, 700), alpha=True, name="photo.png", **save):
+        rgba = np.zeros((size[1], size[0], 4), np.uint8)
+        rgba[..., :3] = (0, 255, 0)
+        rgba[..., 3] = 0 if alpha else 255
+        x0, y0, x1, y1 = box
+        rgba[y0:y1, x0:x1] = (200, 100, 50, 255)
+        path = self.out / name
+        Image.fromarray(rgba).convert("RGBA" if alpha else "RGB").save(path, **save)
+        return path
+
+    def run_photo(self, path, mock=False, sam3=None):
+        sam3 = sam3 or self.out / "missing"
+        return job._photo_image(path, self.out, mock, threading.Event(), sam3, sam3.parent)
+
+    def test_transparent_photo_fills_canvas_without_background_bleed(self):
+        info = self.run_photo(self.photo((150, 50, 250, 650)), mock=True)
+        image = np.asarray(Image.open(self.out / "body_image.png"))
+        self.assertEqual(image.shape, (1280, 768, 4))
+        self.assertEqual(info["extraction"], "alpha")
+        x0, y0, x1, y1 = info["bbox"]
+        self.assertAlmostEqual((x1 - x0) / (y1 - y0), 1 / 6, delta=.01)
+        self.assertGreater(y1 - y0, 1150)
+        self.assertLess(int(image[image[..., 3] > 8][:, 1].max()), 130)
+
+    def test_rejects_cropped_small_and_opaque_mock_photos(self):
+        for box, message in (((150, 100, 250, 700), "cut off"), ((150, 100, 200, 300), "pixels tall")):
+            with self.assertRaisesRegex(ValueError, message):
+                self.run_photo(self.photo(box), mock=True)
+        with self.assertRaisesRegex(ValueError, "transparent"):
+            self.run_photo(self.photo((150, 50, 250, 650), alpha=False), mock=True)
+
+    def test_opaque_photo_keeps_largest_person_and_exif_rotation(self):
+        assets = self.out / "assets"
+        assets.mkdir()
+        for name in ("sam3", "vocab.json", "merges.txt"):
+            (assets / name).touch()
+        exif = Image.Exif()
+        exif[0x0112] = 6  # stored sideways
+        upright = Image.open(self.photo((150, 50, 250, 650), alpha=False))
+        path = self.out / "sideways.png"
+        upright.transpose(Image.Transpose.ROTATE_90).save(path, exif=exif)
+
+        def segment(cmd, cancel):
+            rgb = np.asarray(Image.open(cmd[cmd.index("--image") + 1] if "--image" in cmd else cmd[2]).convert("RGB"))
+            small = np.zeros(rgb.shape[:2], bool)
+            small[60:90, 20:40] = True
+            np.save(cmd[cmd.index("-o") + 1], np.stack([small, rgb[..., 0] > 150]))
+
+        with patch.object(job.gpu, "gpu_status", return_value=None), \
+             patch.object(job, "_binary", return_value=Path("sam3")), \
+             patch.object(job, "_run", side_effect=segment) as runner:
+            info = self.run_photo(path, sam3=assets / "sam3")
+        self.assertEqual((info["extraction"], info["people"], info["refined"]), ("sam3", 2, True))
+        self.assertEqual(info["person_pixels"], [100, 600])
+        self.assertEqual(runner.call_count, 2)
+        self.assertFalse((self.out / "body_photo.png").exists())
+
+    def test_opaque_photo_uses_rmbg_without_sam3(self):
+        path = self.photo((150, 50, 250, 650), alpha=False)
+        cut = lambda rgb, *a, **k: Image.fromarray(np.where(np.asarray(rgb)[..., 0] > 150, 255, 0).astype(np.uint8))
+        with patch.object(job.gpu, "gpu_status", return_value=None), \
+             patch.object(job.native_models, "rmbg_alpha", side_effect=cut):
+            self.assertEqual(self.run_photo(path)["extraction"], "rmbg")
+
+    def test_missing_photo_and_request_field_are_not_opened(self):
+        with self.assertRaisesRegex(ValueError, "existing local image"):
+            job.body_job(None, {}, None, None, body_image=self.out / "none.png")
+        self.assertNotIn('request.get("body_image"', Path(job.__file__).read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

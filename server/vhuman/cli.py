@@ -343,7 +343,8 @@ def cmd_body(args) -> dict:
                               "garments": [x.strip() for x in args.garments.split(",") if x.strip()]},
                              _progress, threading.Event(), python=args.qwen_python,
                              rig_python=args.rig_python, model_dir=args.sam3d_body_model,
-                             sam3_model=args.sam3_model, clip_bpe=args.clip_bpe, mock=args.mock)
+                             sam3_model=args.sam3_model, clip_bpe=args.clip_bpe, mock=args.mock,
+                             body_image=args.body_image)
 
 
 def cmd_body_motion(args) -> dict:
@@ -664,8 +665,11 @@ def main(argv=None) -> int:
     sp.add_argument('--sss-weight',type=float,default=.08,help='authored subsurface weight')
     sp.add_argument('--blender',help='Blender executable (default: $VHUMAN_BLENDER or ~/local/blender-5.2.2-linux-x64/blender)')
     sp.set_defaults(fn=cmd_rig_render)
-    sp = sub.add_parser("body", help="Qwen full-body image -> SAM 3D Body -> Pixal3D -> combined avatar")
+    sp = sub.add_parser("body", help="Qwen full-body image or --body-image photo -> SAM 3D Body -> Pixal3D -> combined avatar")
     sp.add_argument("--head", required=True, help="existing head with a facial rig")
+    sp.add_argument("--body-image", help="existing head-to-toe photo to use instead of generating one with Qwen; "
+                                         "a transparent background is kept, otherwise the largest person is cut out "
+                                         "(--outfit, --seed, --steps and --qwen-preset are then unused)")
     sp.add_argument("--outfit", default="plain fitted shirt, trousers and shoes")
     sp.add_argument("--seed", type=int, default=11)
     sp.add_argument("--quality", choices=("preview", "standard", "high"), default="standard")

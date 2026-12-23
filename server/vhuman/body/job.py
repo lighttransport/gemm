@@ -1,7 +1,8 @@
-"""Qwen full-body image -> SAM 3D Body -> Pixal3D -> combined avatar job."""
+"""Qwen full-body image or a photo -> SAM 3D Body -> Pixal3D -> combined avatar job."""
 from __future__ import annotations
 
 from contextlib import nullcontext
+import hashlib
 import json
 import math
 import os
@@ -15,9 +16,9 @@ from server.model_paths import MODELS_ROOT
 from server.python_env import environment_path
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
-from .. import baseline, gpu, qwen
+from .. import baseline, gpu, native_models, qwen
 from ..service import ROOT
 
 MODEL_DIR = MODELS_ROOT / "sam3d-body"
@@ -168,6 +169,104 @@ def _generate_image(head: Path, out: Path, outfit: str, seed: int, attempts: int
     raise ValueError("no usable full-body image: " + str(errors[-1]))
 
 
+def _sam3_masks(image: Path, phrase: str, target: Path, cancel, sam3_model, clip_bpe, use_cuda: bool):
+    """Instance masks (N, H, W) of ``phrase`` in ``image``."""
+    sam3_model, clip_bpe = Path(sam3_model), Path(clip_bpe)
+    cmd = [str(_binary("sam3", use_cuda, cancel)), str(sam3_model), str(image),
+           "--device", str(gpu.device_index()), "--phrase", phrase, "-o", str(target),
+           "--vocab", str(clip_bpe / "vocab.json"), "--merges", str(clip_bpe / "merges.txt")]
+    with gpu.device_session(2048, cancel) if use_cuda else nullcontext():
+        _run(cmd, cancel)
+    if not target.is_file():
+        raise ValueError(f"SAM 3 found no {phrase} instance")
+    masks = np.load(target)
+    with Image.open(image) as opened:
+        size = opened.size[::-1]
+    if masks.ndim != 3 or masks.shape[1:] != size:
+        raise ValueError("SAM 3 mask dimensions differ from body image")
+    return masks.astype(bool)
+
+
+def _sam3_missing(sam3_model, clip_bpe) -> list[str]:
+    required = (Path(sam3_model), Path(clip_bpe) / "vocab.json", Path(clip_bpe) / "merges.txt")
+    return [str(path) for path in required if not path.is_file()]
+
+
+def _bounds(mask: np.ndarray) -> tuple[int, int, int, int]:
+    ys, xs = np.nonzero(mask)
+    if not len(xs):
+        raise ValueError("no person found in the body image")
+    return int(xs.min()), int(ys.min()), int(xs.max() + 1), int(ys.max() + 1)
+
+
+def _photo_alpha(rgb: Image.Image, out: Path, cancel, sam3_model, clip_bpe) -> tuple[np.ndarray, dict]:
+    """Cut the largest person out of an opaque photo: SAM 3, or RMBG when SAM 3 is not installed."""
+    use_gpu = gpu.gpu_status() is not None
+    if _sam3_missing(sam3_model, clip_bpe):
+        with gpu.device_session(2048, cancel) if use_gpu else nullcontext():
+            alpha = native_models.rmbg_alpha(rgb, gpu.model_path("RMBG-2.0"),
+                                             backend=gpu.backend() if use_gpu else "cpu", device=gpu.device_index())
+        return np.asarray(alpha), {"extraction": "rmbg"}
+    image, npy = out / "body_photo.png", out / "body_photo_masks.npy"
+    try:
+        rgb.save(image)
+        masks = _sam3_masks(image, "person", npy, cancel, sam3_model, clip_bpe, use_gpu)
+        if not len(masks):
+            raise ValueError("no person found in the body image")
+        coarse = masks[int(masks.sum((1, 2)).argmax())]
+        # SAM 3 works on a fixed grid, so a second pass on the crop gives a sharper outline.
+        x0, y0, x1, y1 = _bounds(coarse)
+        pad = max(8, round(.06 * (y1 - y0)))
+        box = (max(0, x0 - pad), max(0, y0 - pad), min(rgb.width, x1 + pad), min(rgb.height, y1 + pad))
+        rgb.crop(box).save(image)
+        npy.unlink()
+        fine = _sam3_masks(image, "person", npy, cancel, sam3_model, clip_bpe, use_gpu)
+        inside = coarse[box[1]:box[3], box[0]:box[2]]
+        overlap = [(m & inside).sum() / max(1, (m | inside).sum()) for m in fine]
+        best = coarse.copy()
+        refined = bool(overlap) and max(overlap) > .7
+        if refined:
+            best[:] = False
+            best[box[1]:box[3], box[0]:box[2]] = fine[int(np.argmax(overlap))]
+        return (best * 255).astype(np.uint8), {"extraction": "sam3", "people": len(masks), "refined": refined}
+    finally:
+        image.unlink(missing_ok=True)
+        npy.unlink(missing_ok=True)
+
+
+def _photo_image(photo: Path, out: Path, mock: bool, cancel, sam3_model, clip_bpe) -> dict:
+    """Place the person from an existing photo on the canvas that Qwen would have filled."""
+    with Image.open(photo) as opened:
+        source = ImageOps.exif_transpose(opened)
+        transparent = "A" in source.getbands() or "transparency" in source.info
+        rgba = source.convert("RGBA")
+    rgba.thumbnail((4096, 4096), Image.LANCZOS)
+    alpha = np.asarray(rgba)[..., 3]
+    if transparent and (alpha < 250).any():
+        info = {"extraction": "alpha"}
+    elif mock:
+        raise ValueError("mock mode needs a body image with a transparent background")
+    else:
+        alpha, info = _photo_alpha(rgba.convert("RGB"), out, cancel, sam3_model, clip_bpe)
+    x0, y0, x1, y1 = _bounds(alpha > 127)
+    if min(x0, y0, rgba.width - x1, rgba.height - y1) < 1:
+        raise ValueError("the person is cut off by the edge of the body image; use a head-to-toe photo")
+    if y1 - y0 < 256:
+        raise ValueError(f"the person is only {y1 - y0} pixels tall in the body image; at least 256 are needed")
+    rgba.putalpha(Image.fromarray(alpha))
+    person = rgba.crop((x0, y0, x1, y1))
+    scale = min(704 / person.width, 1176 / person.height)
+    size = (max(1, round(person.width * scale)), max(1, round(person.height * scale)))
+    # Resize with premultiplied alpha so that the old background does not bleed into the outline.
+    person = person.convert("RGBa").resize(size, Image.LANCZOS).convert("RGBA")
+    canvas = Image.new("RGBA", (768, 1280), (0, 0, 0, 0))
+    canvas.paste(person, ((768 - size[0]) // 2, (1280 - size[1]) // 2))
+    canvas.save(out / "body_image.png")
+    return {"source": "photo", "file": Path(photo).name, "sha256": hashlib.sha256(Path(photo).read_bytes()).hexdigest(),
+            "person_pixels": [x1 - x0, y1 - y0], "scale": round(scale, 4),
+            "bbox": _bounds(np.asarray(canvas)[..., 3] > 127), **info}
+
+
 def _sam_body(out: Path, bbox, model_dir: Path, mock: bool, cancel) -> dict:
     if mock:
         meta = {"bbox": list(bbox), "image": {"width": 768, "height": 1280},
@@ -225,29 +324,16 @@ def _garments(out: Path, names: list[str], mock: bool, cancel, progress,
         try:
             if mock:
                 raise ValueError("segmentation skipped in mock mode")
-            required = (sam3_model, clip_bpe / "vocab.json", clip_bpe / "merges.txt")
-            missing = [str(path) for path in required if not path.is_file()]
+            missing = _sam3_missing(sam3_model, clip_bpe)
             if missing:
                 raise ValueError("optional SAM 3 garment assets missing: " + ", ".join(missing))
             slot_start = .51 + .24 * i / len(names)
             progress(slot_start, f"segmenting {name}")
             mask_npy = out / f"garment_{slug}_masks.npy"
-            cmd = [str(_binary("sam3", use_cuda, cancel)), str(sam3_model), str(out / "body_image.png"),
-                   "--device", str(gpu.device_index()), "--phrase", name, "-o", str(mask_npy),
-                   "--vocab", str(clip_bpe / "vocab.json"), "--merges", str(clip_bpe / "merges.txt")]
-            if use_cuda:
-                with gpu.device_session(2048, cancel):
-                    _run(cmd, cancel)
-            else:
-                _run(cmd, cancel)
-            if not mask_npy.is_file():
-                raise ValueError("SAM 3 found no garment instance")
-            masks = np.load(mask_npy)
-            if masks.ndim != 3 or masks.shape[1:] != source.shape[:2]:
-                raise ValueError("SAM 3 mask dimensions differ from body image")
+            masks = _sam3_masks(out / "body_image.png", name, mask_npy, cancel, sam3_model, clip_bpe, use_cuda)
             alpha = source[..., 3] > 127
-            score = np.asarray([(m.astype(bool) & alpha).sum() for m in masks])
-            mask = masks[int(score.argmax())].astype(bool) & alpha
+            score = np.asarray([(m & alpha).sum() for m in masks])
+            mask = masks[int(score.argmax())] & alpha
             if int(mask.sum()) < source.shape[0] * source.shape[1] * .004:
                 raise ValueError("garment mask is too small")
             png = f"garment_{slug}_mask.png"
@@ -270,7 +356,14 @@ def _garments(out: Path, names: list[str], mock: bool, cancel, progress,
 
 
 def body_job(service, request: dict, progress, cancel, *, python=None, rig_python=None,
-             model_dir=MODEL_DIR, sam3_model=SAM3_MODEL, clip_bpe=CLIP_BPE, mock=False) -> dict:
+             model_dir=MODEL_DIR, sam3_model=SAM3_MODEL, clip_bpe=CLIP_BPE, mock=False,
+             body_image=None) -> dict:
+    """``body_image`` is a local photo used instead of the Qwen image. It is an argument, not a
+    request field, so that HTTP clients cannot make the server open local files."""
+    if body_image is not None:
+        body_image = Path(body_image).resolve()
+        if not body_image.is_file():
+            raise ValueError("body image must be an existing local image")
     head_id = request.get("head_id")
     head = service.head_file(head_id, "head.json").parent
     for name in ("portrait.png", "rig/rig.glb", "rig/rig.json", "rig/features.json"):
@@ -312,8 +405,12 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
     out.mkdir()
     try:
         started = time.perf_counter()
-        generated = _generate_image(head, out, outfit, seed, attempts, steps, python,
-                                    qwen_preset, mock, progress, cancel)
+        if body_image is not None:
+            progress(.025, "cutting the person out of the photo")
+            generated = _photo_image(body_image, out, mock, cancel, sam3_model, clip_bpe)
+        else:
+            generated = _generate_image(head, out, outfit, seed, attempts, steps, python,
+                                        qwen_preset, mock, progress, cancel)
         progress(.12, "SAM 3D Body mesh and pose")
         sam = _sam_body(out, generated["bbox"], model_dir, mock, cancel)
         progress(.37, "Pixal3D whole-body appearance")
