@@ -273,9 +273,20 @@ Limits:
 - The rest pose is not MetaHuman's, so use an IK Retargeter (align the retarget pose first) rather than assigning
   MetaHuman animations directly.
 - Unreal does not move the twist bones by itself; without a twist setup they follow their limb.
+- After retargeting, soles sit about 1 to 3 cm below the floor. Raise the pelvis or use the retargeter's floor constraint.
 - MetaHuman's corrective helper bones, toes and RigLogic face (DNA) are not included. This is not a MetaHuman asset
   and cannot be opened in MetaHuman Creator.
 - GNM pose correctives are not exported, as in `avatar.glb`.
+
+### Retargeting MetaHuman animations
+
+`metahuman/ue_scripts/retarget_avatar.py` does this in headless Unreal (5.8, no GPU): it imports the GLB, reuses
+MetaHuman's IK rig on it, aligns the retarget pose and converts the given clips. Its header describes the job file.
+When setting up a retargeter by hand, set the source and target root of the "Root Motion" step to `root`. MetaHuman's
+IK rig does not name a root bone, so Unreal picks the pelvis and gives the avatar the MetaHuman's hip height.
+
+Walk, run and idle clips on five avatars: legs within 1 degree of the source on average, arms within 7, spine within 5
+and fingers within 8.
 
 ## Fit uploaded pose or motion
 
