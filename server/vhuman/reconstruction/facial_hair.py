@@ -149,14 +149,37 @@ def off_cloth(cloth, px_mm, near=2., far=8.):
     return np.clip((away-near)/(far-near), 0, 1)
 
 
-def bake_layer(texels, yy, xx, res, covered, keep=None):
-    """Atlas layer (res, res, 4 uint8) and report from (colour, coverage, visibility) per texel of the front view. keep: weight per texel."""
+def jaw_line():
+    """Per GNM skin_exterior vertex: metres below the edge of the face (0 on the face, the scalp and the ears' height), and 1. on the
+    face below the mouth, else 0."""
+    from scipy.spatial import cKDTree
+    from ..rig.gnm_model import GNMModel
+    model = GNMModel(); ext = model.group('skin_exterior'); points = model.data['template_vertex_positions']
+    face = ext & np.any([model.group(str(n)) for n in model.data['vertex_group_names'] if str(n).endswith('_region')], 0); mouth = points[model.group('lower_lip')][:, 1].min()
+    below = np.where(face | (points[:, 1] > mouth+.05), 0, cKDTree(points[face]).query(points)[0])
+    return below[ext], (face & (points[:, 1] < mouth))[ext].astype(float)
+
+
+def hanging(alpha, seen, below, lower, *, reach=(.010, .022), full=(.6, .8)):
+    """Weight 0..1 per texel: 0 on the neck under a full beard. Such a beard hangs in front of the neck, and the photo's pixels of it landed on the
+    neck behind, a dark band with bare skin above it (s2_beard, 2026-12-23). Stubble lies on the skin and stays. A beard is full when it
+    covers more than `full` of the visible lower face (s2 .90; a short beard .49, stubble .27)."""
+    w = seen*(lower > .5); share = float((alpha*w).sum()/w.sum()) if w.sum() > 50 else 0.
+    thick = np.clip((share-full[0])/(full[1]-full[0]), 0, 1)
+    return 1-thick*np.clip((below-reach[0])/(reach[1]-reach[0]), 0, 1), share
+
+
+def bake_layer(texels, yy, xx, res, covered, keep=None, jaw=None):
+    """Atlas layer (res, res, 4 uint8) and report from (colour, coverage, visibility) per texel of the front view. keep: weight per texel;
+    jaw: (below, lower) per texel (jaw_line)."""
     grid = lambda v: (lambda g: (g.__setitem__((yy, xx), v), g)[1])(np.zeros((res, res)+np.shape(v)[1:]))
-    colour, alpha, seen = texels
+    colour, alpha, seen = texels; share = None
+    if jaw is not None:
+        w, share = hanging(alpha, seen, *jaw); keep = w if keep is None else keep*w
     c, a = mirrored(grid(colour), grid(alpha if keep is None else alpha*keep), grid(np.clip(seen/.3, 0, 1)), feather=6.*res/1024)
     layer = encode(c, a*covered)
     return layer, dict(status='photographed facial hair over estimated skin', map=NAME, texels=int((layer[..., 3] > 25).sum()),
-                       unseen_side='mirrored', switch='VHUMAN_FACIAL_HAIR=0')
+                       beard_share=None if share is None else round(share, 3), unseen_side='mirrored', switch='VHUMAN_FACIAL_HAIR=0')
 
 
 def composite(base, layer, strength=1.):

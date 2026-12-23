@@ -27,6 +27,21 @@ def face(size=192, hair=(.03, .02, .015), light=True, density=2.):
 
 
 class FacialHairTest(unittest.TestCase):
+    def test_full_beard_does_not_land_on_the_neck(self):
+        """Hair on the neck goes when the beard above it is full, and stays when it is stubble."""
+        below = np.r_[np.zeros(400), np.linspace(0, .05, 200)]; lower = (np.arange(600) < 400).astype(float); seen = np.ones(600)
+        for density, kept in ((.9, 0.), (.35, 1.)):
+            w, share = fh.hanging(np.full(600, density), seen, below, lower)
+            self.assertAlmostEqual(share, density, places=3); np.testing.assert_allclose(w[:430], 1); np.testing.assert_allclose(w[below > .023], kept)
+        w, _ = fh.hanging(np.full(600, .9), seen*0, below, lower); np.testing.assert_allclose(w, 1)      # lower face not seen: nothing is known
+
+    def test_jaw_line_of_the_head(self):
+        """The chin is lower face, the neck lies below it, the forehead neither."""
+        from server.vhuman.rig.gnm_model import GNMModel
+        m = GNMModel(); ext = m.group('skin_exterior'); y = m.data['template_vertex_positions'][ext][:, 1]; below, lower = fh.jaw_line()
+        self.assertEqual(len(below), ext.sum()); chin = m.group('chin_region')[ext]; self.assertGreater(lower[chin].mean(), .5); self.assertEqual(below[chin].max(), 0)
+        self.assertGreater(below[y < np.percentile(y, 5)].min(), .03); self.assertEqual(below[m.group('forehead_region')[ext]].max(), 0); self.assertEqual(lower[m.group('forehead_region')[ext]].max(), 0)
+
     def test_near_black_hair_is_not_red(self):
         """Dark brown hair in a deep shadow whose green and blue fell to zero stays a hair colour."""
         h = w = 96; skin = np.broadcast_to([.32, .17, .11], (h, w, 3)).copy(); photo = skin*.5; mask = np.zeros((h, w)); mask[40:56, 20:76] = .9
