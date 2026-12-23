@@ -63,6 +63,11 @@ A transparent background is kept. Otherwise SAM 3 cuts out the largest person,
 or RMBG if the SAM 3 files are missing (RMBG keeps every foreground object). The
 person must not touch the photo's edge and must be at least 256 pixels tall.
 `--outfit`, `--seed`, `--steps` and `--qwen-preset` have no effect with a photo.
+If the photo has no colour, the Pixal3D body and garment colours are made neutral
+too, because Pixal3D otherwise invents hues. Shoes, gloves and other pairs keep
+every SAM 3 instance, since left and right can be returned separately.
+`portrait-reconstruct` leaves its rig in `reconstruction/RUN_ID/rig`; `body` needs
+it in the head's own `rig` folder, so copy it there first.
 This is a command-line option only: the HTTP API does not accept it, so web
 clients cannot make the server open local files.
 

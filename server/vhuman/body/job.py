@@ -37,6 +37,7 @@ PROMPT = ("Full-length photorealistic studio photograph of the same person's fac
           "Front view, level camera, plain transparent background, even diffuse lighting, sharp details. "
           "One person only, no props, no crop, no text.")
 BODY_FAST12_MIN_FREE_MIB = 15000
+PAIRED = {"shoes", "boots", "sneakers", "sandals", "heels", "loafers", "slippers", "socks", "gloves"}
 
 
 def _qwen_preset(requested: str, status: dict | None) -> str:
@@ -224,7 +225,7 @@ def _photo_alpha(rgb: Image.Image, out: Path, cancel, sam3_model, clip_bpe) -> t
         inside = coarse[box[1]:box[3], box[0]:box[2]]
         overlap = [(m & inside).sum() / max(1, (m | inside).sum()) for m in fine]
         best = coarse.copy()
-        refined = bool(overlap) and max(overlap) > .7
+        refined = bool(overlap) and bool(max(overlap) > .7)
         if refined:
             best[:] = False
             best[box[1]:box[3], box[0]:box[2]] = fine[int(np.argmax(overlap))]
@@ -333,7 +334,9 @@ def _garments(out: Path, names: list[str], mock: bool, cancel, progress,
             masks = _sam3_masks(out / "body_image.png", name, mask_npy, cancel, sam3_model, clip_bpe, use_cuda)
             alpha = source[..., 3] > 127
             score = np.asarray([(m & alpha).sum() for m in masks])
-            mask = masks[int(score.argmax())] & alpha
+            # SAM 3 may return the left and right shoe as separate instances.
+            paired = name.casefold().split()[-1] in PAIRED
+            mask = (masks.any(0) if paired else masks[int(score.argmax())]) & alpha
             if int(mask.sum()) < source.shape[0] * source.shape[1] * .004:
                 raise ValueError("garment mask is too small")
             png = f"garment_{slug}_mask.png"

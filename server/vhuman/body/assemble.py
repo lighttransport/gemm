@@ -116,6 +116,19 @@ def _surface_points(vertices: np.ndarray, faces: np.ndarray, count: int = 40_000
     return a[tri] + u * (b - a)[tri] + v * (c - a)[tri]
 
 
+def is_greyscale(image: np.ndarray) -> bool:
+    """True when the person in an RGBA image has no colour, as in a black-and-white photo."""
+    rgb = image[image[..., 3] > 127][:, :3].astype(np.int16)
+    return len(rgb) > 0 and float(np.percentile(np.ptp(rgb, axis=1), 99)) <= 3
+
+
+def without_colour(rgb: np.ndarray) -> np.ndarray:
+    """Replace invented hues by their brightness; a further alpha channel is kept."""
+    out = rgb.copy()
+    out[..., :3] = np.rint(rgb[..., :3] @ np.array([.2126, .7152, .0722]))[..., None].astype(rgb.dtype)
+    return out
+
+
 def _mesh_texture(glb_path: Path | None, target: np.ndarray,
                   extent: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
     """Nearest textured Pixal3D surface sample after silhouette-scale alignment.
@@ -461,6 +474,10 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     # Half of GNM's vertices are in the head, so its vertex medians sit far above the body's middle.
     extent = _surface_points(vertices, faces) if bm.name == "gnm" else None
     colors, pixal_report = _mesh_texture(pixal_glb if pixal_glb.is_file() else None, vertices, extent)
+    greyscale = is_greyscale(rgba)
+    if greyscale:  # Pixal3D invents hues for a black-and-white photo
+        colors = without_colour(colors)
+        pixal_report["greyscale_photo"] = True
     body_part, tex, bake_report = _atlas_body(vertices, faces, joints4, weights4, rgba, meta, colors, res, neck_y,
                                              None if link is None else ~link[0].removed)
     Image.fromarray(tex).save(out / "body_basecolor.png")

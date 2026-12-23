@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from PIL import Image
 from ..eye.glb import GLB
 from ..rig.build import ExportPart
 from ..rig.common import normalize, vertex_normals
-from .assemble import FLIP_PIXAL, _project
+from .assemble import FLIP_PIXAL, _project, is_greyscale, without_colour
 
 
 def _fit_extents(source: np.ndarray, target: np.ndarray):
@@ -55,6 +56,20 @@ def _source_parts(glb_path: Path):
                    copy.deepcopy(mat), images)
 
 
+def _drop_colour(mat: dict, images: dict) -> dict:
+    """Images with the base colour texture made neutral; normal and roughness maps are untouched."""
+    pbr = mat.get("pbrMetallicRoughness", {})
+    images = dict(images)
+    ti = pbr.get("baseColorTexture", {}).get("index")
+    if ti in images:
+        im = Image.open(io.BytesIO(images[ti]))
+        pixels = np.asarray(im.convert("RGBA" if "A" in im.getbands() else "RGB"))
+        buffer = io.BytesIO()
+        Image.fromarray(without_colour(pixels)).save(buffer, "PNG")
+        images[ti] = buffer.getvalue()
+    return images
+
+
 def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
                     joints: np.ndarray, weights: np.ndarray,
                     image: np.ndarray, meta: dict, extent: np.ndarray | None = None):
@@ -74,6 +89,7 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
     body_normals = vertex_normals(vertices, faces)
     tree = cKDTree(vertices)
     parts, materials, report = [], {}, []
+    greyscale = is_greyscale(image)
     for item in entries:
         rec = dict(item)
         name = rec["name"]
@@ -120,7 +136,7 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
                     n = vertex_normals(placed, tri)
                 name_i = f"garment_{name}_{si}"
                 mat_i = f"garment_{name}_{si}"
-                materials[mat_i] = {"gltf": mat, "images": images}
+                materials[mat_i] = {"gltf": mat, "images": _drop_colour(mat, images) if greyscale else images}
                 candidates.append(ExportPart(name_i, mat_i, placed.astype(np.float32),
                                               normalize(n).astype(np.float32), uv, None, tri,
                                               joints[near].astype(np.uint16), weights[near].astype(np.float32)))

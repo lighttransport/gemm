@@ -1,6 +1,7 @@
 """Small checks for the body/face attachment and sparse morph import."""
 from __future__ import annotations
 
+import io
 import tempfile
 import threading
 import unittest
@@ -13,8 +14,8 @@ from PIL import Image
 from ..eye.glb import GLB
 from ..rig.gltf import RigGLB
 from ..service import ROOT
-from .assemble import _joint_entry, _similarity
-from .garments import _fit_extents
+from .assemble import _joint_entry, _similarity, is_greyscale, without_colour
+from .garments import _drop_colour, _fit_extents
 from . import job
 
 
@@ -65,6 +66,24 @@ class BodyGeometryTest(unittest.TestCase):
         self.assertLess(abs(np.percentile(fitted[:, 1], 95) - target_top),
                         abs(np.percentile(median_fit[:, 1], 95) - target_top))
 
+    def test_greyscale_photo_drops_only_invented_base_colour(self):
+        photo = np.zeros((20, 20, 4), np.uint8)
+        photo[..., :3] = (0, 200, 0)  # background colour must not count
+        photo[5:15, 5:15] = (90, 90, 90, 255)
+        self.assertTrue(is_greyscale(photo))
+        photo[5:8, 5:15, 0] = 120
+        self.assertFalse(is_greyscale(photo))
+        green = np.full((4, 4, 4), (40, 160, 60, 77), np.uint8)
+        grey = without_colour(green)
+        self.assertEqual(int(np.ptp(grey[..., :3])), 0)
+        self.assertTrue((grey[..., 3] == 77).all())
+        buffer = io.BytesIO()
+        Image.fromarray(green).save(buffer, "PNG")
+        images = {0: buffer.getvalue(), 1: b"normal map"}
+        result = _drop_colour({"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}, images)
+        np.testing.assert_array_equal(np.asarray(Image.open(io.BytesIO(result[0]))), grey)
+        self.assertEqual(result[1], images[1])
+
 
 class GarmentJobTest(unittest.TestCase):
     def test_distinct_garment_outputs_and_configured_assets(self):
@@ -110,6 +129,20 @@ class GarmentJobTest(unittest.TestCase):
                 self.assertTrue((out / entry["glb"]).is_file())
                 self.assertTrue((out / entry["mask"]).is_file())
                 self.assertTrue((out / f"garment_{entry['name']}_input.png").is_file())
+
+    def test_paired_garment_keeps_both_instances(self):
+        (ROOT / "tmp").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / "tmp") as directory:
+            out = Path(directory)
+            Image.new("RGBA", (64, 64), (100, 80, 60, 255)).save(out / "body_image.png")
+            masks = np.zeros((2, 64, 64), bool)
+            masks[0, 50:60, 5:20] = masks[1, 50:60, 40:60] = True
+            with patch.object(job.gpu, "gpu_status", return_value=None), \
+                 patch.object(job, "_sam3_missing", return_value=[]), \
+                 patch.object(job, "_sam3_masks", return_value=masks), \
+                 patch.object(job, "_pixal"):
+                records = job._garments(out, ["leather shoes", "shirt"], False, threading.Event(), lambda *_: None)
+            self.assertEqual([r["pixels"] for r in records], [350, 200])
 
 
 class PhotoInputTest(unittest.TestCase):
@@ -172,6 +205,7 @@ class PhotoInputTest(unittest.TestCase):
              patch.object(job, "_run", side_effect=segment) as runner:
             info = self.run_photo(path, sam3=assets / "sam3")
         self.assertEqual((info["extraction"], info["people"], info["refined"]), ("sam3", 2, True))
+        self.assertIs(info["refined"], True)  # must stay a JSON boolean
         self.assertEqual(info["person_pixels"], [100, 600])
         self.assertEqual(runner.call_count, 2)
         self.assertFalse((self.out / "body_photo.png").exists())
