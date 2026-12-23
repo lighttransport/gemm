@@ -42,6 +42,18 @@ class FacialHairTest(unittest.TestCase):
         self.assertEqual(len(below), ext.sum()); chin = m.group('chin_region')[ext]; self.assertGreater(lower[chin].mean(), .5); self.assertEqual(below[chin].max(), 0)
         self.assertGreater(below[y < np.percentile(y, 5)].min(), .03); self.assertEqual(below[m.group('forehead_region')[ext]].max(), 0); self.assertEqual(lower[m.group('forehead_region')[ext]].max(), 0)
 
+    def test_badly_seen_brow_comes_from_the_other_side(self):
+        """An eyebrow seen much worse than the other one is dropped as a whole; two that are seen alike both stay."""
+        left, right = np.zeros(600), np.zeros(600); left[:200] = 1; right[200:400] = 1; seen = np.full(600, .9); seen[60:200] = 0
+        w, sight = fh.hidden_brow(seen, (left, right)); self.assertLess(sight[0], .4); self.assertEqual(w[:200].max(), 0); self.assertEqual(w[200:].min(), 1)
+        for s in (np.r_[np.full(200, .75), np.full(400, .9)], np.zeros(600)):       # nearly alike; none seen
+            np.testing.assert_allclose(fh.hidden_brow(s, (left, right))[0], 1)
+
+    def test_brow_areas_lie_left_and_right(self):
+        from server.vhuman.rig.gnm_model import GNMModel
+        m = GNMModel(); x = m.data['template_vertex_positions'][m.group('skin_exterior')][:, 0]; a, b = fh.brow_area()
+        self.assertLess(x[a > .9].mean()*x[b > .9].mean(), 0); self.assertAlmostEqual(a.sum()/b.sum(), 1, places=1); self.assertEqual((np.minimum(a, b) > .5).sum(), 0)
+
     def test_near_black_hair_is_not_red(self):
         """Dark brown hair in a deep shadow whose green and blue fell to zero stays a hair colour."""
         h = w = 96; skin = np.broadcast_to([.32, .17, .11], (h, w, 3)).copy(); photo = skin*.5; mask = np.zeros((h, w)); mask[40:56, 20:76] = .9

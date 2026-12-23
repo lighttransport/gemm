@@ -1916,7 +1916,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     if hair_texels is not None:
         from . import facial_hair
         lids = facial_hair.off_lids(); at = lambda v: (v[triangles[t]]*b).sum(1); gnm = len(lids) == len(neutral)
-        layer, hair_report = facial_hair.bake_layer(hair_texels, yy, xx, res, covered, at(lids) if gnm else None, tuple(at(v) for v in facial_hair.jaw_line()) if gnm else None)
+        layer, hair_report = facial_hair.bake_layer(hair_texels, yy, xx, res, covered, at(lids) if gnm else None, *(tuple(at(v) for v in part()) if gnm else None for part in (facial_hair.jaw_line, facial_hair.brow_area)))
         Image.fromarray(layer).save(out/facial_hair.NAME); manifest['maps']['facial_hair'] = facial_hair.NAME; manifest['facial_hair'] = hair_report
         manifest['semantics']['facial_hair'] = 'sRGB hair colour, straight alpha, over basecolor (which is hair-free)'
     if protect_front:

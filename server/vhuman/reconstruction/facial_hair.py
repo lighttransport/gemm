@@ -119,15 +119,15 @@ def face_seen(facial, scalp, head):
 
 
 def from_view(view, pixels):
-    """Hair colour and coverage per texel from a view that carries 'photo_path' and 'hair_masks_path' (learned_colour.learned_views)
+    """Hair colour, coverage and whether the face is in sight (not under scalp hair) per texel from a view that carries 'photo_path' and 'hair_masks_path' (learned_colour.learned_views)
     next to its estimated skin colour. pixels (N, 2): where each texel falls in the view."""
     read = lambda key: np.asarray(Image.open(view[key]).convert('RGB'), np.float32)/255
     facial, scalp, head = np.moveaxis(read('hair_masks_path'), -1, 0)           # head: its surface, also under hair; cloth and background are 0
-    colour, alpha = matte(srgb_to_linear(read('photo_path')), srgb_to_linear(read('image_path')), facial, face_seen(facial, scalp, head))
+    colour, alpha = matte(srgb_to_linear(read('photo_path')), srgb_to_linear(read('image_path')), facial, shown := face_seen(facial, scalp, head))
     from scipy.ndimage import map_coordinates
     at = [pixels[:, 1]-.5, pixels[:, 0]-.5]; take = lambda x: map_coordinates(x, at, order=1, mode='nearest')
     a = np.clip(take(alpha), 0, 1); c = np.stack([take(colour[..., k]*alpha) for k in range(3)], -1)/np.maximum(a, 1e-6)[:, None]
-    return np.clip(c, 0, 1), a
+    return np.clip(c, 0, 1), a, np.clip(take(shown), 0, 1)
 
 
 def off_lids(near=.006, far=.009):
@@ -169,17 +169,39 @@ def hanging(alpha, seen, below, lower, *, reach=(.010, .022), full=(.6, .8)):
     return 1-thick*np.clip((below-reach[0])/(reach[1]-reach[0]), 0, 1), share
 
 
-def bake_layer(texels, yy, xx, res, covered, keep=None, jaw=None):
+def brow_area(far=.008):
+    """Two weights per GNM skin_exterior vertex, for the left and the right eyebrow: 1 on it, 0 from `far` metres away."""
+    from scipy.spatial import cKDTree
+    from ..rig.gnm_model import GNMModel
+    model = GNMModel(); ext = model.group('skin_exterior'); points = model.data['template_vertex_positions']
+    return tuple(np.clip(1-cKDTree(points[model.group(f'{side}_brow_region') & ext]).query(points[ext])[0]/far, 0, 1) for side in ('left', 'right'))
+
+
+def hidden_brow(seen, brows, *, ratio=(.5, .62)):
+    """Weight 0..1 per texel for `seen`, and how well each eyebrow is seen. An eyebrow that is seen much worse than the other one, under
+    scalp hair (s1) or at a grazing angle on a turned head (filippetti), is taken from the other side as a whole: the part of it that is
+    in the photo is a fragment or a smear (2026-12-23)."""
+    sight = [float((seen*b).sum()/b.sum()) if b.sum() > 50 else 0. for b in brows]; best = max(sight); out = np.ones(np.shape(seen))
+    if best > .3:
+        for b, s in zip(brows, sight):
+            out = out*(1-np.clip(b/.5, 0, 1)*(1-np.clip((s/best-ratio[0])/(ratio[1]-ratio[0]), 0, 1)))
+    return out, sight
+
+
+def bake_layer(texels, yy, xx, res, covered, keep=None, jaw=None, brows=None):
     """Atlas layer (res, res, 4 uint8) and report from (colour, coverage, visibility) per texel of the front view. keep: weight per texel;
-    jaw: (below, lower) per texel (jaw_line)."""
+    jaw: (below, lower) per texel (jaw_line). brows: weights of the two eyebrows per texel (brow_area)."""
     grid = lambda v: (lambda g: (g.__setitem__((yy, xx), v), g)[1])(np.zeros((res, res)+np.shape(v)[1:]))
-    colour, alpha, seen = texels; share = None
+    colour, alpha, shown, seen = texels; share = sight = None
     if jaw is not None:
         w, share = hanging(alpha, seen, *jaw); keep = w if keep is None else keep*w
+    if brows is not None:
+        w, sight = hidden_brow(seen*shown, brows); seen = seen*w
     c, a = mirrored(grid(colour), grid(alpha if keep is None else alpha*keep), grid(np.clip(seen/.3, 0, 1)), feather=6.*res/1024)
     layer = encode(c, a*covered)
     return layer, dict(status='photographed facial hair over estimated skin', map=NAME, texels=int((layer[..., 3] > 25).sum()),
-                       beard_share=None if share is None else round(share, 3), unseen_side='mirrored', switch='VHUMAN_FACIAL_HAIR=0')
+                       beard_share=None if share is None else round(share, 3),
+                       brow_sight=None if sight is None else [round(s, 3) for s in sight], unseen_side='mirrored', switch='VHUMAN_FACIAL_HAIR=0')
 
 
 def composite(base, layer, strength=1.):
