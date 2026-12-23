@@ -1,7 +1,7 @@
 """Light of one photo: lamps mirrored in the eyes, light on the skin."""
 import unittest
 import numpy as np
-from server.vhuman.lighting import envmap, estimate, eyes, fit
+from server.vhuman.lighting import envmap, estimate, eyes, fit, shadows
 
 
 def turn(a, b):
@@ -59,6 +59,22 @@ class LightingTest(unittest.TestCase):
         d, area = envmap.directions(64); self.assertAlmostEqual(area.sum(), 4*np.pi, places=2); x, y, z = d[..., 0], -d[..., 2], d[..., 1]          # mapping node: +90 degrees about X
         np.testing.assert_allclose(-np.arctan2(y, x)/(2*np.pi)+.5, np.broadcast_to((np.arange(128)+.5)/128, x.shape), atol=1e-6)                    # Blender: u, v of a direction
         np.testing.assert_allclose(np.arctan2(z, np.hypot(x, y))/np.pi+.5, 1-np.broadcast_to(((np.arange(64)+.5)/64)[:, None], x.shape), atol=1e-6)
+
+    def scene(self):
+        """A face-sized dome with a ridge like a nose: (vertices, triangles, points, normals)."""
+        g = np.linspace(-1, 1, 121); x, y = np.meshgrid(g, g); z = .07*np.sqrt(np.clip(1.6-x**2-y**2*.6, 0, None))+.03*np.exp(-(x/.12)**2-(y/.3)**2); v = np.stack([.08*x, .1*y, z], -1); i = np.arange(121*121).reshape(121, 121); a, b, c, d = i[:-1, :-1], i[:-1, 1:], i[1:, :-1], i[1:, 1:]
+        f = np.concatenate([np.stack([a, b, d], -1).reshape(-1, 3), np.stack([a, d, c], -1).reshape(-1, 3)]); n = np.cross(np.gradient(v, axis=1), np.gradient(v, axis=0)); n /= np.linalg.norm(n, axis=-1, keepdims=True); pick = np.s_[4:-4:4, 4:-4:4]
+        return v.reshape(-1, 3), f, v[pick].reshape(-1, 3), n[pick].reshape(-1, 3)
+
+    def test_head_casts_shadows_on_itself(self):
+        v, f, p, n = self.scene(); seen = shadows.watcher(v, f, p, n); self.assertGreater(seen(np.array([[0, 0, 1.]])).mean(), .99); side = np.array([[.85, 0, .53]]); lit = seen(side)[:, 0]; near = lambda x: (abs(p[:, 0]-x) < .004) & (abs(p[:, 1]) < .015)
+        self.assertLess(lit[near(-.016)].mean(), .2); self.assertGreater(lit[near(.03)].mean(), .9)
+
+    def test_shadow_edges_tell_the_size_of_the_lamp(self):
+        v, f, p, n = self.scene(); seen = shadows.watcher(v, f, p, n); lamp = np.array([.6, .35, .72]); lamp /= np.linalg.norm(lamp); w = np.ones(len(p)); widths = []
+        for width in (1.5, 14.):
+            q = fit.around(lamp, width, 64); shade = ((np.clip(n@q.T, 0, None)*seen(q)).mean(1)+.12)[:, None]*np.ones(3); at, found, _ = fit.place(shade, n, w, seen); widths.append(found); self.assertLess(turn(at, lamp), 6)
+        self.assertLessEqual(widths[0], 4); self.assertGreaterEqual(widths[1], 8)
 
     def test_view_is_found_in_the_original(self):
         import cv2

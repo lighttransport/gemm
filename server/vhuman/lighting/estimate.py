@@ -5,7 +5,7 @@ used; the original only serves the eyes, whose lamps need every pixel. Writes li
 import argparse, json
 from pathlib import Path
 import cv2, numpy as np
-from . import envmap, eyes, fit
+from . import envmap, eyes, fit, shadows
 
 AWAY = 20.              # degrees between the fitted eyes' axis and the camera: beyond it the person looks elsewhere
 
@@ -72,21 +72,23 @@ def estimate(bake, photo, original=None):
         raw = read(original); m = place(view, raw); full = linear(raw)
         if np.hypot(*m[:, 0]) < 1:                                        # the view is the larger one: nothing to gain
             full, m = lin, np.float64([[1, 0, 0], [0, 1, 0]])
-    per_eye, notes = lamps_in_eyes(bake, camera, full, m, plane(bake/'openings_0.png')); lamps = eyes.merge(per_eye); s, n, w = fit.samples(lin, albedo, normal, bare)
-    light = fit.light(s, n, w, lamps); again = np.clip(n@light['directions'].T, 0, None)@light['energy']/np.pi; grey = s.mean(1)
+    per_eye, notes = lamps_in_eyes(bake, camera, full, m, plane(bake/'openings_0.png')); lamps = eyes.merge(per_eye); g = np.load(bake/'geometry.npz'); skin, faces = g['captured'][0], g['triangles']
+    s, n, at, w = shadows.patches(lin, albedo, normal, shadows.positions(skin, faces, camera, lin.shape), bare); seen = shadows.watcher(skin, faces, at, n)
+    light = fit.light(s, n, w, lamps, seen=seen); grey = s.mean(1); image = envmap.build(light, height=64); d, area = envmap.directions(24)             # judged by the map itself, with shadows
+    small = cv2.resize(image, (48, 24), interpolation=cv2.INTER_AREA).reshape(-1, 3)*area.reshape(-1, 1); d = d.reshape(-1, 3); hit = small.sum(1) > 0; again = (np.clip(n@d[hit].T, 0, None)*seen(d[hit]))@small[hit]/np.pi
     return light, lamps, dict(eyes=notes, skin_error=float(np.median(abs(again.mean(1)/grey-1))), even_light_error=float(np.median(abs(np.median(grey)/grey-1))))
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('bake', type=Path); p.add_argument('--photo', type=Path, required=True); p.add_argument('--original', type=Path); p.add_argument('--out', type=Path, required=True); a = p.parse_args(argv)
-    light, lamps, report = estimate(a.bake, a.photo, a.original); envmap.save(a.out, envmap.build(light, lamps), light, report=report)
+    light, lamps, report = estimate(a.bake, a.photo, a.original); envmap.save(a.out, envmap.build(light), light, report=report)
     for note in report['eyes']:
         print(' ', note)
     for v in light['lamps']:
         x, y, z = v['direction']
         if v['share'] > .02:
-            print(f"  {v['source']}: {np.degrees(np.arctan2(x, z)):+.0f} right, {np.degrees(np.arcsin(y)):+.0f} up, {v['share']:.0%} of the light")
+            print(f"  {v['source']}: {np.degrees(np.arctan2(x, z)):+.0f} right, {np.degrees(np.arcsin(y)):+.0f} up, {v['share']:.0%} of the light, {v['width']:.0f} degrees wide")
     print(f"{a.out}: skin explained within {report['skin_error']:.0%} (even light {report['even_light_error']:.0%})")
 
 
