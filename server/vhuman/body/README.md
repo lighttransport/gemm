@@ -114,8 +114,18 @@ clothes, 8 mm for shoes). Sides are widened by up to 10 cm where the estimated b
 and straps that split a SAM 3 mask are filled before reconstruction; hands and background are not.
 
 `body_report.json` gives each garment's `outline_iou`; below 0.6 it stays painted on the body. Clothes follow the
-body's shape, so loose folds, coat tails and the unseen back are approximate, and an open coat leaves its back open
-too. It needs OpenCV and SciPy in the rig Python.
+body's shape, so loose folds, coat tails and the unseen back are approximate. It needs OpenCV and SciPy in the rig
+Python.
+
+A photo from the front does not show the back, and Pixal3D often repeats the front there, lapels and buttons included,
+or leaves it open. `garment_back.py` replaces such a back with plain cloth over the body's back, in the garment's own
+colour. It does so when at least 15% of the back repeats the front (`back_copied`), its brightness is very uneven
+(`back_uneven` 0.5 or more), or at least 12% of it is missing (`back_hole`). `back` says which one was used:
+`pixal3d` or `plain cloth`. Seams, vents and folds of the real back are not guessed. Faces outside the garment's mask
+are dropped and open edges, such as collars, are smoothed.
+
+Pixal3D joins sleeves to the side of a coat, and trouser legs to each other, wherever they touch in the photo. Such
+faces are cut (`faces_cut_between_limbs`), so that raising an arm does not stretch cloth. The painted body shows there.
 
 ### Posture (`--posture`)
 
@@ -236,6 +246,36 @@ garments, rerun separately, took 8.7 minutes. One subject only.
 This was before the current garment fit.
 
 Rebuild the stored maps with `python -m server.vhuman.body.gnm_head_link` and `gnm_runner.py --map` (neutral MHR input).
+
+## MetaHuman rig (`--metahuman`)
+
+For avatars built with `--body-model gnm`, add `--metahuman` to `body`, or convert a finished avatar without a GPU:
+
+```sh
+python3 -m server.vhuman.cli body-metahuman --head HEAD_ID
+```
+
+This writes two more files next to `avatar.glb`, which stays unchanged:
+
+- `avatar_metahuman.glb`: the same avatar on 91 bones with MetaHuman's names, hierarchy and bone axes (root, pelvis,
+  five spine and two neck bones, arms, legs, twist bones, all fingers with metacarpals, and jaw, eyes, teeth and tongue
+  as `FACIAL_*`). Bone positions are the avatar's own. It is bound in the body's neutral A-pose, with the feet on the
+  ground. Animations in `avatar.glb` are converted too.
+- `metahuman_map.json`: which GNM joint drives each bone, with its rotation offset and share of limb twist, and the
+  MetaHuman control curves (`CTRL_expressions_*`) for each ARKit shape.
+
+The face keeps its ARKit morph targets, and jaw, eye and tongue motion is baked into them, so curves alone animate it.
+To drive the `FACIAL_*` bones instead, use `--bones-only-face`; do not use both. The lower teeth and tongue hang off
+`FACIAL_C_LowerLipRotation`, as in MetaHuman, so rotate it together with `FACIAL_C_Jaw`.
+
+Limits:
+
+- The rest pose is not MetaHuman's, so use an IK Retargeter (align the retarget pose first) rather than assigning
+  MetaHuman animations directly.
+- Unreal does not move the twist bones by itself; without a twist setup they follow their limb.
+- MetaHuman's corrective helper bones, toes and RigLogic face (DNA) are not included. This is not a MetaHuman asset
+  and cannot be opened in MetaHuman Creator.
+- GNM pose correctives are not exported, as in `avatar.glb`.
 
 ## Fit uploaded pose or motion
 

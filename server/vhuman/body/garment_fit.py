@@ -78,6 +78,15 @@ def welded_normals(points, faces, group):
     return (total / np.maximum(np.linalg.norm(total, axis=1, keepdims=True), 1e-12))[group]
 
 
+def _large(mask, share=.02):
+    """The mask without specks smaller than ``share`` of it."""
+    from scipy.ndimage import label
+    pieces, count = label(mask)
+    size = np.bincount(pieces.ravel())
+    size[0] = 0
+    return (size >= share * mask.sum())[pieces] if count else mask
+
+
 def _widen(cloth, body, xy, metres, reach=.10, blend=.12):
     """Horizontal shift in pixels that carries cloth ending just inside the body's outline to that outline."""
     from scipy.ndimage import gaussian_filter1d, median_filter
@@ -123,10 +132,10 @@ def _average(values, faces, group, rounds):
 
 
 def fit(points, faces, mask, body_points, body_faces, gap, unproject):
-    """Garment vertices [V,3] (x right, y up, z to the viewer) -> (metres [V,3], kept faces, report).
+    """Garment vertices [V,3] (x right, y up, z to the viewer) -> (metres [V,3], kept faces, layout, report).
 
     ``body_points`` is the body as pixel x, pixel y, camera depth in metres and
-    ``unproject(xy, depth)`` returns body-space positions.
+    ``unproject(xy, depth)`` returns body-space positions. ``layout`` holds what a new back needs.
     """
     from scipy.ndimage import distance_transform_edt, gaussian_filter, grey_closing
     ys, xs = np.nonzero(mask)
@@ -186,11 +195,23 @@ def fit(points, faces, mask, body_points, body_faces, gap, unproject):
     deep = _sample(distance_transform_edt(on_body) * metres, xy) > .035
     side = np.where(deep, np.clip(4 * side - 1.5, 0, 1), side)
     keep = ~(deep[faces].any(1) & (np.ptp(side[faces], axis=1) > .5))
+    # Pixal3D bridges openings and gaps with dark cloth that the picture does not show.
+    # Beyond the garment's outer edge some slack is left: those faces lead round to its back.
+    solid = _large(mask)
+    columns = np.arange(mask.shape[1])
+    first = np.where(solid.any(1), np.argmax(solid, axis=1), mask.shape[1])[:, None]
+    last = np.where(solid.any(1), mask.shape[1] - 1 - np.argmax(solid[:, ::-1], axis=1), -1)[:, None]
+    between = (columns > first) & (columns < last)
+    seen = distance_transform_edt(~mask) <= np.where(between, 1.5, .02 / metres)
+    centre = np.rint(own[faces].mean(1)[:, :2]).astype(int)
+    keep &= seen[np.clip(centre[:, 1], 0, mask.shape[0] - 1), np.clip(centre[:, 0], 0, mask.shape[1] - 1)]
 
     depth = _sample(middle, xy) + (2 * side - 1) * (_sample(half, xy) + gap)
     depth += _sample(detail["front"], own) * (1 - side) ** 2 + _sample(detail["back"], own) * side ** 2
     placed = unproject(xy, depth)
-    return placed, keep, {"outline_iou": round(iou, 3), "faces_removed": int((~keep).sum())}
+    layout = {"own": own, "xy": xy, "side": side, "on_body": on_body, "middle": middle, "reach": half + gap,
+              "metres": metres}
+    return placed, keep, layout, {"outline_iou": round(iou, 3), "faces_removed": int((~keep).sum())}
 
 
 def _outward(points, faces):
@@ -212,3 +233,40 @@ def clear_body(points, faces, group, body, body_normals, tree, gap, rounds=4):
             push = .5 * push + .5 * _average(push, faces, group, 6)
         points += push
     return points, near
+
+
+def bridges(near, faces, points, body, body_faces, slack=.08):
+    """Faces that join body parts which only touch, such as a sleeve and the side of a coat.
+
+    ``near`` is the body vertex each garment vertex follows. If two corners follow vertices that
+    are far apart along the body's surface, the face would be stretched when the limb moves.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import dijkstra
+    edges = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    length = np.linalg.norm(points[edges[:, 0]] - points[edges[:, 1]], axis=1)
+    a, b = near[edges].T
+    limit = slack + 2 * length
+    pairs, which = np.unique(np.stack([np.minimum(a, b), np.maximum(a, b)], 1), axis=0, return_inverse=True)
+    allowed = np.zeros(len(pairs))
+    np.maximum.at(allowed, which.ravel(), limit)
+    # Weld the body so that seams between its parts do not count as gaps.
+    group = weld(body)
+    first = np.full(group.max() + 1, -1)
+    first[group[::-1]] = np.arange(len(body))[::-1]
+    e = group[np.concatenate([body_faces[:, [0, 1]], body_faces[:, [1, 2]], body_faces[:, [2, 0]]])]
+    e = np.unique(np.sort(e[e[:, 0] != e[:, 1]], axis=1), axis=0)
+    span = np.linalg.norm(body[first[e[:, 0]]] - body[first[e[:, 1]]], axis=1)
+    graph = coo_matrix((np.maximum(span, 1e-9), (e[:, 0], e[:, 1])), (len(first), len(first))).tocsr()
+    pairs = group[pairs]
+    order = np.argsort(pairs[:, 0], kind="stable")
+    bad = np.zeros(len(pairs), bool)
+    sources, start = np.unique(pairs[order, 0], return_index=True)
+    stop = np.append(start[1:], len(order))
+    reach = min(float(np.quantile(allowed, .999)) if len(allowed) else slack, .2)
+    for i in range(0, len(sources), 256):
+        d = dijkstra(graph, directed=False, indices=sources[i:i + 256], limit=reach)
+        for row, (s, t) in enumerate(zip(start[i:i + 256], stop[i:i + 256])):
+            ids = order[s:t]
+            bad[ids] = d[row, pairs[ids, 1]] > np.minimum(allowed[ids], reach)
+    return bad[which.ravel()].reshape(3, -1).any(0)

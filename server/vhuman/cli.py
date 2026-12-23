@@ -340,12 +340,19 @@ def cmd_body(args) -> dict:
     return body_job.body_job(svc, {"head_id": args.head, "outfit": args.outfit, "seed": args.seed,
                               "quality": args.quality, "steps": args.steps,
                               "qwen_preset": args.qwen_preset, "body_model": args.body_model,
-                              "posture": args.posture,
+                              "posture": args.posture, "metahuman": args.metahuman,
                               "garments": [x.strip() for x in args.garments.split(",") if x.strip()]},
                              _progress, threading.Event(), python=args.qwen_python,
                              rig_python=args.rig_python, model_dir=args.sam3d_body_model,
                              sam3_model=args.sam3_model, clip_bpe=args.clip_bpe, mock=args.mock,
                              body_image=args.body_image)
+
+
+def cmd_body_metahuman(args) -> dict:
+    from .body import metahuman_rig
+    folder = EyeService(Path(args.work)).head_file(args.head, "head.json").parent / "body"
+    return metahuman_rig.convert_folder(folder, bake_face=not args.bones_only_face) | {
+        "glb": str(folder / "avatar_metahuman.glb"), "map": str(folder / "metahuman_map.json")}
 
 
 def cmd_body_motion(args) -> dict:
@@ -684,7 +691,14 @@ def main(argv=None) -> int:
     sp.add_argument("--posture", choices=("auto", "upright", "estimated"),
                     help="auto: remove SAM 3D Body's forward stoop from standing people (default for gnm); "
                          "upright: always; estimated: keep SAM 3D Body's pose (default for mhr and soma)")
+    sp.add_argument("--metahuman", action="store_true",
+                    help="also write avatar_metahuman.glb with MetaHuman bones (needs --body-model gnm)")
     sp.set_defaults(fn=cmd_body)
+    sp = sub.add_parser("body-metahuman", help="convert a finished gnm body avatar to MetaHuman bones for Unreal; no GPU needed")
+    sp.add_argument("--head", required=True, help="head with a body avatar built with --body-model gnm")
+    sp.add_argument("--bones-only-face", action="store_true",
+                    help="leave jaw, eye and tongue motion out of the morph targets, to drive the FACIAL_* bones instead")
+    sp.set_defaults(fn=cmd_body_metahuman)
     sp = sub.add_parser("body-motion", help="fit uploaded image/video pose to an existing MHR avatar")
     sp.add_argument("--head", required=True, help="head with an assembled body avatar")
     source = sp.add_mutually_exclusive_group(required=True)

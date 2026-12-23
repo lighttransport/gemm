@@ -13,7 +13,8 @@ from ..eye.glb import GLB
 from ..rig.build import ExportPart
 from ..rig.common import vertex_normals
 from .assemble import FLIP_CAMERA, FLIP_PIXAL, _project, is_greyscale, without_colour
-from .garment_fit import clear_body, clearance, fit, weld, welded_normals
+from . import garment_back as gb
+from .garment_fit import FOOTWEAR, bridges, clear_body, clearance, depth_layers, fit, weld, welded_normals
 
 
 class _Unproject:
@@ -75,6 +76,40 @@ def _drop_colour(mat: dict, images: dict) -> dict:
     return images
 
 
+def _face_luminance(source, owner, tris_count):
+    """Base-colour brightness at each triangle's centre."""
+    out = np.zeros(tris_count)
+    for si, (_, _, uv, tri, mat, images) in enumerate(source):
+        index = mat.get("pbrMetallicRoughness", {}).get("baseColorTexture", {}).get("index")
+        if index in images:
+            texture = np.asarray(Image.open(io.BytesIO(images[index])).convert("L"), np.float64)
+            at = uv[tri].mean(1) % 1
+            out[owner == si] = texture[np.minimum((at[:, 1] * texture.shape[0]).astype(int), texture.shape[0] - 1),
+                                       np.minimum((at[:, 0] * texture.shape[1]).astype(int), texture.shape[1] - 1)]
+    return out
+
+
+def _new_back(source, tris, owner, keep, layout, mask, image, unproject, top: bool):
+    """((positions, faces, uv, texture) or None, kept faces, report); see garment_back.py."""
+    side = layout["side"][tris].mean(1)
+    copied, uneven = gb.judge(layout["own"], tris, _face_luminance(source, owner, len(tris)), mask.shape)
+    flat = np.column_stack([layout["xy"], np.zeros(len(layout["xy"]))])
+
+    def covered(faces):
+        return np.isfinite(depth_layers(flat, faces, mask.shape)[0]) if len(faces) else np.zeros_like(mask)
+    cover = gb.region(covered(tris[keep]), layout["on_body"], top)
+    hole = 1 - (cover & covered(tris[keep & (side > .5)])).sum() / max(cover.sum(), 1)
+    report = {"back_copied": round(copied, 2), "back_uneven": round(uneven, 2), "back_hole": round(float(hole), 2)}
+    if copied < gb.MAX_COPIED and uneven < gb.MAX_UNEVEN and hole < gb.MAX_HOLE:
+        return None, keep, report | {"back": "pixal3d"}
+    positions, faces, xy = gb.panel(cover, layout["on_body"] | cover, layout["middle"], layout["reach"], unproject,
+                                    layout["metres"])
+    low, high = np.floor(xy.min(0)).astype(int), np.ceil(xy.max(0)).astype(int) + 1
+    texture = gb.cloth_texture(image, mask, (*low, *high), 1 / layout["metres"])
+    return ((positions, faces, (xy - low) / (high - low), texture), keep & (layout["side"][tris].min(1) <= .6),
+            report | {"back": "plain cloth"})
+
+
 def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
                     joints: np.ndarray, weights: np.ndarray,
                     image: np.ndarray, meta: dict):
@@ -104,12 +139,29 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
             starts = np.cumsum([0] + [len(p[0]) for p in source])
             tris = np.concatenate([p[3] + o for p, o in zip(source, starts)])
             gap = clearance(rec.get("prompt", name))
-            placed, keep, fit_report = fit(points, tris, mask, body, faces, gap, unproject)
+            placed, keep, layout, fit_report = fit(points, tris, mask, body, faces, gap, unproject)
             group = weld(points)
+            owner = np.searchsorted(starts, tris[:, 0], side="right") - 1
+            back = None
+            word = rec.get("prompt", name).casefold().split()[-1]
+            if word not in FOOTWEAR:
+                back, keep, back_report = _new_back(source, tris, owner, keep, layout, mask, image, unproject,
+                                                    word in gb.TOPS)
+                fit_report.update(back_report)
+            kept = np.flatnonzero(keep)
+            keep[kept[~gb.main_pieces(tris[kept], group)]] = False
+            if not keep.any():
+                raise ValueError("no garment surface is left inside its outline")
+            placed = gb.smooth_rim(placed, tris[keep], group, 12)
             placed, near = clear_body(placed, tris, group, vertices, body_normals, tree, gap)
+            kept = np.flatnonzero(keep)
+            keep[kept[bridges(near, tris[kept], placed, vertices, faces)]] = False
+            fit_report["faces_cut_between_limbs"] = int(len(kept) - keep.sum())
+            kept = np.flatnonzero(keep)
+            keep[kept[~gb.main_pieces(tris[kept], group, .002)]] = False
+            placed = gb.smooth_rim(placed, tris[keep], group, 4)
             normals = welded_normals(placed, tris, group)
             candidates = []
-            owner = np.searchsorted(starts, tris[:, 0], side="right") - 1
             for si, (p, _, uv, tri, mat, images) in enumerate(source):
                 part = slice(starts[si], starts[si + 1])
                 name_i = mat_i = f"garment_{name}_{si}"
@@ -119,6 +171,19 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
                                               normals[part].astype(np.float32), uv, None, tri[keep[owner == si]],
                                               joints[near[part]].astype(np.uint16),
                                               weights[near[part]].astype(np.float32)))
+            if back is not None:
+                panel, panel_tris, uv, texture = back
+                panel, near = clear_body(panel, panel_tris, np.arange(len(panel)), vertices, body_normals, tree, gap)
+                panel_tris = panel_tris[~bridges(near, panel_tris, panel, vertices, faces)]
+                name_i = f"garment_{name}_back"
+                materials[name_i] = {"gltf": {"name": name_i, "doubleSided": True, "pbrMetallicRoughness": {
+                    "baseColorTexture": {"index": 0}, "metallicFactor": 0., "roughnessFactor": .9}},
+                    "images": {0: gb.png(without_colour(texture) if greyscale else texture)}}
+                candidates.append(ExportPart(
+                    name_i, name_i, panel.astype(np.float32),
+                    welded_normals(panel, panel_tris, np.arange(len(panel))).astype(np.float32),
+                    uv.astype(np.float32), None, panel_tris.astype(np.int32),
+                    joints[near].astype(np.uint16), weights[near].astype(np.float32)))
             parts.extend(candidates)
             rec.update(status="accepted", vertices=sum(len(p.positions) for p in candidates),
                        **fit_report)

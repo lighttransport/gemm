@@ -28,6 +28,7 @@ DEFAULT_RIG_PYTHON = environment_path(ROOT / "tmp/vhuman-rig-venv") / "bin/pytho
 FILES = ("body_image.png", "body_image_raw.png", "body_mhr.glb", "body_mhr.glb.json",
          "pixal3d_full.glb", "body_basecolor.png", "avatar.glb", "avatar.usda", "avatar_usd.zip",
          "avatar.json", "body_report.json", "garments.json", "deformer.lrm",
+         "avatar_metahuman.glb", "metahuman_map.json",
          "wm_smile.png", "wm_brow_up.png", "wm_brow_down.png", "wm_mouth.png")
 PROMPT = ("Full-length photorealistic studio photograph of the same person's facial identity as the reference "
           "portrait. Use the portrait for face identity only, not for its crop or clothing. Dress the person in "
@@ -429,6 +430,8 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
         raise ValueError(reason)
     from . import model as body_models
     body_model = body_models.get(request.get("body_model")).name
+    if request.get("metahuman") and body_model != "gnm":
+        raise ValueError("the MetaHuman rig needs body_model gnm")
     if body_model == "soma" and not mock:
         from . import soma_backend
         soma_backend.python()  # fail early if no SOMA-X interpreter is configured
@@ -488,6 +491,10 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
         with gpu.device_session(2048, cancel) if gpu.backend() == "cuda" else nullcontext():
             _run(cmd, cancel, timeout=1200)
         report = json.loads((out / "body_report.json").read_text())
+        if request.get("metahuman"):
+            progress(.95, "converting to MetaHuman bones")
+            _run([str(rig_python), "-m", "server.vhuman.body.metahuman_rig", str(out)], cancel, timeout=600)
+            report["metahuman"] = json.loads((out / "metahuman_map.json").read_text())["report"]
         report["generation"] = generated
         report["sam3d_body"] = sam
         report["pixal3d_run"] = {k: pixal.get(k) for k in ("runner", "seconds", "status", "reason") if k in pixal}

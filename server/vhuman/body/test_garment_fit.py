@@ -9,6 +9,7 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest(f"garment fitting needs cv2 and scipy: {exc}")
 
+from . import garment_back as gb
 from . import garment_fit as gf
 from .assemble import _project
 from .garments import _Unproject
@@ -59,7 +60,7 @@ class GarmentFitTest(unittest.TestCase):
         leaning[:, 2] += .6 * leaning[:, 1]     # Pixal3D's typical depth error
         leaning = leaning * 1.7 + [3, -2, 1]     # and arbitrary units
         mask, _ = self.fit(shirt, faces)
-        _, (placed, keep, report) = self.fit(leaning, faces, mask=mask)
+        _, (placed, keep, _, report) = self.fit(leaning, faces, mask=mask)
         self.assertGreater(report["outline_iou"], .9)
         for z in (placed[:, 2].max(), -placed[:, 2].min()):
             self.assertAlmostEqual(z, .112, delta=.012)
@@ -69,7 +70,7 @@ class GarmentFitTest(unittest.TestCase):
 
     def test_thin_sheet_gets_a_front_and_a_back(self):
         sheet, faces = tube(.16, .004, .5)
-        _, (placed, _, _) = self.fit(sheet, faces)
+        _, (placed, _, _, _) = self.fit(sheet, faces)
         self.assertGreater(placed[:, 2].max(), .095)
         self.assertLess(placed[:, 2].min(), -.095)
 
@@ -90,6 +91,82 @@ class GarmentFitTest(unittest.TestCase):
         self.assertGreater(((moved[side, 0] / .15) ** 2 + (moved[side, 2] / .10) ** 2).min(), 1.05)
         self.assertGreater(gf.clearance("tweed coat"), gf.clearance("trousers"))
         self.assertGreater(gf.clearance("trousers"), gf.clearance("leather shoes"))
+
+
+class GarmentBackTest(unittest.TestCase):
+    def setUp(self):
+        self.shape = (600, 400)
+        body, self.faces = tube(.15, .10, 1.2, 160, 140)
+        self.pixels = _project(body, META)
+        self.front = self.pixels[self.faces][:, :, 2].mean(1) < 5
+
+    def pattern(self, seed):
+        """Brightness that depends on the picture position only, so equal seeds make a copied back."""
+        noise = np.random.default_rng(seed).uniform(60, 180, (60, 40))
+        c = self.pixels[self.faces].mean(1)
+        return noise[np.clip(c[:, 1] / 10, 0, 59).astype(int), np.clip(c[:, 0] / 10, 0, 39).astype(int)]
+
+    def test_copied_back_is_recognised(self):
+        same, other = self.pattern(0), self.pattern(1)
+        self.assertGreater(gb.judge(self.pixels, self.faces, same, self.shape)[0], .8)
+        self.assertLess(gb.judge(self.pixels, self.faces, np.where(self.front, same, other), self.shape)[0], gb.MAX_COPIED)
+
+    def test_patchy_back_is_recognised(self):
+        x = self.pixels[self.faces][:, :, 0].mean(1)
+        patchy = np.where(self.front | (x > 200), 160., 10.)
+        self.assertGreater(gb.judge(self.pixels, self.faces, patchy, self.shape)[1], gb.MAX_UNEVEN)
+        self.assertLess(gb.judge(self.pixels, self.faces, np.full(len(self.faces), 90.), self.shape)[1], .1)
+
+    def test_open_coat_is_closed_behind(self):
+        on_body = np.zeros(self.shape, bool)
+        on_body[50:550, 120:280] = True
+        coat = on_body.copy()
+        coat[:, 180:220] = False
+        coat[400:] = False
+        self.assertTrue(gb.region(coat, on_body, True)[60:390, 120:280].all())
+        self.assertFalse(gb.region(coat, on_body, True)[410:].any())
+        self.assertFalse(gb.region(coat, on_body, False)[60:390, 185:215].any())
+
+    def test_panel_lies_behind_and_faces_away(self):
+        cover = np.zeros(self.shape, bool)
+        cover[200:400, 150:250] = True
+        points, faces, xy = gb.panel(cover, cover, np.full(self.shape, 5.), np.full(self.shape, .1), _Unproject(META), .0025)
+        a, b, c = points[faces].transpose(1, 0, 2)
+        normals = np.cross(b - a, c - a)
+        self.assertLess(normals[:, 2].sum(), 0)
+        depth = _project(points, META)[:, 2]
+        inner = np.abs(xy - [200, 300]).max(1) < 20
+        np.testing.assert_allclose(depth[inner], 5.1, atol=1e-6)
+        self.assertLess(depth.min(), 5.03)
+
+    def test_smooth_rim_moves_only_the_edge(self):
+        n = 12
+        x, y = np.meshgrid(np.arange(n), np.arange(n))
+        points = np.column_stack([x.ravel(), y.ravel(), np.zeros(n * n)]).astype(float)
+        points[: n: 2, 1] -= .8
+        q = (np.arange(n - 1)[:, None] * n + np.arange(n - 1)).ravel()
+        faces = np.concatenate([np.stack([q, q + 1, q + n], 1), np.stack([q + 1, q + n + 1, q + n], 1)])
+        out = gb.smooth_rim(points, faces, np.arange(n * n), 12)
+        inside = (points[:, :2] > 0).all(1) & (points[:, :2] < n - 1).all(1)
+        np.testing.assert_array_equal(out[inside], points[inside])
+        self.assertLess(np.ptp(out[2:n - 2, 1]), .45)
+
+    def test_cloth_between_arm_and_side_is_cut(self):
+        side, f = tube(.12, .10, 1.2, 60, 60)
+        arm = side * [.35, 1, .4] + [.17, 0, 0]          # 8 mm from the side
+        body, faces = np.concatenate([side, arm]), np.concatenate([f, f + len(side)])
+        bridge = np.array([[.118, 0, 0], [.130, 0, 0], [.118, .01, 0]])
+        sleeve = np.array([[.210, 0, 0], [.212, .012, 0], [.209, 0, .012]])
+        points = np.concatenate([bridge, sleeve])
+        from scipy.spatial import cKDTree
+        near = cKDTree(body).query(points)[1]
+        self.assertEqual(gf.bridges(near, np.array([[0, 1, 2], [3, 4, 5]]), points, body, faces).tolist(), [True, False])
+
+    def test_specks_are_dropped(self):
+        faces = np.array([[0, i, i + 1] for i in range(1, 300)] + [[400, 401, 402]])
+        keep = gb.main_pieces(faces, np.arange(403))
+        self.assertTrue(keep[:-1].all())
+        self.assertFalse(keep[-1])
 
 
 if __name__ == "__main__":

@@ -319,7 +319,8 @@ class EyeService:
         except ValueError:
             return None
         keys = {"glb": "avatar.glb", "usda": "avatar.usda", "usd_zip": "avatar_usd.zip",
-                "json": "avatar.json", "image": "body_image.png", "report": "body_report.json"}
+                "json": "avatar.json", "metahuman_glb": "avatar_metahuman.glb",
+                "metahuman_map": "metahuman_map.json", "image": "body_image.png", "report": "body_report.json"}
         return {"urls": {k: f"{base}body/{n}" for k, n in keys.items()
                          if (folder / "body" / n).is_file()},
                 "report": {k: report.get(k) for k in ("body_vertices", "body_triangles", "body_joints",
