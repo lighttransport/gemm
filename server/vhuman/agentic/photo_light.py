@@ -29,6 +29,11 @@ def compare(photo, beauty, path, *, side=640):
     draw.text((4, side+32), 'Same camera. Brightness and colour as they come out; no head hair, clothes or background.', fill='black', font=ImageFont.load_default(13)); sheet.save(path)
 
 
+def eye_options(root):
+    """What the other renders of a reconstruction use for its eyes: the photo's iris and eye white, the fitted gaze, and the depth of the eyeballs."""
+    root = Path(root); return dict(eyes=root/'assets/optical', fit_eyes=True, material_overrides=json.loads((root/'placement/report.json').read_text())['material_overrides'])
+
+
 def render(root, light, photo, out, *, device='cpu', preview=False, budget_gib=7.2):
     """The head from the photo's camera in the light of the folder `light`: a beauty render and photo_comparison.png."""
     from ..reconstruction import offline_render
@@ -37,6 +42,7 @@ def render(root, light, photo, out, *, device='cpu', preview=False, budget_gib=7
         raise ValueError('the photo camera must look through the middle of a square image')
     camera = dict(origin=c['origin'], rotation=c['rotation'], focal_px=c['focal']*side/(2*c['cx']), size=[side, side])
     result = offline_render.render(candidate, out, device=device, preset='draft', quality='full', detail_preset='source', samples=64 if preview else 128, resolution=side, skin_normal_map=True, include_hair=False,
-                                   save_blend=False, head_fit=root/'geometry/fit.json', explicit_camera=camera, lighting='hdri', hdri=Path(light)/'light.hdr', hdri_up='y', exposure=0., hard_limit_mib=int(budget_gib*1024))
+                                   save_blend=False, head_fit=root/'geometry/fit.json', explicit_camera=camera, lighting='hdri', hdri=Path(light)/'light.hdr', hdri_up='y', exposure=0., hard_limit_mib=int(budget_gib*1024),
+                                   **eye_options(root))
     compare(photo, Path(out)/'beauty.png', Path(out)/'photo_comparison.png')
     return dict(device=device, camera='photo', light=str(Path(light)/'light.hdr'), render_seconds=result.get('render_seconds'), hdri_sha256=result.get('hdri_sha256'))
