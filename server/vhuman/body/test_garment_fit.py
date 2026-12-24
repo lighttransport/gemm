@@ -346,7 +346,7 @@ class TrouserTest(unittest.TestCase):
             shape = np.isfinite(gf.depth_layers(pixels, f[(owner[f] == i).all(1)], (600, 400))[0])
             image[shape] = (value, value, value, 255)
         under = (owner == 0) | (owner == 3), np.full((len(v), 3), 60.), cloth
-        colours, (visible, covered, _, darkest), report = _clothed_colours(
+        colours, (visible, covered, darkest), report = _clothed_colours(
             np.zeros((len(v), 3), np.float32), under, v, f, j, w, names, image, META, True)
         self.assertEqual(report, {"left": "same hand", "right": "other hand"})
         np.testing.assert_allclose(colours[owner == 3], 180, atol=1)

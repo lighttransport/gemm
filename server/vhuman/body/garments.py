@@ -14,9 +14,11 @@ from ..rig.build import ExportPart
 from ..rig.common import vertex_normals
 from .assemble import FLIP_CAMERA, FLIP_PIXAL, _project, is_greyscale, without_colour
 from . import garment_back as gb
+from . import garment_lining
 from . import garment_shell as gs
 from .garment_fit import (FOOTWEAR, OUTER, bridges, clear_body, clearance, closed_patch, depth_layers, exposed, fit,
                           in_picture, share_legs, weld, welded_normals)
+from .garment_lining import SOFT, Hem, ruled_out, shade, tones
 
 MAX_EXPOSED = .25
 
@@ -78,6 +80,17 @@ def _drop_colour(mat: dict, images: dict) -> dict:
         Image.fromarray(without_colour(pixels)).save(buffer, "PNG")
         images[ti] = buffer.getvalue()
     return images
+
+
+def _face_colours(part, material):
+    """Base colour [F,3] at each triangle's centre, or None for a part without a texture."""
+    index = material["gltf"].get("pbrMetallicRoughness", {}).get("baseColorTexture", {}).get("index")
+    if index not in material["images"]:
+        return None
+    texture = np.asarray(Image.open(io.BytesIO(material["images"][index])).convert("RGB"), np.float64)
+    at = part.uv[part.tris].mean(1) % 1
+    return texture[np.minimum((at[:, 1] * texture.shape[0]).astype(int), texture.shape[0] - 1),
+                   np.minimum((at[:, 0] * texture.shape[1]).astype(int), texture.shape[1] - 1)]
 
 
 def _face_luminance(source, owner, tris_count):
@@ -146,6 +159,9 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
     under, under_colour = np.zeros(len(vertices), bool), np.zeros((len(vertices), 3))
     cloth_pixels = np.zeros(image.shape[:2], bool)
 
+    # Body vertices well inside a lined garment: trousers would poke through there.
+    lined = np.zeros(len(vertices), bool)
+    trousers, tops = [], []
     coats = np.zeros(image.shape[:2], bool)
     for item in entries:
         words = item.get("prompt", item["name"]).casefold().split()
@@ -177,17 +193,67 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
         rec["exposed"] = round(exposed(vertices, faces, claimed, cloth, cloth_faces), 3)
         if rec["exposed"] > MAX_EXPOSED:
             raise ValueError(f"garment leaves {rec['exposed']:.0%} of the body below it bare")
-        if not footwear:
-            if limbs is not None and rec.get("prompt", rec["name"]).casefold().split()[-1] in gb.TOPS:
-                claimed = lining(claimed, cloth[np.unique(cloth_faces)])
-            low, high = body[claimed, 1].min(), body[claimed, 1].max()
-            box = (0, int(max(low, 0)), 1, int(min(high, mask.shape[0] - 1)) + 2)
-            line = gb.cloth_texture(image, mask, box, 1 / (np.median(body[claimed, 2]) / unproject.focal))[:, 0]
-            colour = line[np.clip(np.rint(body[claimed, 1]).astype(int) - box[1], 0, len(line) - 1)]
-            fresh = claimed & ~under
-            under_colour[fresh] = colour[fresh[claimed]]
-            under[claimed] = True
-            cloth_pixels[mask] = True
+        if footwear:
+            return
+        word = rec.get("prompt", rec["name"]).casefold().split()[-1]
+        metres = float(np.median(body[claimed, 2])) / unproject.focal
+        top = limbs is not None and word in gb.TOPS
+        if top:
+            worn = np.unique(cloth_faces)
+            facing = -(body_normals * FLIP_CAMERA)[:, 2]
+            shown, beside = ruled_out(body, faces, facing, limbs.arm, mask, image[..., 3] > 127, metres)
+            claimed = lining(claimed, cloth[worn]) & ~(shown & ~covered)
+            # Next to a hand, small gaps come from the estimated pose and not from the clothes.
+            claimed |= closed_patch(vertices, faces, claimed, .025) & beside
+        rows = np.clip(np.rint(body[:, 1]).astype(int), 0, mask.shape[0] - 1)
+        base = gb.cloth_texture(image, mask, (0, 0, 1, mask.shape[0]), 1 / metres)[:, 0][rows].astype(np.float64)
+        # Unseen cloth continues the brightness of the photographed cloth beside it.
+        seen = [(p, n, _face_colours(p, materials[p.material])) for p, n in zip(candidates, follow)
+                if not p.name.endswith("_back")]
+        seen = [(n, p.tris, c) for p, n, c in seen if c is not None and len(p.tris)]
+        tint = np.zeros((len(vertices), 3))
+        if seen:
+            starts = np.cumsum([0] + [len(n) for n, _, _ in seen])
+            tint, _ = tones(vertices, faces, np.concatenate([n for n, _, _ in seen]),
+                            np.concatenate([t + s for (_, t, _), s in zip(seen, starts)]),
+                            np.concatenate([c for _, _, c in seen]), base)
+            for p, n in zip(candidates, follow):
+                if p.name.endswith("_back"):
+                    images = materials[p.material]["images"]
+                    used = np.unique(p.tris)
+                    images[0] = gb.png(shade(np.asarray(Image.open(io.BytesIO(images[0])).convert("RGB")), p.uv[used],
+                                             tint[n[used]], .012 / metres))
+        if top:
+            sleeve = limbs.arm > .5
+            near = np.concatenate(follow)
+            above = np.where(sleeve, np.inf, vertices[:, 1] - Hem(cloth[worn][~sleeve[near[worn]]])(vertices))
+            lined[claimed & (above > .03) & ~sleeve] = True
+            tops.append((rec, claimed, above > .01, covered, .8 * gap, tint, base, word in OUTER))
+        colour = np.clip((base + SOFT) * np.exp(tint) - SOFT, 0, 255)
+        fresh = claimed & ~under
+        under_colour[fresh] = colour[fresh]
+        under[claimed] = True
+        cloth_pixels[mask] = True
+    def add_lining(rec, claimed, inside, covered, offset, tint, base, hangs):
+        """Cloth where a top has holes that the picture does not show, down to its hem or to the trousers."""
+        dressed = covered.copy()
+        for part, near in trousers:
+            dressed[near[np.unique(part.tris)]] = True
+        bare = claimed & ~inside & ~dressed
+        made = garment_lining.build(vertices, faces, claimed & (inside | bare), covered, offset, tint, base)
+        if made is None:
+            return
+        positions, normals, uv, tris, ids, texture = made
+        j4, w4 = joints[ids], weights[ids]
+        if hangs:
+            j4, w4 = share_legs(positions, vertices, ids, limbs.left_leg, limbs.right_leg, joints, weights)
+        name = f"garment_{rec['name']}_lining"
+        materials[name] = _cloth_material(name, without_colour(texture) if greyscale else texture)
+        parts.append(ExportPart(name, name, positions.astype(np.float32), normals.astype(np.float32),
+                                uv.astype(np.float32), None, tris.astype(np.int32),
+                                j4.astype(np.uint16), w4.astype(np.float32)))
+        rec["lining_vertices"] = len(ids)
+        rec["vertices"] += len(ids)
     greyscale = is_greyscale(image)
     for item in entries:
         rec = dict(item)
@@ -209,7 +275,9 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
                     candidates.append(ExportPart(name_i, name_i, p.astype(np.float32), nrm.astype(np.float32),
                                                  uv.astype(np.float32), None, tri.astype(np.int32),
                                                  j4.astype(np.uint16), w4.astype(np.float32)))
-                finish(rec, candidates, mask, gap, [tree.query(p.positions)[1] for p in candidates], False)
+                follow = [tree.query(p.positions)[1] for p in candidates]
+                finish(rec, candidates, mask, gap, follow, False)
+                trousers.extend(zip(candidates, follow))
                 parts.extend(candidates)
                 rec.update(status="accepted", vertices=sum(len(p.positions) for p in candidates), **shell_report)
                 report.append(rec)
@@ -292,4 +360,9 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
         except (OSError, KeyError, ValueError, IndexError) as exc:
             rec.update(status="fallback_body", reason=str(exc))
         report.append(rec)
+    for part, near in trousers:
+        part.tris = part.tris[~lined[near[part.tris]].all(1)]
+    for top in tops:
+        add_lining(*top)
+    parts = [p for p in parts if len(p.tris)]
     return parts, materials, report, (under, under_colour, cloth_pixels)

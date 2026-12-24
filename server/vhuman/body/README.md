@@ -145,6 +145,19 @@ Pixal3D joins sleeves to the side of a coat wherever they touch in the photo. Su
 (`faces_cut_between_limbs`), so that raising an arm does not stretch cloth. The body shows there, painted in the
 garment's colour.
 
+### Cloth that the photo does not show
+
+An arm or a hand in front of a coat leaves a hole in its Pixal3D mesh, which opens as soon as the arm moves.
+`garment_lining.py` closes such holes in tops with a lining: the body's own surface moved outward to 80% of the coat's
+clearance, down to the coat's hem or to the trousers. It is made only where the photo does not contradict it, so an open
+coat still shows the shirt. Trousers well inside the coat are removed, because they would poke through in a stride.
+`lining_vertices` in the report gives its size. The check that at most 25% of the body may be bare is made before the
+lining is added.
+
+Plain backs, trouser backs and linings continue the brightness of the photographed cloth beside them and settle to the
+garment's usual colour over about 7 cm, measured along the body. A shadow in the photo therefore runs on around the
+side instead of ending in a line; it stays painted into the texture.
+
 ### Hair (`--hair`)
 
 With `--body-model gnm` the avatar gets its scalp hair from the photo (`--hair none` switches it off). SAM 3 marks the

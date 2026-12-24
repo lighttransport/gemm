@@ -240,7 +240,7 @@ def _clothed_colours(colors, under, vertices, faces, joints, weights, names, ima
             darkest[hands[i]] = .45 * colour.mean()  # anything darker belongs to what the hand touches
     if greyscale:
         colors = without_colour(np.clip(colors, 0, 255).astype(np.uint8)[None])[0]
-    return colors, (visible, under[faces].all(1), cloth_pixels, darkest[faces].min(1)), report
+    return colors, (visible, under[faces].all(1), darkest[faces].min(1)), report
 
 
 def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, weights: np.ndarray,
@@ -251,7 +251,7 @@ def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, wei
     # toward the MHR surface before export, so this hidden overlap avoids a gap.
     # A mesh seam (keep: face mask) replaces the height cut; normals still use every face.
     # photo_vertices: the same body in the photographed pose, when `vertices` were straightened.
-    # clothed: (faces the camera sees, faces under cloth, cloth pixels, darkest photo value per face); the photo is
+    # clothed: (faces the camera sees, faces under cloth, darkest photo value per face); the photo is
     # not used where something else is in front.
     photo_vertices = vertices if photo_vertices is None else photo_vertices
     all_faces = faces
@@ -278,7 +278,7 @@ def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, wei
     front_count = 0
     if clothed is not None:
         chosen = vertices[all_faces].mean(axis=1)[:, 1] <= neck_y + .025 if keep is None else keep
-        visible, covered, cloth_pixels, darkest = clothed[0][chosen], clothed[1][chosen], clothed[2], clothed[3][chosen]
+        visible, covered, darkest = (x[chosen] for x in clothed)
     # At 2048 this visits about one million texels. Interpolating projected
     # pixels retains detail that vertex-colour transfer would discard.
     for i, tri in enumerate(faces):
@@ -313,7 +313,7 @@ def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, wei
             iy = np.clip(iy, 0, photo.shape[0] - 1)
             ok &= photo[iy, ix, 3] > 127
             if clothed is not None and covered[i]:
-                ok &= ~cloth_pixels[iy, ix]
+                ok[:] = False  # whatever the photo shows there lies on the cloth
             if clothed is not None and darkest[i] > 0:
                 ok &= photo[iy, ix, :3].mean(1) > darkest[i]
             fill[ok] = photo[iy[ok], ix[ok], :3]

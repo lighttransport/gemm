@@ -97,7 +97,7 @@ def build(vertices, faces, joints, weights, limbs: Limbs, mask, image, project, 
     """[(name, positions, normals, uv, faces, joints4, weights4, texture)] for front and back, and a report.
 
     ``coat`` is the mask of the garments worn over the trousers."""
-    from scipy.ndimage import binary_erosion, distance_transform_edt
+    from scipy.ndimage import binary_erosion, distance_transform_edt, gaussian_filter
     shape = mask.shape
     pixels = project(vertices)
     ix = np.clip(np.rint(pixels[:, 0]).astype(int), 0, shape[1] - 1)
@@ -183,9 +183,11 @@ def build(vertices, faces, joints, weights, limbs: Limbs, mask, image, project, 
     plain = cloth_texture(image, mask, (*lo, *hi), 1 / metres)
     clean = binary_erosion(mask, iterations=max(int(.004 / metres), 1))
     picture = _spread(image[..., :3], clean if clean.any() else mask)[lo[1]:hi[1], lo[0]:hi[0]]
+    # At its edge the picture turns into its own average, which the back continues; see garment_lining.py.
+    even = np.stack([gaussian_filter(picture[..., c].astype(np.float64), .012 / metres) for c in range(3)], -1)
     fade = np.clip(distance_transform_edt(np.pad(np.isfinite(front), 1))[1:-1, 1:-1] * metres / .025, 0, 1)
     fade = fade[lo[1]:hi[1], lo[0]:hi[0], None]
-    picture = np.clip(picture * fade + plain * (1 - fade), 0, 255).astype(np.uint8)
+    picture = np.clip(picture * fade + even * (1 - fade), 0, 255).astype(np.uint8)
     uv = (np.clip(q[:, :2], lo, hi - 1) - lo + .5) / (hi - lo)
     out = [(name, p, normals, uv, f[use], strongest, w4, texture)
            for name, use, texture in (("front", lit, picture), ("back", ~lit, plain)) if use.any()]
