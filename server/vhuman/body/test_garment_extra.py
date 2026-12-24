@@ -91,6 +91,16 @@ class HemTest(unittest.TestCase):
         np.testing.assert_array_equal(gb.level_hem(cover, trunk, np.zeros_like(cover), .003), cover)
 
 
+class DefaultTest(unittest.TestCase):
+    def test_sheet_is_off_unless_asked_for(self):
+        import inspect
+
+        from .assemble import assemble
+        from .garments import import_garments
+        for f in (assemble, import_garments):
+            self.assertIs(inspect.signature(f).parameters["clothes_sheet"].default, False)
+
+
 class MatteTest(unittest.TestCase):
     def test_shiny_cloth_is_roughened_and_matte_cloth_is_kept(self):
         import io

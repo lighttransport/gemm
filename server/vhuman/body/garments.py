@@ -156,11 +156,13 @@ def _new_back(source, tris, owner, keep, layout, mask, image, unproject, top: bo
 
 def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
                     joints: np.ndarray, weights: np.ndarray,
-                    image: np.ndarray, meta: dict, names=None, coat_back: str = "plain"):
+                    image: np.ndarray, meta: dict, names=None, coat_back: str = "plain",
+                    clothes_sheet: bool = False):
     """Garment parts shaped to the body; see garment_fit.py. ``image`` is the picture ``meta`` describes.
 
     ``names`` are the joint names, which tell arms from legs. ``coat_back`` "auto" keeps Pixal3D's back of a
-    coat when it passes the checks of garment_back.py. Returns parts, materials, the report and
+    coat when it passes the checks of garment_back.py. ``clothes_sheet`` adds the sheet of garment_extra.py.
+    Returns parts, materials, the report and
     (body vertices under cloth, their cloth colours, pixels of cloth in the picture)."""
     from scipy.spatial import cKDTree
     manifest = out / "garments.json"
@@ -413,7 +415,7 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
         part.tris = part.tris[~lined[near[part.tris]].all(1)]
     for top in tops:
         add_lining(*top)
-    if tops:
+    if tops and clothes_sheet:
         add_extra(min(top[4] for top in tops) * .75)
     parts = [p for p in parts if len(p.tris)]
     return parts, materials, report, (under, under_colour, cloth_pixels)

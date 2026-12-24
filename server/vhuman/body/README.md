@@ -165,6 +165,9 @@ the person that belong to no garment, skin or arm, and lays them on the front of
 mapped onto it. The sheet goes on a little below the coat and is cut along the photo's edge at trousers and skin. It is
 listed as `extra` in the report, and is only made when at least one top was accepted.
 
+The sheet is off by default (`--clothes-sheet` turns it on). Under Unreal's lights a white apron came out as a flat
+slab with streaked sides, which looked worse than leaving it out.
+
 The plain back of a coat hangs level with the coat's lowest photographed point, sleeves excluded, because a front that
 is cut away or partly hidden ends higher.
 
