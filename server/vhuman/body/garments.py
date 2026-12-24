@@ -16,7 +16,7 @@ from .assemble import FLIP_CAMERA, FLIP_PIXAL, _project, is_greyscale, without_c
 from . import garment_back as gb
 from . import garment_shell as gs
 from .garment_fit import (FOOTWEAR, OUTER, bridges, clear_body, clearance, closed_patch, depth_layers, exposed, fit,
-                          share_legs, weld, welded_normals)
+                          in_picture, share_legs, weld, welded_normals)
 
 MAX_EXPOSED = .25
 
@@ -218,13 +218,16 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
             if not source:
                 raise ValueError("Pixal3D garment has no textured mesh")
             points = np.concatenate([p[0] for p in source])
+            garment = image.copy()  # what Pixal3D was given, see job.py
+            garment[~mask, 3] = 0
             starts = np.cumsum([0] + [len(p[0]) for p in source])
             tris = np.concatenate([p[3] + o for p, o in zip(source, starts)])
             gap = clearance(rec.get("prompt", name))
             word = words[-1]
             hangs = limbs is not None and word in OUTER
             trunk = (limbs.arm[faces] + limbs.head[faces] < .3).all(1) if hangs else None
-            placed, keep, layout, fit_report = fit(points, tris, mask, body, faces, gap, unproject, trunk)
+            placed, keep, layout, fit_report = fit(points, in_picture(points, garment), tris, mask, body,
+                                                 faces, gap, unproject, trunk)
             group = weld(points)
             owner = np.searchsorted(starts, tris[:, 0], side="right") - 1
             back = None

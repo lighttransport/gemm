@@ -9,14 +9,11 @@ the nape does. Hair longer than the nape does not fit this form and is refused.
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import numpy as np
-from PIL import Image
 
-from ..head.camera import PixalCamera
-from .garment_fit import _blur, _fill, _large, depth_layers
+from .garment_fit import _blur, _fill, _large, depth_layers, in_picture  # noqa: F401
 
 SIZE = 224          # map pixels, about 2 mm on the scalp
 REACH = 2.25        # angle from the crown at the map's edge
@@ -65,6 +62,29 @@ class Frame:
         return np.stack([d[..., 0] * flat, d[..., 1] * flat, np.cos(angle)], -1) @ self.axes
 
 
+@dataclass
+class Scalp:
+    """The shell as maps of [SIZE, SIZE]; ``share`` is how much of a pixel is hair."""
+    centre: np.ndarray
+    ray: np.ndarray
+    skin: np.ndarray        # distance of the scalp from the centre
+    height: np.ndarray      # of the shell above it
+    share: np.ndarray
+    seen: np.ndarray        # how squarely the photo shows it, 0..1
+    level: np.ndarray       # rows: right, up, forward
+    ears: np.ndarray
+
+    def points(self, share_of_height):
+        return self.centre + self.ray * (self.skin + self.height * share_of_height)[..., None]
+
+    def sink(self, positions, uv, factor):
+        """Shell vertices moved towards the scalp, to ``factor`` of their height."""
+        q = positions - self.centre
+        r = np.linalg.norm(q, axis=1)
+        skin = _bilinear(self.skin, uv * SIZE - .5)
+        return self.centre + q * ((skin + (r - skin) * factor) / r)[:, None]
+
+
 def heights(frame: Frame, points, faces):
     """Distance of the outermost surface from the centre for every map pixel; NaN where there is none."""
     flat = frame.flatten(points)
@@ -96,13 +116,6 @@ class Crop:
 
     def __call__(self, xy, depth):
         return self._unproject((xy + .5) / self.scale - .5 + self.corner, depth)
-
-
-def in_picture(points, picture, fov_deg=20.):
-    """Pixal3D's mesh as pixel x, y and depth in pixels, seen by the camera Pixal3D assumed for the RGBA ``picture``."""
-    camera = PixalCamera.from_portrait(Image.fromarray(picture), math.radians(fov_deg))
-    per_unit = camera.focal / camera.scale / camera.distance
-    return np.column_stack([camera.project(points * [-1, 1, -1]), (camera.distance - points[:, 2]) * per_unit])
 
 
 def place(own, faces, head_points, head_faces, face_mask, unproject):
@@ -212,7 +225,7 @@ def follow_outline(height, surface, ray, project, focal, hair_mask, person, midd
 
 
 def build(frame: Frame, head, head_faces, ear_faces, source, source_faces, photo, hair_mask, project, focal, towards):
-    """(positions, faces, uv, RGBA texture, report).
+    """(positions, faces, uv, RGBA texture, report, the maps they were made from).
 
     ``head`` and ``source`` (Pixal3D, already placed) share one space. ``project`` maps it to photo pixels and depth, ``focal`` is in the same pixels;
     ``towards`` is the direction to the camera. ``ear_faces`` marks the head faces that belong to the ears."""
@@ -326,7 +339,8 @@ def build(frame: Frame, head, head_faces, ear_faces, source, source_faces, photo
     spots = region & (height > MIN_HEIGHT)
     report = {"area_cm2": round(float(region.sum() * metres ** 2 * 1e4)), "height_mean_m": round(float(height[spots].mean()), 4),
               "height_max_m": round(float(height[region].max()), 4), "seen_in_photo": round(float((seen[region] > .5).mean()), 2)}
-    return positions, faces, uv, texture, report
+    maps = Scalp(frame.centre, ray, skin, height, np.where(region, share, 0), seen, frame.level, frame.ears)
+    return positions, faces, uv, texture, report, maps
 
 
 def tidy(mask, radius):
@@ -340,10 +354,9 @@ def tidy(mask, radius):
     return m[pad:-pad, pad:-pad]
 
 
-def outline_iou(positions, faces, uv, texture, blockers, blocker_faces, hair_mask, project, zoom=1):
-    """Overlap of the shell, as far as the head does not hide it, with the hair in the photo.
-
-    Drawn ``zoom`` times larger."""
+def outline_iou(positions, faces, uv, texture, blockers, blocker_faces, hair_mask, project, zoom=1, strands=None):
+    """Overlap of the shell and the ``strands`` (positions, faces), as far as the head does not hide them, with the
+    hair in the photo. Drawn ``zoom`` times larger."""
     import cv2
     ys, xs = np.nonzero(hair_mask)
     low = np.array([xs.min(), ys.min()]) - 12
@@ -362,5 +375,7 @@ def outline_iou(positions, faces, uv, texture, blockers, blocker_faces, hair_mas
         near = ((p[f][:, :, :2] > -50).all(-1) & (p[f][:, :, :2] < size * zoom + 50).all(-1)).any(1)
         return depth_layers(p, f[near], wanted.shape)[0]
     shell, head = draw(positions, faces[opaque]), draw(blockers, blocker_faces)
+    if strands is not None:
+        shell = np.fmin(shell, draw(*strands))
     drawn = np.isfinite(shell) & ~(head < shell)
     return float((drawn & wanted).sum() / max((drawn | wanted).sum(), 1))

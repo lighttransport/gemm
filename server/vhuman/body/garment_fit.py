@@ -8,7 +8,12 @@ between the front and back of the body, plus clearance.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
+from PIL import Image
+
+from ..head.camera import PixalCamera
 
 OUTER = ("coat", "jacket", "blazer", "cardigan", "hoodie", "robe", "cape", "vest", "overcoat", "suit")
 FOOTWEAR = ("shoe", "shoes", "boot", "boots", "sneakers", "sandals", "heels", "socks")
@@ -19,6 +24,13 @@ def clearance(prompt: str) -> float:
     """Distance to the body in metres: outer layers lie over trousers and shirts."""
     word = prompt.casefold().split()[-1] if prompt.split() else ""
     return .022 if word in OUTER else .008 if word in FOOTWEAR else .012
+
+
+def in_picture(points, picture, fov_deg=20.):
+    """Pixal3D's mesh as pixel x, y and depth in pixels, seen by the camera Pixal3D assumed for the RGBA ``picture``."""
+    camera = PixalCamera.from_portrait(Image.fromarray(picture), math.radians(fov_deg))
+    per_unit = camera.focal / camera.scale / camera.distance
+    return np.column_stack([camera.project(points * [-1, 1, -1]), (camera.distance - points[:, 2]) * per_unit])
 
 
 def depth_layers(points, faces, shape):
@@ -148,23 +160,16 @@ def hang(back, metres, slope=.12, across=.24):
     return np.where(depth > low, depth, np.nan)
 
 
-def fit(points, faces, mask, body_points, body_faces, gap, unproject, trunk=None):
+def fit(points, own, faces, mask, body_points, body_faces, gap, unproject, trunk=None):
     """Garment vertices [V,3] (x right, y up, z to the viewer) -> (metres [V,3], kept faces, layout, report).
 
+    ``own`` are the same vertices as pixel x, pixel y and depth in pixels, see ``in_picture``.
     ``body_points`` is the body as pixel x, pixel y, camera depth in metres and
     ``unproject(xy, depth)`` returns body-space positions. ``layout`` holds what a new back needs.
     ``trunk`` selects the body faces without arms; when given, the garment hangs from them like a coat.
     """
     from scipy.ndimage import distance_transform_edt, gaussian_filter, grey_closing
-    ys, xs = np.nonzero(mask)
-    box_lo, box_hi = np.array([xs.min(), ys.min()], float), np.array([xs.max(), ys.max()], float)
-    flat = points * [1, -1, -1]  # pixel directions, depth away from the viewer
-    lo, hi = flat.min(0), flat.max(0)
-    per_axis = (box_hi - box_lo) / np.maximum(hi - lo, 1e-9)[:2]
-    if per_axis.max() > 1.35 * per_axis.min():
-        raise ValueError("reconstructed garment does not have the outline's proportions")
-    xy = (flat[:, :2] - lo[:2]) * per_axis + box_lo
-    own = np.column_stack([xy, flat[:, 2] * per_axis.mean()])  # depth in pixels too
+    xy = own[:, :2]
     front, back = depth_layers(own, faces, mask.shape)
     drawn = np.isfinite(front)
     iou = float((drawn & mask).sum() / max((drawn | mask).sum(), 1))

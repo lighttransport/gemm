@@ -21,10 +21,11 @@ are deferred.
 |---|---|
 | `reconstruction/facial_hair.py` | Done: brows, stubble, moustache and beard as a separate texture layer |
 | `reconstruction/offline_assets.py` | Placeholder scalp hair: straight 8-point curves, 1.5-3.5 mm (short) or 12-32 mm long, rooted only where the photo shows scalp hair. Used by Cycles and, as cards, by the mobile export |
-| `reconstruction/hair_orient.py` | Done: 2D orientation maps, tested. Nothing uses them yet |
+| `reconstruction/hair_orient.py` | Done: 2D orientation maps, tested. Used by `body/hair_strands.py` |
 | `agentic/hair_m0.py` | Bald-edit test. Finished for one of five subjects (mask IoU 0.99, bald PSNR 35 dB); its output folder is gone |
 | Body avatars (`body/hair_shell.py`) | H1 is in place for short hair and the GNM body, from the existing whole-body Pixal3D mesh. Outline IoU on the five portraits: see below |
-| Gaussian hair, strand tracing, hair export for rigged avatars | Not started |
+| Strands (`body/hair_strands.py`) | H2 is in place for short hair, over the H1 shell |
+| Gaussian hair, Unreal groom export | Not started |
 
 ### Pixal3D already gives the shape of the hair
 
@@ -74,7 +75,7 @@ Start from the mesh, not from Gaussians. Each step gives a usable avatar.
 | Step | Work | Done when |
 |---|---|---|
 | **H1. Hair shell** (done for short hair) | Measure the hair of the Pixal3D mesh as a height above the GNM scalp, inside a SAM 3 hair mask, and bind it to the head. Colour from the photo where seen, matched hair colour elsewhere | All five avatars have hair from every side; outline IoU against the photo's hair mask is at least 0.85; no scalp shows through; ears stay visible |
-| **H2. Strands** | Lift `hair_orient.py` directions onto the shell, spread them over the unseen surface and into the volume with the scalp as root, trace strands. This follows 2608.13679 with our own parts | Strands stay within the shell; orientation error against the photo is reported, and Chamfer distance against MetaHuman grooms (internal use only) |
+| **H2. Strands** (done for short hair, not compared with grooms) | Lift `hair_orient.py` directions onto the shell, spread them over the unseen surface and into the volume with the scalp as root, trace strands. This follows 2608.13679 with our own parts | Strands stay within the shell; orientation error against the photo is reported, and Chamfer distance against MetaHuman grooms (internal use only) |
 | **H3. Export** | Strands to USD `BasisCurves` and Unreal grooms; cards for glTF | Loads in Unreal on the MetaHuman-style rig |
 | **H4. Curls, braids, updos** | Needs a learned prior: in-house grooms, or opt-in non-commercial models | Later |
 
@@ -97,6 +98,20 @@ itself; it says nothing about the sides and the back.
 A separate Pixal3D run on the head crop was tried on McClelland, the officer and Harding with the same crop and mask:
 0.86, 0.83 and 0.95 against 0.86, 0.85 and 0.95 with the whole-body mesh, for 3 to 4 minutes more per person. Only the
 unseen back was rounder, so it is not used.
+
+H2 result (2026-12-24): about 8,700 locks of 8 points, 1 mm wide, over the shell. The shell stays below them at 86% of its
+height as the dense layer. Rebuilt on the same five portraits:
+
+| | McClelland | Taft | Harding | Coolidge | Unidentified officer |
+|---|---|---|---|---|---|
+| Outline IoU, shell only | 0.91 | 0.91 | 0.92 | 0.92 | 0.82 |
+| Outline IoU, with strands | 0.91 | 0.90 | 0.91 | 0.92 | 0.82 |
+| Photographed hair with directions from the photo | 58% | 51% | 70% | 58% | 44% |
+| Mean angle between strands and photo there | 9° | 14° | 4° | 5° | 12° |
+
+The angle compares the strands with the lines they were made from, so it measures smoothing and lifting, not truth. A line
+in a photo has no root or tip: all signs come from a usual flow (back and to one side on top, down elsewhere), and so does
+everything the photo does not show. The planned Chamfer distance against MetaHuman grooms has not been measured.
 
 Known limits of H1: a shell looks solid at the edges and hides no scalp between
 strands, the back is invented, and thin or receding hair (Harding, Taft) needs a

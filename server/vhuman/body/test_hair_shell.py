@@ -56,7 +56,7 @@ class HairShellTest(unittest.TestCase):
         np.testing.assert_allclose(self.frame.centre + self.frame.directions(flat[:, :2]) * flat[:, 2:], p, atol=1e-9)
 
     def test_shell_follows_the_source_and_leaves_ears_and_face_free(self):
-        v, f, uv, texture, report = self.build()
+        v, f, uv, texture, report, _ = self.build()
         f = f[self.opaque(uv, f, texture)]
         used = v[np.unique(f)]
         distance = np.linalg.norm(used, axis=1)
@@ -70,13 +70,13 @@ class HairShellTest(unittest.TestCase):
         self.assertGreater(report["area_cm2"], 200)
 
     def test_colour_comes_from_the_hair_everywhere(self):
-        _, _, _, texture, _ = self.build()
+        _, _, _, texture, _, _ = self.build()
         rgb = texture[texture[..., 3] > 200][:, :3].astype(float)
         np.testing.assert_allclose(np.median(rgb, 0), (60, 40, 20), atol=8)
         self.assertLess((rgb[:, 2] > 90).mean(), .01)                               # no skin
 
     def test_outline_is_scored(self):
-        v, f, uv, texture, _ = self.build()
+        v, f, uv, texture, _, _ = self.build()
         score = lambda mask: hs.outline_iou(v, f, uv, texture, self.head, self.faces, mask, project)
         self.assertGreater(score(self.mask), .8)
         self.assertLess(score(self.mask[::-1]), .2)
@@ -95,7 +95,7 @@ class HairShellTest(unittest.TestCase):
         person = np.hypot(x - 200, y - 200) < 122       # hair 7 pixels, or 7 mm, higher than the source has it
         self.photo[person, 3] = 255
         taller = person & (y < 150)
-        v, f, uv, texture, _ = self.build(taller)
+        v, f, uv, texture, _, _ = self.build(taller)
         f = f[self.opaque(uv, f, texture)]
         top = lambda points, faces: np.flatnonzero(
             np.isfinite(hs.depth_layers(project(points), faces, (400, 400))[0])[:, 200])[0]

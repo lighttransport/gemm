@@ -27,7 +27,8 @@ CLIP_BPE = MODELS_ROOT / "clip-bpe"
 DEFAULT_RIG_PYTHON = environment_path(ROOT / "tmp/vhuman-rig-venv") / "bin/python"
 FILES = ("body_image.png", "body_image_raw.png", "body_mhr.glb", "body_mhr.glb.json",
          "pixal3d_full.glb", "body_basecolor.png", "avatar.glb", "avatar.usda", "avatar_usd.zip",
-         "avatar.json", "body_report.json", "garments.json", "hair.json", "hair_mask.png", "hair_head.png", "deformer.lrm",
+         "avatar.json", "body_report.json", "garments.json", "hair.json", "hair_mask.png", "hair_head.png",
+         "hair_strands.usda", "deformer.lrm",
          "avatar_metahuman.glb", "metahuman_map.json",
          "wm_smile.png", "wm_brow_up.png", "wm_brow_down.png", "wm_mouth.png")
 PROMPT = ("Full-length photorealistic studio photograph of the same person's facial identity as the reference "
@@ -543,8 +544,8 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
         from . import gnm_backend
         gnm_backend.python()
     hair = request.get("hair") or "auto"
-    if hair not in ("auto", "none"):
-        raise ValueError("hair must be auto or none")
+    if hair not in ("auto", "shell", "none"):
+        raise ValueError("hair must be auto, shell or none")
     coat_back = request.get("coat_back") or "plain"
     if coat_back not in ("plain", "auto"):
         raise ValueError("coat_back must be plain or auto")
@@ -590,7 +591,7 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
         except (RuntimeError, OSError, ValueError) as exc:
             pixal = {"status": "fallback_photo", "reason": str(exc)}
         garment_report = _garments(out, names, mock, cancel, progress, sam3_model, clip_bpe)
-        if hair == "auto" and body_model == "gnm" and not mock:
+        if hair != "none" and body_model == "gnm" and not mock:
             progress(.75, "segmenting hair")
             _hair(out, cancel, sam3_model, clip_bpe)
         (out / "head_photo.png").unlink(missing_ok=True)
@@ -600,7 +601,7 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
                "--out", str(out), "--mhr-assets", str(model_dir / "safetensors"),
                "--head-assets", str(model_dir / "safetensors/sam3d_body_mhr_head.safetensors"),
                "--res", str(res), "--body-model", body_model]
-        cmd += ["--coat-back", coat_back]
+        cmd += ["--coat-back", coat_back, "--hair", "shell" if hair == "shell" else "strands"]
         if posture:
             cmd += ["--posture", posture]
         with gpu.device_session(2048, cancel) if gpu.backend() == "cuda" else nullcontext():

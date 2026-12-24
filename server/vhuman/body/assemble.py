@@ -425,18 +425,18 @@ def _face_rig(face_dir: Path, alignment: np.ndarray, body_head_bind: np.ndarray,
     return definition, joints
 
 
-def _hair(out: Path, link, vertices, faces, face_parts, image, meta, to_photo, rigid):
-    """(part, material, report) of the scalp hair; see hair_shell.py. ``to_photo`` takes the head to the photographed pose.
+def _hair(out: Path, link, vertices, faces, face_parts, image, meta, to_photo, rigid, strands: bool = True):
+    """(parts, materials, report) of the scalp hair; see hair_shell.py and hair_strands.py. ``to_photo`` takes the head to the photographed pose.
 
     ``rigid`` marks the joints that hair may follow; the jaw and the lids are not among them."""
     from . import hair_shell as hs
     from .garments import _Unproject, _source_parts
     entry = out / "hair.json"
     if not entry.is_file():
-        return None, None, {"status": "none", "reason": "not requested"}
+        return [], {}, {"status": "none", "reason": "not requested"}
     record = json.loads(entry.read_text())
     if record["status"] != "segmented":
-        return None, None, record
+        return [], {}, record
     try:
         if link is None:
             raise ValueError("hair needs a face rig with the GNM Head topology")
@@ -476,30 +476,63 @@ def _hair(out: Path, link, vertices, faces, face_parts, image, meta, to_photo, r
                                   head_faces, face, crop)
         mesh = mesh[(np.linalg.norm(placed - frame.centre, axis=1) < .24)[mesh].all(1)]
         towards = -np.asarray(meta["cam_t"], np.float64) * FLIP_CAMERA - frame.centre
-        positions, tris, uv, texture, more = hs.build(frame, head, head_faces, ear[head_faces].any(1), placed, mesh, picture,
-                                                      hair, project, crop.focal, towards / np.linalg.norm(towards))
+        positions, tris, uv, texture, more, maps = hs.build(frame, head, head_faces, ear[head_faces].any(1), placed, mesh,
+                                                            picture, hair, project, crop.focal, towards / np.linalg.norm(towards))
         report.update(more)
-        report["outline_iou"] = round(hs.outline_iou(positions, tris, uv, texture, head, head_faces, hair, project), 3)
+        locks = None
+        if strands:
+            from . import hair_strands as ht
+            step, flow_report = ht.directions(maps, picture, hair, project)
+            curves, map_xy = ht.grow(maps, step)
+            locks = ht.ribbons(curves, map_xy, maps.centre)
+            report.update(flow_report, strands=len(curves))
+            # The shell stays as the dense layer below them and leaves the edge to them.
+            positions = maps.sink(positions, uv, ht.UNDER)
+            texture = ht.under_texture(texture)
+        report["outline_iou"] = round(hs.outline_iou(positions, tris, uv, texture, head, head_faces, hair, project,
+                                                     strands=None if locks is None else (locks[0], locks[2])), 3)
         if report["outline_iou"] < hs.MIN_OUTLINE_IOU:
             raise ValueError(f"hair does not match its outline (overlap {report['outline_iou']:.2f})")
     except (OSError, ValueError, IndexError, KeyError) as exc:
-        return None, None, record | {"status": "none", "reason": str(exc)}
-    positions = (positions - shift) @ np.linalg.inv(turn).T
+        return [], {}, record | {"status": "none", "reason": str(exc)}
+    back = np.linalg.inv(turn).T
     scalp = next(p for p in face_parts if p.name == "head_skin")
-    near = cKDTree(scalp.positions).query(positions, workers=-1)[1]
-    joints, weights = scalp.joints[near].copy(), scalp.weights[near] * rigid[scalp.joints[near]]
-    total = weights.sum(1, keepdims=True)
-    joints[weights == 0] = 0
-    weights = weights / np.maximum(total, 1e-6)
-    if (total < .2).any():
-        lost = total[:, 0] < .2
-        joints[lost], weights[lost] = [np.flatnonzero(rigid)[-1], 0, 0, 0], [1, 0, 0, 0]
-    part = ExportPart("hair", "hair", positions.astype(np.float32), vertex_normals(positions, tris).astype(np.float32),
-                      uv.astype(np.float32), None, tris.astype(np.int32), joints, weights.astype(np.float32))
-    material = {"gltf": {"name": "hair", "doubleSided": True, "alphaMode": "MASK", "alphaCutoff": .5,
+    tree = cKDTree(scalp.positions)
+
+    def follow(at):
+        """Skin weights of the scalp nearest to the points ``at``."""
+        near = tree.query(at, workers=-1)[1]
+        joints, weights = scalp.joints[near].copy(), scalp.weights[near] * rigid[scalp.joints[near]]
+        total = weights.sum(1, keepdims=True)
+        joints[weights == 0] = 0
+        weights = weights / np.maximum(total, 1e-6)
+        if (total < .2).any():
+            lost = total[:, 0] < .2
+            joints[lost], weights[lost] = [np.flatnonzero(rigid)[-1], 0, 0, 0], [1, 0, 0, 0]
+        return joints, weights.astype(np.float32)
+
+    def material(name, image, **more):
+        return {"gltf": {"name": name, "doubleSided": True, **more,
                          "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0.,
-                                                  "roughnessFactor": .6}}, "images": {0: png_bytes(texture)}}
-    return part, material, record | report | {"status": "accepted", "vertices": len(positions)}
+                                                  "roughnessFactor": .6}}, "images": {0: png_bytes(image)}}
+    positions = (positions - shift) @ back
+    parts = [ExportPart("hair", "hair", positions.astype(np.float32), vertex_normals(positions, tris).astype(np.float32),
+                        uv.astype(np.float32), None, tris.astype(np.int32), *follow(positions))]
+    materials = {"hair": material("hair", texture, alphaMode="MASK", alphaCutoff=.5)}
+    if locks is not None:
+        at, normals, lock_tris, flat = locks
+        at, curves = (at - shift) @ back, (curves - shift) @ back
+        # A strand moves as one piece, with the scalp at its root.
+        joints, weights = (np.repeat(x, 2 * ht.POINTS, axis=0) for x in follow(curves[:, 0]))
+        lock_uv = np.clip((flat + .5) / hs.SIZE, 0, 1)
+        parts.append(ExportPart("hair_strands", "hair_strands", at.astype(np.float32),
+                                (normals @ back).astype(np.float32), lock_uv.astype(np.float32), None,
+                                lock_tris.astype(np.int32), joints, weights))
+        opaque = Image.fromarray(texture[..., :3]).resize((512, 512), Image.Resampling.LANCZOS)
+        materials["hair_strands"] = material("hair_strands", np.asarray(opaque))
+        middle = np.clip((lock_uv.reshape(len(curves), -1, 2)[:, ht.POINTS] * 512).astype(int), 0, 511)
+        (out / "hair_strands.usda").write_text(ht.usda(curves, (np.asarray(opaque)[middle[:, 1], middle[:, 0]] / 255.) ** 2.2))
+    return parts, materials, record | report | {"status": "accepted", "vertices": sum(len(p.positions) for p in parts)}
 
 
 def _gnm_link(face_dir: Path, vertices: np.ndarray):
@@ -530,7 +563,8 @@ def _posture(assets, params, shape, mode: str, meta: dict):
 
 def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
              head_assets: Path = DEFAULT_HEAD, res: int = 2048, *, mhr_assets: Path | None = None,
-             body_model: str = "mhr", posture: str | None = None, coat_back: str = "plain") -> dict:
+             body_model: str = "mhr", posture: str | None = None, coat_back: str = "plain",
+             hair: str = "strands") -> dict:
     from . import model as body_models
     bm = body_models.get(body_model)
     start = time.perf_counter()
@@ -644,14 +678,15 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
                                    [j["name"] for j in face_joints], head_index))
     materials = {"body": _png_material(tex, "body")} | face_mats
     parts = [body_part] + face_parts
-    hair_part, hair_mat, hair_report = _hair(out, link, vertices, faces, face_parts, rgba, meta,
+    (out / "hair_strands.usda").unlink(missing_ok=True)
+    hair_parts, hair_mats, hair_report = _hair(out, link, vertices, faces, face_parts, rgba, meta,
                                              _state_matrix(state_batch[0, head_index].astype(np.float64), bm.unit_to_m)
                                              @ np.linalg.inv(bind[head_index]),
                                              np.array([True] * len(body_joints)
-                                                      + [j["name"] in ("root", "neck", "head") for j in face_joints]))
-    if hair_part is not None:
-        parts.append(hair_part)
-        materials["hair"] = hair_mat
+                                                      + [j["name"] in ("root", "neck", "head") for j in face_joints]),
+                                             strands=hair != "shell")
+    parts.extend(hair_parts)
+    materials.update(hair_mats)
     if posture_report["applied"]:
         from .posture import repose
         before = np.stack([_state_matrix(s, bm.unit_to_m) for s in state_batch[0].astype(np.float64)])
@@ -706,12 +741,13 @@ def main(argv=None) -> int:
     ap.add_argument("--res", type=int, choices=(1024, 2048, 4096), default=2048)
     ap.add_argument("--body-model", default="mhr", help="body model backend (default mhr)")
     ap.add_argument("--coat-back", choices=("plain", "auto"), default="plain")
+    ap.add_argument("--hair", choices=("strands", "shell"), default="strands")
     ap.add_argument("--posture", choices=("auto", "upright", "estimated"),
                     help="auto removes SAM 3D Body's stoop from standing people (default for gnm)")
     args = ap.parse_args(argv)
     print(json.dumps(assemble(args.head_dir, args.out, args.model, args.head_assets, args.res,
                               mhr_assets=args.mhr_assets, body_model=args.body_model, posture=args.posture,
-                              coat_back=args.coat_back), default=float),
+                              coat_back=args.coat_back, hair=args.hair), default=float),
           flush=True)
     return 0
 

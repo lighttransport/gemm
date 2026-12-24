@@ -50,11 +50,13 @@ class GarmentFitTest(unittest.TestCase):
         self.body, self.faces = tube(.15, .10, 1.2)
         self.pixels = _project(self.body, META)
 
-    def fit(self, garment, faces, gap=.012, mask=None):
+    def fit(self, garment, faces, gap=.012, mask=None, own=None):
         px = _project(garment, META)
+        if own is None:
+            own = px * [1, 1, META["focal_px"] / META["cam_t"][2]]  # depth in pixels
         if mask is None:
             mask = np.isfinite(gf.depth_layers(px, faces, (600, 400))[0])
-        return mask, gf.fit(garment, faces, mask, self.pixels, self.faces, gap, _Unproject(META))
+        return mask, gf.fit(garment, own, faces, mask, self.pixels, self.faces, gap, _Unproject(META))
 
     def test_unproject_inverts_the_camera(self):
         q = _project(self.body, META)
@@ -70,9 +72,10 @@ class GarmentFitTest(unittest.TestCase):
         shirt, faces = tube(.16, .11, .5)
         leaning = shirt.copy()
         leaning[:, 2] += .6 * leaning[:, 1]     # Pixal3D's typical depth error
-        leaning = leaning * 1.7 + [3, -2, 1]     # and arbitrary units
         mask, _ = self.fit(shirt, faces)
-        _, (placed, keep, _, report) = self.fit(leaning, faces, mask=mask)
+        own = _project(shirt, META)
+        own[:, 2] = (5 - leaning[:, 2]) * 400
+        _, (placed, keep, _, report) = self.fit(leaning * 1.7 + [3, -2, 1], faces, mask=mask, own=own)  # arbitrary units
         self.assertGreater(report["outline_iou"], .9)
         for z in (placed[:, 2].max(), -placed[:, 2].min()):
             self.assertAlmostEqual(z, .112, delta=.012)
@@ -89,8 +92,18 @@ class GarmentFitTest(unittest.TestCase):
     def test_other_outline_is_rejected(self):
         shirt, faces = tube(.16, .11, .5)
         mask, _ = self.fit(shirt, faces)
-        with self.assertRaisesRegex(ValueError, "proportions"):
+        with self.assertRaisesRegex(ValueError, "outline"):
             self.fit(shirt * [1, 2, 1], faces, mask=mask)
+
+    def test_mesh_is_seen_by_the_camera_pixal3d_assumed(self):
+        """The bounding box of what was drawn does not say where the camera pointed; the picture's does."""
+        picture = np.zeros((600, 400, 4), np.uint8)
+        picture[200:400, 100:300, 3] = 255
+        own = gf.in_picture(np.array([[0., 0, 0], [0, 0, .1], [.1, 0, 0], [0, .1, 0]]), picture)
+        np.testing.assert_allclose(own[0, :2], [200, 300], atol=1.5)
+        self.assertLess(own[1, 2], own[0, 2])       # towards the viewer
+        self.assertGreater(own[2, 0], own[0, 0] + 5)  # right
+        self.assertLess(own[3, 1], own[0, 1] - 5)     # up
 
     def test_clear_body_and_clearance(self):
         from scipy.spatial import cKDTree

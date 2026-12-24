@@ -692,8 +692,9 @@ def main(argv=None) -> int:
     sp.add_argument("--coat-back", choices=("plain", "auto"), default="plain",
                     help="plain: plain cloth on the back of coats and jackets (default); auto: keep the back Pixal3D "
                          "made when it passes the checks")
-    sp.add_argument("--hair", choices=("auto", "none"), default="auto",
-                    help="scalp hair as a shell on the head, for short hair (--body-model gnm only)")
+    sp.add_argument("--hair", choices=("auto", "shell", "none"), default="auto",
+                    help="scalp hair, for short hair (--body-model gnm only). auto: strands over a shell on the head; "
+                         "shell: only the solid shell")
     sp.add_argument("--posture", choices=("auto", "upright", "estimated"),
                     help="auto: remove SAM 3D Body's forward stoop from standing people (default for gnm); "
                          "upright: always; estimated: keep SAM 3D Body's pose (default for mhr and soma)")

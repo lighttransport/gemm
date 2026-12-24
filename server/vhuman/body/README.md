@@ -108,8 +108,9 @@ python3 -m server.vhuman.cli --mock body --head HEAD_ID --quality preview
 ### Garment fit
 
 Pixal3D follows a garment's outline closely, but guesses its depth: coats lean back, trouser legs splay and open coats
-become thin sheets. `garment_fit.py` keeps the outline and takes the depth from the body. Each vertex is put on the
-camera ray of its pixel, between the front and back of the body plus clearance (22 mm for coats, 12 mm for other
+become thin sheets. `garment_fit.py` keeps the outline and takes the depth from the body. Pixal3D's own
+camera tells which pixel a vertex belongs to (matching bounding boxes instead was up to 0.13 worse in outline overlap).
+Each vertex is put on the camera ray of its pixel, between the front and back of the body plus clearance (22 mm for coats, 12 mm for other
 clothes, 8 mm for shoes). Sides are widened by up to 10 cm where the estimated body is wider than the clothes. Belts
 and straps that split a SAM 3 mask are filled before reconstruction; hands and background are not.
 Straps that the cut-out itself dropped are put back from the photo when the hole is enclosed and at most 2% of the
@@ -154,12 +155,19 @@ matched the photo no better and took minutes, so it is not used. The hair is sto
 leaves the ears free. It follows the head and neck joints only.
 
 Where the photo shows the head it decides the hairline, read on the scalp, and the colour. Elsewhere the hairline is a usual one around the
-ears and the nape, and the texture is a strand pattern in the colour of the visible hair; the back is a guess. The hair
+ears and the nape, and the texture is a strand pattern in the colour of the visible hair; the back is a guess. The shell
 is one mesh with cut-out transparency (`alphaMode` MASK).
 
+`hair_strands.py` then grows about 8,700 locks, each a ribbon 1 mm wide with 8 points, from the scalp to just below the
+shell's surface. In the photographed part they follow the lines that `hair_orient.py` finds in the picture; elsewhere they
+follow a usual combed flow, which also decides which end of a photographed line is the root. The shell stays below them as
+the dense layer. In glTF and USD the ribbons are the mesh `hair_strands`; their centre lines are saved as USD
+`BasisCurves` in `hair_strands.usda`, in the avatar's bind pose. They add about 140,000 vertices and 10 MB to the GLB.
+Each lock moves rigidly with the scalp at its root; there is no hair simulation. `--hair shell` leaves the strands out.
+
 `hair` in `body_report.json` gives `outline_iou` against the photo's hair mask; below 0.6 no hair is added. Limits: hair
-that reaches more than 6 cm below the ears is refused, up-dos and hats are untested, the edge looks solid from the
-side, and raised brows do not move the hairline. Beards and brows stay part of the skin texture.
+that reaches more than 6 cm below the ears is refused, up-dos and hats are untested, curls become
+smooth locks, and raised brows do not move the hairline. Beards and brows stay part of the skin texture.
 
 ### Posture (`--posture`)
 
