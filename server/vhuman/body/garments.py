@@ -14,13 +14,14 @@ from ..rig.build import ExportPart
 from ..rig.common import vertex_normals
 from .assemble import FLIP_CAMERA, FLIP_PIXAL, _project, is_greyscale, without_colour
 from . import garment_back as gb
-from . import garment_lining
+from . import garment_extra, garment_lining
 from . import garment_shell as gs
 from .garment_fit import (FOOTWEAR, OUTER, bridges, clear_body, clearance, closed_patch, depth_layers, exposed, fit,
                           in_picture, share_legs, weld, welded_normals)
 from .garment_lining import SOFT, Hem, ruled_out, shade, tones
 
 MAX_EXPOSED = .25
+CLOTH_ROUGHNESS = .65     # Pixal3D can make cloth as smooth as patent leather
 
 
 class _Unproject:
@@ -82,6 +83,19 @@ def _drop_colour(mat: dict, images: dict) -> dict:
     return images
 
 
+def _matte(mat: dict, images: dict) -> dict:
+    """Images with the roughness of a cloth raised to at least CLOTH_ROUGHNESS; ``mat`` is adjusted to match."""
+    pbr = mat.setdefault("pbrMetallicRoughness", {})
+    ti = pbr.get("metallicRoughnessTexture", {}).get("index")
+    if ti not in images:
+        pbr["roughnessFactor"] = max(pbr.get("roughnessFactor", 1.), CLOTH_ROUGHNESS)
+        return images
+    pixels = np.array(Image.open(io.BytesIO(images[ti])).convert("RGB"))
+    pixels[..., 1] = np.maximum(pixels[..., 1], round(CLOTH_ROUGHNESS * 255))   # glTF keeps roughness in green
+    pbr["roughnessFactor"] = 1.
+    return images | {ti: gb.png(pixels)}
+
+
 def _face_colours(part, material):
     """Base colour [F,3] at each triangle's centre, or None for a part without a texture."""
     index = material["gltf"].get("pbrMetallicRoughness", {}).get("baseColorTexture", {}).get("index")
@@ -107,15 +121,16 @@ def _face_luminance(source, owner, tris_count):
 
 
 def _cloth_material(name, texture):
+    cut = {"alphaMode": "MASK", "alphaCutoff": .5} if texture.shape[2] == 4 else {}
     return {"gltf": {"name": name, "doubleSided": True, "pbrMetallicRoughness": {
-        "baseColorTexture": {"index": 0}, "metallicFactor": 0., "roughnessFactor": .9}}, "images": {0: gb.png(texture)}}
+        "baseColorTexture": {"index": 0}, "metallicFactor": 0., "roughnessFactor": .9}} | cut, "images": {0: gb.png(texture)}}
 
 
 def _new_back(source, tris, owner, keep, layout, mask, image, unproject, top: bool, shoulders=None,
-              plain: bool = False):
+              plain: bool = False, hang=None):
     """((positions, faces, uv, texture) or None, kept faces, report); see garment_back.py.
 
-    ``plain`` replaces the back whatever it looks like."""
+    ``plain`` replaces the back whatever it looks like; ``hang``: outlines of the body's trunk and arms, for coats."""
     side = layout["side"][tris].mean(1)
     copied, uneven = gb.judge(layout["own"], tris, _face_luminance(source, owner, len(tris)), mask.shape)
     flat = np.column_stack([layout["xy"], np.zeros(len(layout["xy"]))])
@@ -125,6 +140,8 @@ def _new_back(source, tris, owner, keep, layout, mask, image, unproject, top: bo
     cover = gb.region(covered(tris[keep]), layout["on_body"], top)
     if top and shoulders is not None:
         cover = gb.raise_collar(cover, shoulders, layout["metres"])
+    if hang is not None:
+        cover = gb.level_hem(cover, *hang, layout["metres"])
     hole = 1 - (cover & covered(tris[keep & (side > .5)])).sum() / max(cover.sum(), 1)
     report = {"back_copied": round(copied, 2), "back_uneven": round(uneven, 2), "back_hole": round(float(hole), 2)}
     if not plain and gb.acceptable(copied, uneven, hole):
@@ -254,6 +271,30 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
                                 j4.astype(np.uint16), w4.astype(np.float32)))
         rec["lining_vertices"] = len(ids)
         rec["vertices"] += len(ids)
+
+    def add_extra(offset):
+        """Photographed clothes that are no garment of their own, just below the tops."""
+        accepted = {True: np.zeros_like(coats), False: np.zeros_like(coats)}
+        for rec in report:
+            if rec["status"] == "accepted":
+                word = rec.get("prompt", rec["name"]).casefold().split()[-1]
+                accepted[word in gb.TOPS] |= np.asarray(Image.open(out / rec["mask"]).convert("L")) > 127
+        trunk = (limbs.arm < .3) & (limbs.head < .5)
+        made = garment_extra.build(vertices, faces, body, limbs, image, accepted[True], accepted[False],
+                                   float(np.median(body[trunk, 2])) / unproject.focal, offset)
+        if made is None:
+            return
+        positions, normals, uv, tris, ids, texture = made
+        j4, w4 = share_legs(positions, vertices, ids, limbs.left_leg, limbs.right_leg, joints, weights)
+        name = "garment_extra"
+        materials[name] = _cloth_material(name, without_colour(texture) if greyscale else texture)
+        parts.append(ExportPart(name, name, positions.astype(np.float32), normals.astype(np.float32),
+                                uv.astype(np.float32), None, tris.astype(np.int32),
+                                j4.astype(np.uint16), w4.astype(np.float32)))
+        report.append({"name": "extra", "status": "accepted", "shape": "photographed clothes on the body",
+                       "area_m2": round(float((texture[..., 3] > 0).sum()) * (float(np.median(body[trunk, 2])) / unproject.focal) ** 2, 3),
+                       "vertices": len(ids)})
+
     greyscale = is_greyscale(image)
     for item in entries:
         rec = dict(item)
@@ -302,9 +343,14 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
             if word not in FOOTWEAR:
                 shoulders = None if limbs is None else np.isfinite(
                     depth_layers(body, faces[(limbs.head[faces] < .5).all(1)], mask.shape)[0])
+                hang = None
+                if hangs:
+                    trunk_only = (limbs.arm[faces] < .3).all(1) & (limbs.head[faces] < .5).all(1)
+                    hang = [np.isfinite(depth_layers(body, faces[f], mask.shape)[0])
+                            for f in (trunk_only, (limbs.arm[faces] > .5).all(1))]
                 back, keep, back_report = _new_back(source, tris, owner, keep, layout, mask, image, unproject,
                                                     word in gb.TOPS, shoulders,
-                                                    coat_back == "plain" and word in OUTER)
+                                                    coat_back == "plain" and word in OUTER, hang)
                 fit_report.update(back_report)
             kept = np.flatnonzero(keep)
             keep[kept[~gb.main_pieces(tris[kept], group)]] = False
@@ -335,7 +381,10 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
                 part = slice(starts[si], starts[si + 1])
                 name_i = mat_i = f"garment_{name}_{si}"
                 mat["doubleSided"] = True  # open edges show the lining
-                materials[mat_i] = {"gltf": mat, "images": _drop_colour(mat, images) if greyscale else images}
+                images = _drop_colour(mat, images) if greyscale else images
+                if word not in FOOTWEAR:
+                    images = _matte(mat, images)
+                materials[mat_i] = {"gltf": mat, "images": images}
                 candidates.append(ExportPart(name_i, mat_i, placed[part].astype(np.float32),
                                               normals[part].astype(np.float32), uv, None, tri[keep[owner == si]],
                                               j4[part].astype(np.uint16), w4[part].astype(np.float32)))
@@ -364,5 +413,7 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
         part.tris = part.tris[~lined[near[part.tris]].all(1)]
     for top in tops:
         add_lining(*top)
+    if tops:
+        add_extra(min(top[4] for top in tops) * .75)
     parts = [p for p in parts if len(p.tris)]
     return parts, materials, report, (under, under_colour, cloth_pixels)

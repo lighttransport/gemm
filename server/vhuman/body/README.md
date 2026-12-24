@@ -158,6 +158,18 @@ Plain backs, trouser backs and linings continue the brightness of the photograph
 garment's usual colour over about 7 cm, measured along the body. A shadow in the photo therefore runs on around the
 side instead of ending in a line; it stays painted into the texture.
 
+### Clothes that are no garment of their own
+
+A shirt in an open coat, a tie, an apron or a sash is usually in no garment mask. `garment_extra.py` finds the pixels of
+the person that belong to no garment, skin or arm, and lays them on the front of the body as a thin sheet with the photo
+mapped onto it. The sheet goes on a little below the coat and is cut along the photo's edge at trousers and skin. It is
+listed as `extra` in the report, and is only made when at least one top was accepted.
+
+The plain back of a coat hangs level with the coat's lowest photographed point, sleeves excluded, because a front that
+is cut away or partly hidden ends higher.
+
+Garments other than footwear get a roughness of at least 0.65, because Pixal3D sometimes makes a coat shine.
+
 ### Hair (`--hair`)
 
 With `--body-model gnm` the avatar gets its scalp hair from the photo (`--hair none` switches it off). SAM 3 marks the

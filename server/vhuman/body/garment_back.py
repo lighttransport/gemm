@@ -86,6 +86,22 @@ def raise_collar(cover, shoulders, metres, limit=.14):
     return out
 
 
+def level_hem(cover, trunk, arms, metres):
+    """Let a coat's back hang to the coat's lowest point: a front that is cut away, or hidden on one side, hangs higher.
+
+    ``trunk`` and ``arms`` are the body's outlines in the picture; sleeves do not count as the lowest point."""
+    from scipy.ndimage import binary_dilation, binary_opening
+    away = cover & ~binary_dilation(arms, iterations=max(int(.01 / metres), 1)) if arms.any() else cover
+    away = binary_opening(away, iterations=max(int(.01 / metres), 1))
+    wide = np.flatnonzero(away.sum(1) * metres > .04)
+    if not len(wide):
+        return cover
+    x, y = np.arange(cover.shape[1]), np.arange(cover.shape[0])[:, None]
+    rows = trunk.any(1)[:, None]
+    between = rows & (x >= np.argmax(trunk, 1)[:, None]) & (x <= (len(x) - 1 - np.argmax(trunk[:, ::-1], 1))[:, None])
+    return cover | (between & (y <= wide[-1]) & (y >= np.median(np.flatnonzero(cover.any(1)))))
+
+
 def cloth_texture(image, mask, box, scale):
     """Backdrop with the garment's colour row by row and the grain of its evenest patch."""
     from scipy.ndimage import gaussian_filter, gaussian_filter1d, uniform_filter
