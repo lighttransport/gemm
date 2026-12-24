@@ -27,7 +27,7 @@ CLIP_BPE = MODELS_ROOT / "clip-bpe"
 DEFAULT_RIG_PYTHON = environment_path(ROOT / "tmp/vhuman-rig-venv") / "bin/python"
 FILES = ("body_image.png", "body_image_raw.png", "body_mhr.glb", "body_mhr.glb.json",
          "pixal3d_full.glb", "body_basecolor.png", "avatar.glb", "avatar.usda", "avatar_usd.zip",
-         "avatar.json", "body_report.json", "garments.json", "hair.json", "hair_mask.png", "deformer.lrm",
+         "avatar.json", "body_report.json", "garments.json", "hair.json", "hair_mask.png", "hair_head.png", "deformer.lrm",
          "avatar_metahuman.glb", "metahuman_map.json",
          "wm_smile.png", "wm_brow_up.png", "wm_brow_down.png", "wm_mouth.png")
 PROMPT = ("Full-length photorealistic studio photograph of the same person's facial identity as the reference "
@@ -38,6 +38,7 @@ PROMPT = ("Full-length photorealistic studio photograph of the same person's fac
           "Front view, level camera, plain transparent background, even diffuse lighting, sharp details. "
           "One person only, no props, no crop, no text.")
 BODY_FAST12_MIN_FREE_MIB = 15000
+HEAD_SIZE = 1024
 PAIRED = {"shoes", "boots", "sneakers", "sandals", "heels", "loafers", "slippers", "socks", "gloves"}
 
 
@@ -283,6 +284,11 @@ def _photo_image(photo: Path, out: Path, mock: bool, cancel, sam3_model, clip_bp
     canvas = Image.new("RGBA", (768, 1280), (0, 0, 0, 0))
     canvas.paste(person, ((768 - size[0]) // 2, (1280 - size[1]) // 2))
     canvas.save(out / "body_image.png")
+    if info["extraction"] != "alpha":
+        # The photo often shows the head larger than the canvas does; _hair uses that.
+        left, top, side = _head_box(np.asarray(canvas)[..., 3] > 127)
+        _enlarge(rgba, (left - (768 - size[0]) // 2) / scale + x0, (top - (1280 - size[1]) // 2) / scale + y0,
+                 side / scale).save(out / "head_photo.png")
     return {"source": "photo", "file": Path(photo).name, "sha256": hashlib.sha256(Path(photo).read_bytes()).hexdigest(),
             "person_pixels": [x1 - x0, y1 - y0], "scale": round(scale, 4),
             "bbox": _bounds(np.asarray(canvas)[..., 3] > 127), **info}
@@ -423,43 +429,76 @@ def _garments(out: Path, names: list[str], mock: bool, cancel, progress,
     return entries
 
 
+def _head_box(alpha: np.ndarray) -> tuple[float, float, float]:
+    """(left, top, side) of a square around head and shoulders in the body image."""
+    rows = np.flatnonzero(alpha.any(1))
+    height = rows[-1] - rows[0]
+    middle = float(np.flatnonzero(alpha[rows[0]:rows[0] + int(.095 * height)].any(0)).mean())
+    side = .28 * height
+    return middle - side / 2, rows[0] - .05 * side, side
+
+
+def _enlarge(picture: Image.Image, left: float, top: float, side: float) -> Image.Image:
+    """Square part of a picture, given in its pixels, as HEAD_SIZE pixels; it may reach over the edge."""
+    x, y, n = math.floor(left) - 2, math.floor(top) - 2, math.ceil(side) + 5
+    part = picture.crop((x, y, x + n, y + n))
+    box = (left - x, top - y, left - x + side, top - y + side)
+    size = (HEAD_SIZE, HEAD_SIZE)
+    colour, alpha = part.convert("RGB"), part.getchannel("A")
+    colour = colour.resize(size, Image.LANCZOS, box=box)
+    colour.putalpha(alpha.resize(size, Image.LANCZOS, box=box))
+    return colour
+
+
 def _hair(out: Path, cancel, sam3_model: Path, clip_bpe: Path) -> dict:
-    """Mask of the scalp hair in the body image; hair_shell.py takes its shape from the Pixal3D body."""
+    """Mask of the scalp hair in an enlarged picture of the head, hair_head.png; hair_shell.py does the rest."""
     record = {"status": "none"}
-    crop, npy = out / "hair_head.png", out / "hair_masks.npy"
+    head, photo, sheet, npy = (out / n for n in ("hair_head.png", "head_photo.png", "hair_sheet.png", "hair_masks.npy"))
+    use_gpu = gpu.gpu_status() is not None
     try:
         missing = _sam3_missing(sam3_model, clip_bpe)
         if missing:
             raise ValueError("optional SAM 3 assets missing: " + ", ".join(missing))
         with Image.open(out / "body_image.png") as opened:
-            source = opened.convert("RGBA")
-        alpha = np.asarray(source)[..., 3] > 127
-        rows = np.flatnonzero(alpha.any(1))
-        side = int(.19 * (rows[-1] - rows[0]))
-        middle = int(np.flatnonzero(alpha[rows[0]:rows[0] + side // 2].any(0)).mean())
-        left, top = middle - side // 2, int(rows[0]) - 12
-        plain = Image.new("RGBA", source.size, (128, 128, 128, 255))
-        plain.alpha_composite(source)
-        # The head is small in a whole-body picture, and SAM 3 works on a fixed grid.
-        plain.convert("RGB").crop((left, top, left + side, top + side)).resize((side * 4, side * 4), Image.LANCZOS).save(crop)
-        masks = _sam3_masks(crop, "hair", npy, cancel, sam3_model, clip_bpe, gpu.gpu_status() is not None)
+            body = opened.convert("RGBA")
+        box = _head_box(np.asarray(body)[..., 3] > 127)
+        if photo.is_file():
+            # The cut-out of the whole person is coarse at this size, so the head is cut out again.
+            picture = Image.open(photo).convert("RGBA")
+            rough = np.asarray(picture)[..., 3] > 127
+            picture.convert("RGB").save(sheet)
+            try:
+                people = _sam3_masks(sheet, "person", npy, cancel, sam3_model, clip_bpe, use_gpu)
+            except ValueError:
+                people = []
+            overlap = [(m & rough).sum() / max((m | rough).sum(), 1) for m in people]
+            alpha = people[int(np.argmax(overlap))] if overlap and max(overlap) > .7 else rough
+            npy.unlink(missing_ok=True)
+            picture.putalpha(Image.fromarray((alpha * 255).astype(np.uint8)))
+        else:
+            picture = _enlarge(body, *box)
+            alpha = np.asarray(picture)[..., 3] > 127
+        # On plain grey, light hair is not lost in front of a dark background.
+        plain = Image.new("RGBA", picture.size, (128, 128, 128, 255))
+        plain.alpha_composite(picture)
+        plain.convert("RGB").save(sheet)
+        masks = _sam3_masks(sheet, "hair", npy, cancel, sam3_model, clip_bpe, use_gpu)
         if not len(masks):
             raise ValueError("no hair found in the body image")
-        small = Image.fromarray((masks.any(0) * 255).astype(np.uint8)).resize((side, side), Image.BOX)
-        mask = Image.new("L", source.size)
-        mask.paste(small, (left, top))
-        mask = (np.asarray(mask) > 127) & alpha
-        if mask.sum() < 200:
+        mask = masks.any(0) & alpha
+        if mask.sum() < .002 * mask.size:
             raise ValueError("hair mask is too small")
+        picture.save(head)
         Image.fromarray((mask * 255).astype(np.uint8)).save(out / "hair_mask.png")
-        record = {"status": "segmented", "mask": "hair_mask.png", "pixels": int(mask.sum())}
+        record = {"status": "segmented", "image": head.name, "mask": "hair_mask.png", "box": [round(v, 3) for v in box],
+                  "pixels": int(mask.sum())}
     except gpu.Cancelled:
         raise
     except (OSError, RuntimeError, ValueError, IndexError) as exc:
         record["reason"] = str(exc)
     finally:
-        crop.unlink(missing_ok=True)
-        npy.unlink(missing_ok=True)
+        for path in (photo, sheet, npy):
+            path.unlink(missing_ok=True)
     (out / "hair.json").write_text(json.dumps(record, indent=1))
     return record
 
@@ -554,6 +593,7 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
         if hair == "auto" and body_model == "gnm" and not mock:
             progress(.75, "segmenting hair")
             _hair(out, cancel, sam3_model, clip_bpe)
+        (out / "head_photo.png").unlink(missing_ok=True)
         progress(.77, f"assembling {body_models.get(body_model).label} body and facial rig")
         res = {"preview": 1024, "standard": 2048, "high": 4096}[quality]
         cmd = [str(rig_python), "-m", "server.vhuman.body.assemble", str(head),

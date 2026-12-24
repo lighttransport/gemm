@@ -445,8 +445,11 @@ def _hair(out: Path, link, vertices, faces, face_parts, image, meta, to_photo, r
         from scipy.ndimage import binary_dilation
         from scipy.spatial import cKDTree
         seam = link[0]
-        hair = np.asarray(Image.open(out / record["mask"]).convert("L")) > 127
-        person = image[..., 3] > 127
+        picture = np.asarray(Image.open(out / record["image"]).convert("RGBA")).copy()
+        crop = hs.Crop(record["box"], len(picture), lambda p: _project(p, meta), _Unproject(meta))
+        person = hs.tidy(picture[..., 3] > 127, len(picture) / 100)
+        picture[..., 3] = person * 255
+        hair = hs.tidy(np.asarray(Image.open(out / record["mask"]).convert("L")) > 127, len(picture) / 100) & person
         turn, shift = to_photo[:3, :3], to_photo[:3, 3]
         head = vertices @ turn.T + shift
         skin = np.zeros(len(vertices), bool)
@@ -457,28 +460,29 @@ def _hair(out: Path, link, vertices, faces, face_parts, image, meta, to_photo, r
         eyes = np.stack([p.positions.mean(0) for p in face_parts if p.name.endswith("_iris")]).mean(0) @ turn.T + shift
         frame = hs.Frame.from_landmarks(head[ear & (head[:, 0] > middle)].mean(0),
                                         head[ear & (head[:, 0] <= middle)].mean(0), eyes)
-        project = lambda p: _project(p, meta)
+        project = crop.project
         if hs.too_long(hair, project, frame):
             raise ValueError("long hair is not supported yet")
         pixels = project(head)
         # Bare skin from the hairline to just below the eyes; beards would mislead the depth.
         low = project((eyes - frame.level[1] * .035)[None])[0, 1]
-        face = np.isfinite(hs.depth_layers(pixels, head_faces, person.shape)[0]) & person & ~binary_dilation(hair, iterations=2)
+        face = np.isfinite(hs.depth_layers(pixels, head_faces, person.shape)[0]) & person
+        face &= ~binary_dilation(hair, iterations=max(int(2 * crop.scale), 1))
         face[int(low):] = False
         source = list(_source_parts(out / "pixal3d_full.glb"))
         starts = np.cumsum([0] + [len(p[0]) for p in source])
         mesh = np.concatenate([p[3] + o for p, o in zip(source, starts)])
-        placed, report = hs.place(np.concatenate([p[0] for p in source]), mesh, person, pixels, head_faces, face,
-                                  _Unproject(meta))
+        placed, report = hs.place(crop.shift(hs.in_picture(np.concatenate([p[0] for p in source]), image)), mesh, pixels,
+                                  head_faces, face, crop)
         mesh = mesh[(np.linalg.norm(placed - frame.centre, axis=1) < .24)[mesh].all(1)]
         towards = -np.asarray(meta["cam_t"], np.float64) * FLIP_CAMERA - frame.centre
-        positions, tris, uv, texture, more = hs.build(frame, head, head_faces, ear[head_faces].any(1), placed, mesh, image,
-                                                      hair, project, towards / np.linalg.norm(towards))
+        positions, tris, uv, texture, more = hs.build(frame, head, head_faces, ear[head_faces].any(1), placed, mesh, picture,
+                                                      hair, project, crop.focal, towards / np.linalg.norm(towards))
         report.update(more)
         report["outline_iou"] = round(hs.outline_iou(positions, tris, uv, texture, head, head_faces, hair, project), 3)
         if report["outline_iou"] < hs.MIN_OUTLINE_IOU:
             raise ValueError(f"hair does not match its outline (overlap {report['outline_iou']:.2f})")
-    except (OSError, ValueError, IndexError) as exc:
+    except (OSError, ValueError, IndexError, KeyError) as exc:
         return None, None, record | {"status": "none", "reason": str(exc)}
     positions = (positions - shift) @ np.linalg.inv(turn).T
     scalp = next(p for p in face_parts if p.name == "head_skin")

@@ -240,6 +240,43 @@ class PhotoInputTest(unittest.TestCase):
         self.assertEqual(runner.call_count, 2)
         self.assertFalse((self.out / "body_photo.png").exists())
 
+    def test_head_is_enlarged_from_the_photo_and_lines_up_with_the_body_image(self):
+        y, x = np.mgrid[:2600, :1200]
+        rgb = np.full((2600, 1200, 3), 20, np.uint8)
+        rgb[100:2500, 400:800] = (200, 100, 50)
+        rgb[(y // 20 + x // 20) % 2 * (y > 100) * (y < 2500) * (x >= 400) * (x < 800) == 1] = (220, 40, 200)
+        path = self.out / "large.png"
+        Image.fromarray(rgb).save(path)
+        cut = lambda im, *a, **k: Image.fromarray(np.where(np.asarray(im)[..., 0] > 150, 255, 0).astype(np.uint8))
+        with patch.object(job.gpu, "gpu_status", return_value=None), \
+             patch.object(job.native_models, "rmbg_alpha", side_effect=cut):
+            self.run_photo(path)
+        assets = self.out / "assets"
+        assets.mkdir()
+        for name in ("sam3", "vocab.json", "merges.txt"):
+            (assets / name).touch()
+
+        def segment(image, phrase, *rest):
+            pixels = np.asarray(Image.open(image).convert("RGB")).astype(int)
+            mask = pixels[..., 0] > 160
+            if phrase == "hair":
+                self.assertTrue((pixels[0, 0] == 128).all())      # the background is gone
+                mask[300:] = False
+            return mask[None]
+        with patch.object(job, "_sam3_masks", side_effect=segment), patch.object(job.gpu, "gpu_status", return_value=None):
+            record = job._hair(self.out, threading.Event(), assets / "sam3", assets)
+        self.assertEqual(record["status"], "segmented", record)
+        self.assertFalse((self.out / "head_photo.png").exists())
+        head = np.asarray(Image.open(self.out / "hair_head.png")).astype(float)
+        self.assertEqual(head.shape, (job.HEAD_SIZE, job.HEAD_SIZE, 4))
+        left, top, side = record["box"]
+        body = Image.open(self.out / "body_image.png")
+        small = np.asarray(job._enlarge(body, left, top, side)).astype(float)
+        inside = (small[..., 3] > 250) & (head[..., 3] > 250)
+        self.assertGreater(inside.mean(), .4)
+        near = lambda dx: np.abs(np.roll(head, dx, 1) - small)[..., 1][inside].mean()
+        self.assertLess(near(0), min(near(-6), near(6)) * .6)      # the pattern is in the same place
+
     def test_opaque_photo_uses_rmbg_without_sam3(self):
         path = self.photo((150, 50, 250, 650), alpha=False)
         cut = lambda rgb, *a, **k: Image.fromarray(np.where(np.asarray(rgb)[..., 0] > 150, 255, 0).astype(np.uint8))

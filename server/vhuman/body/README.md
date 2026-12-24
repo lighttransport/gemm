@@ -147,12 +147,13 @@ garment's colour.
 ### Hair (`--hair`)
 
 With `--body-model gnm` the avatar gets its scalp hair from the photo (`--hair none` switches it off). SAM 3 marks the
-hair in an enlarged crop of the head, and `hair_shell.py` takes its shape from the whole-body Pixal3D mesh, so no extra
-Pixal3D run is needed. The mesh is laid onto the fitted head by matching the bare part of the face, and the hair is
-stored as a height above the scalp on a map around the crown. The shell is therefore closed, starts at the skin and
+hair in a crop of the head that is enlarged from the original photo (`hair_head.png`), and `hair_shell.py` takes its shape
+from the whole-body Pixal3D mesh. That mesh is seen through Pixal3D's own camera and laid onto the bare part of the fitted
+face; the shell's outline then follows the photo. A separate Pixal3D run on the head crop was tried on three portraits: it
+matched the photo no better and took minutes, so it is not used. The hair is stored as a height above the scalp on a map around the crown. The shell is therefore closed, starts at the skin and
 leaves the ears free. It follows the head and neck joints only.
 
-Where the photo shows the head it decides the hairline and the colour. Elsewhere the hairline is a usual one around the
+Where the photo shows the head it decides the hairline, read on the scalp, and the colour. Elsewhere the hairline is a usual one around the
 ears and the nape, and the texture is a strand pattern in the colour of the visible hair; the back is a guess. The hair
 is one mesh with cut-out transparency (`alphaMode` MASK).
 

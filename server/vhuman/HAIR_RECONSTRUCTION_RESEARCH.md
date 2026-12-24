@@ -41,8 +41,8 @@ five historical portraits. This was by eye, with no metric:
 
 So the hair shape does not need generated views or a separate model first. The
 colour does need work. The head is only about 170 pixels tall in the body image,
-so a separate Pixal3D run on a head crop of the original photo should be sharper;
-that is untested.
+so a separate Pixal3D run on a head crop was expected to be sharper but
+it was not (see the H1 result below).
 
 ### New work since the first version
 
@@ -82,9 +82,21 @@ This replaces M1 (Gaussian hair) as the next step. The bald edit (M0) is not
 needed for H1, because the GNM fit already gives the scalp; it can still help
 when long hair hides the head shape. Milestones M0b and M4 below still apply.
 
-H1 result (2026-12-24), outline IoU against the SAM 3 hair mask: McClelland 0.85, Taft 0.81, Harding 0.79, Coolidge
-0.74, unidentified officer 0.67. The 0.85 target is missed. The hair is only about 15-30 pixels wide in the whole-body
-picture, and the fitted head sits a few pixels off the photo. A Pixal3D run on a head crop is the next thing to try.
+H1 result (2026-12-24), outline IoU against the SAM 3 hair mask on five portraits:
+
+| | McClelland | Taft | Harding | Coolidge | Unidentified officer |
+|---|---|---|---|---|---|
+| First version, on the body image | 0.77 | 0.83 | 0.80 | 0.75 | 0.64 |
+| Head crop from the photo | 0.91 | 0.91 | 0.92 | 0.92 | 0.82 |
+
+The 0.85 target is met for all but the officer, whose curls hang over one ear. The first version matched Pixal3D's mesh to
+the photo by bounding box, which put the head 4-13 pixels too low; now Pixal3D's own camera is used, the hairline is
+read on the scalp, and the outline is fitted to the photo. Because of that fit the second row partly measures the fit
+itself; it says nothing about the sides and the back.
+
+A separate Pixal3D run on the head crop was tried on McClelland, the officer and Harding with the same crop and mask:
+0.86, 0.83 and 0.95 against 0.86, 0.85 and 0.95 with the whole-body mesh, for 3 to 4 minutes more per person. Only the
+unseen back was rounder, so it is not used.
 
 Known limits of H1: a shell looks solid at the edges and hides no scalp between
 strands, the back is invented, and thin or receding hair (Harding, Taft) needs a

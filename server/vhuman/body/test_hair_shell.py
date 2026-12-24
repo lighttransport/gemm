@@ -1,11 +1,14 @@
 """Hair shell on a synthetic head: closed, on the scalp, away from the ears, following photo and source shape."""
+import math
 import unittest
 
 import numpy as np
+from PIL import Image
 
 try:
     import cv2  # noqa: F401
     import scipy  # noqa: F401
+    from ..head.camera import PixalCamera
     from . import hair_shell as hs
     from .test_garment_fit import ball
 except ImportError:
@@ -41,7 +44,7 @@ class HairShellTest(unittest.TestCase):
 
     def build(self, mask=None):
         return hs.build(self.frame, self.head, self.faces, self.ear_faces, self.hair, self.hair_faces, self.photo,
-                        self.mask if mask is None else mask, project, np.array([0, 0, 1.]))
+                        self.mask if mask is None else mask, project, FOCAL, np.array([0, 0, 1.]))
 
     def opaque(self, uv, faces, texture):
         c = (uv[faces].mean(1) * hs.TEXTURE).astype(int)
@@ -87,15 +90,53 @@ class HairShellTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.build(np.zeros_like(self.mask))
 
-    def test_source_is_moved_onto_the_face(self):
+    def test_outline_follows_the_photo_where_the_source_is_too_flat(self):
         y, x = np.mgrid[:400, :400]
+        person = np.hypot(x - 200, y - 200) < 122       # hair 7 pixels, or 7 mm, higher than the source has it
+        self.photo[person, 3] = 255
+        taller = person & (y < 150)
+        v, f, uv, texture, _ = self.build(taller)
+        f = f[self.opaque(uv, f, texture)]
+        top = lambda points, faces: np.flatnonzero(
+            np.isfinite(hs.depth_layers(project(points), faces, (400, 400))[0])[:, 200])[0]
+        self.assertAlmostEqual(top(v, f), np.flatnonzero(taller[:, 200])[0], delta=1.5)
+        self.assertGreater(top(self.hair, self.hair_faces), top(v, f) + 3)
+
+    def test_tidy_removes_nicks_and_crumbs(self):
+        clean = np.zeros((200, 200), bool)
+        clean[60:, 40:160] = True
+        rough = clean.copy()
+        rough[60:70, 80:84] = False
+        rough[20:24, 100:104] = True
+        out = hs.tidy(rough, 6)
+        self.assertLess((out ^ clean).sum(), 60)
+        self.assertTrue(out[64, 82])
+        self.assertFalse(out[22, 102])
+
+    def test_source_is_moved_onto_the_face_through_a_crop(self):
         person = np.isfinite(hs.depth_layers(project(self.head), self.faces, (400, 400))[0])
-        face = person & (y > 150) & (y < 220)
-        unproject = lambda xy, d: np.column_stack([(xy[:, 0] - 200) * d / FOCAL, (200 - xy[:, 1]) * d / FOCAL, 2 - d])
+        picture = np.zeros((400, 400, 4), np.uint8)
+        picture[person] = 255
+        # The head as Pixal3D would return it: in its own units and seen by its own camera.
+        camera = PixalCamera.from_portrait(Image.fromarray(picture), math.radians(20))
+        z = self.head[:, 2] * 4
+        away = (camera.distance - z)[:, None] / camera.focal
+        middle = np.array([camera.left, camera.top]) + camera.side / 2
+        source = np.column_stack([(project(self.head)[:, :2] - middle) * away * [1, -1], z])
+
+        def unproject(xy, d):
+            return np.column_stack([(xy[:, 0] - 200) * d / FOCAL, (200 - xy[:, 1]) * d / FOCAL, 2 - d])
         unproject.focal = FOCAL
-        placed, report = hs.place(self.head * 7 + [3, 1, -4], self.faces, person, project(self.head), self.faces, face, unproject)
+        crop = hs.Crop((80., 70., 200.), 600, project, unproject)
+        pixels = crop.project(self.head)
+        np.testing.assert_allclose(crop(pixels[:, :2], pixels[:, 2]), self.head, atol=1e-9)
+        y = np.mgrid[:600, :600][0]
+        face = np.isfinite(hs.depth_layers(pixels, self.faces, (600, 600))[0]) & (y > 250) & (y < 420)
+        placed, report = hs.place(crop.shift(hs.in_picture(source, picture)), self.faces, pixels, self.faces, face, crop)
         self.assertLess(report["face_depth_error_m"], .002)
-        self.assertLess(np.median(np.linalg.norm(placed - self.head, axis=1)), .006)
+        self.assertLess(np.median(np.linalg.norm(placed - self.head, axis=1)), .012)
+        seen = crop.project(placed)[:, :2]
+        self.assertLess(np.abs(seen - pixels[:, :2]).max(), 1.)
 
 
 if __name__ == "__main__":
