@@ -541,10 +541,10 @@ def _merge(parts, ed) -> list[dict]:
     that carries face shapes has to be in the same mesh. glTF then wants the same list of
     targets on each of its primitives; missing ones are empty.
     """
-    face = [p for p in parts if not p["mesh"]["name"].startswith(("body", "garment"))]
-    body = [p for p in parts if p["mesh"]["name"].startswith(("body", "garment"))]
+    face = [p for p in parts if not p["mesh"]["name"].startswith(("body", "garment", "hair"))]
+    body = [p for p in parts if p["mesh"]["name"].startswith(("body", "garment", "hair"))]
     if any(p["shapes"] for p in body):
-        raise ValueError("body and garment meshes must not have morph targets")
+        raise ValueError("body, garment and hair meshes must not have morph targets")
     names = list(dict.fromkeys(n for p in face for n in p["shapes"]))
     for p in face:
         prim, have = p["prim"], dict(zip(p["shapes"], p["prim"].get("targets", [])))

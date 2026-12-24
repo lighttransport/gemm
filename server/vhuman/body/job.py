@@ -27,7 +27,7 @@ CLIP_BPE = MODELS_ROOT / "clip-bpe"
 DEFAULT_RIG_PYTHON = environment_path(ROOT / "tmp/vhuman-rig-venv") / "bin/python"
 FILES = ("body_image.png", "body_image_raw.png", "body_mhr.glb", "body_mhr.glb.json",
          "pixal3d_full.glb", "body_basecolor.png", "avatar.glb", "avatar.usda", "avatar_usd.zip",
-         "avatar.json", "body_report.json", "garments.json", "deformer.lrm",
+         "avatar.json", "body_report.json", "garments.json", "hair.json", "hair_mask.png", "deformer.lrm",
          "avatar_metahuman.glb", "metahuman_map.json",
          "wm_smile.png", "wm_brow_up.png", "wm_brow_down.png", "wm_mouth.png")
 PROMPT = ("Full-length photorealistic studio photograph of the same person's facial identity as the reference "
@@ -423,6 +423,47 @@ def _garments(out: Path, names: list[str], mock: bool, cancel, progress,
     return entries
 
 
+def _hair(out: Path, cancel, sam3_model: Path, clip_bpe: Path) -> dict:
+    """Mask of the scalp hair in the body image; hair_shell.py takes its shape from the Pixal3D body."""
+    record = {"status": "none"}
+    crop, npy = out / "hair_head.png", out / "hair_masks.npy"
+    try:
+        missing = _sam3_missing(sam3_model, clip_bpe)
+        if missing:
+            raise ValueError("optional SAM 3 assets missing: " + ", ".join(missing))
+        with Image.open(out / "body_image.png") as opened:
+            source = opened.convert("RGBA")
+        alpha = np.asarray(source)[..., 3] > 127
+        rows = np.flatnonzero(alpha.any(1))
+        side = int(.19 * (rows[-1] - rows[0]))
+        middle = int(np.flatnonzero(alpha[rows[0]:rows[0] + side // 2].any(0)).mean())
+        left, top = middle - side // 2, int(rows[0]) - 12
+        plain = Image.new("RGBA", source.size, (128, 128, 128, 255))
+        plain.alpha_composite(source)
+        # The head is small in a whole-body picture, and SAM 3 works on a fixed grid.
+        plain.convert("RGB").crop((left, top, left + side, top + side)).resize((side * 4, side * 4), Image.LANCZOS).save(crop)
+        masks = _sam3_masks(crop, "hair", npy, cancel, sam3_model, clip_bpe, gpu.gpu_status() is not None)
+        if not len(masks):
+            raise ValueError("no hair found in the body image")
+        small = Image.fromarray((masks.any(0) * 255).astype(np.uint8)).resize((side, side), Image.BOX)
+        mask = Image.new("L", source.size)
+        mask.paste(small, (left, top))
+        mask = (np.asarray(mask) > 127) & alpha
+        if mask.sum() < 200:
+            raise ValueError("hair mask is too small")
+        Image.fromarray((mask * 255).astype(np.uint8)).save(out / "hair_mask.png")
+        record = {"status": "segmented", "mask": "hair_mask.png", "pixels": int(mask.sum())}
+    except gpu.Cancelled:
+        raise
+    except (OSError, RuntimeError, ValueError, IndexError) as exc:
+        record["reason"] = str(exc)
+    finally:
+        crop.unlink(missing_ok=True)
+        npy.unlink(missing_ok=True)
+    (out / "hair.json").write_text(json.dumps(record, indent=1))
+    return record
+
+
 def body_job(service, request: dict, progress, cancel, *, python=None, rig_python=None,
              model_dir=MODEL_DIR, sam3_model=SAM3_MODEL, clip_bpe=CLIP_BPE, mock=False,
              body_image=None) -> dict:
@@ -462,6 +503,9 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
     if body_model == "gnm" and not mock:
         from . import gnm_backend
         gnm_backend.python()
+    hair = request.get("hair") or "auto"
+    if hair not in ("auto", "none"):
+        raise ValueError("hair must be auto or none")
     posture = request.get("posture")
     if posture not in (None, "auto", "upright", "estimated"):
         raise ValueError("posture must be auto, upright or estimated")
@@ -504,6 +548,9 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
         except (RuntimeError, OSError, ValueError) as exc:
             pixal = {"status": "fallback_photo", "reason": str(exc)}
         garment_report = _garments(out, names, mock, cancel, progress, sam3_model, clip_bpe)
+        if hair == "auto" and body_model == "gnm" and not mock:
+            progress(.75, "segmenting hair")
+            _hair(out, cancel, sam3_model, clip_bpe)
         progress(.77, f"assembling {body_models.get(body_model).label} body and facial rig")
         res = {"preview": 1024, "standard": 2048, "high": 4096}[quality]
         cmd = [str(rig_python), "-m", "server.vhuman.body.assemble", str(head),

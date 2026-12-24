@@ -425,6 +425,79 @@ def _face_rig(face_dir: Path, alignment: np.ndarray, body_head_bind: np.ndarray,
     return definition, joints
 
 
+def _hair(out: Path, link, vertices, faces, face_parts, image, meta, to_photo, rigid):
+    """(part, material, report) of the scalp hair; see hair_shell.py. ``to_photo`` takes the head to the photographed pose.
+
+    ``rigid`` marks the joints that hair may follow; the jaw and the lids are not among them."""
+    from . import hair_shell as hs
+    from .garments import _Unproject, _source_parts
+    entry = out / "hair.json"
+    if not entry.is_file():
+        return None, None, {"status": "none", "reason": "not requested"}
+    record = json.loads(entry.read_text())
+    if record["status"] != "segmented":
+        return None, None, record
+    try:
+        if link is None:
+            raise ValueError("hair needs a face rig with the GNM Head topology")
+        if not (out / "pixal3d_full.glb").is_file():
+            raise ValueError("hair needs the Pixal3D body mesh")
+        from scipy.ndimage import binary_dilation
+        from scipy.spatial import cKDTree
+        seam = link[0]
+        hair = np.asarray(Image.open(out / record["mask"]).convert("L")) > 127
+        person = image[..., 3] > 127
+        turn, shift = to_photo[:3, :3], to_photo[:3, 3]
+        head = vertices @ turn.T + shift
+        skin = np.zeros(len(vertices), bool)
+        skin[seam.body_ids] = True
+        head_faces = faces[seam.removed & skin[faces].all(1)]
+        ear = seam.gnm.group("ears") & skin
+        middle = np.median(head[ear, 0])
+        eyes = np.stack([p.positions.mean(0) for p in face_parts if p.name.endswith("_iris")]).mean(0) @ turn.T + shift
+        frame = hs.Frame.from_landmarks(head[ear & (head[:, 0] > middle)].mean(0),
+                                        head[ear & (head[:, 0] <= middle)].mean(0), eyes)
+        project = lambda p: _project(p, meta)
+        if hs.too_long(hair, project, frame):
+            raise ValueError("long hair is not supported yet")
+        pixels = project(head)
+        # Bare skin from the hairline to just below the eyes; beards would mislead the depth.
+        low = project((eyes - frame.level[1] * .035)[None])[0, 1]
+        face = np.isfinite(hs.depth_layers(pixels, head_faces, person.shape)[0]) & person & ~binary_dilation(hair, iterations=2)
+        face[int(low):] = False
+        source = list(_source_parts(out / "pixal3d_full.glb"))
+        starts = np.cumsum([0] + [len(p[0]) for p in source])
+        mesh = np.concatenate([p[3] + o for p, o in zip(source, starts)])
+        placed, report = hs.place(np.concatenate([p[0] for p in source]), mesh, person, pixels, head_faces, face,
+                                  _Unproject(meta))
+        mesh = mesh[(np.linalg.norm(placed - frame.centre, axis=1) < .24)[mesh].all(1)]
+        towards = -np.asarray(meta["cam_t"], np.float64) * FLIP_CAMERA - frame.centre
+        positions, tris, uv, texture, more = hs.build(frame, head, head_faces, ear[head_faces].any(1), placed, mesh, image,
+                                                      hair, project, towards / np.linalg.norm(towards))
+        report.update(more)
+        report["outline_iou"] = round(hs.outline_iou(positions, tris, uv, texture, head, head_faces, hair, project), 3)
+        if report["outline_iou"] < hs.MIN_OUTLINE_IOU:
+            raise ValueError(f"hair does not match its outline (overlap {report['outline_iou']:.2f})")
+    except (OSError, ValueError, IndexError) as exc:
+        return None, None, record | {"status": "none", "reason": str(exc)}
+    positions = (positions - shift) @ np.linalg.inv(turn).T
+    scalp = next(p for p in face_parts if p.name == "head_skin")
+    near = cKDTree(scalp.positions).query(positions, workers=-1)[1]
+    joints, weights = scalp.joints[near].copy(), scalp.weights[near] * rigid[scalp.joints[near]]
+    total = weights.sum(1, keepdims=True)
+    joints[weights == 0] = 0
+    weights = weights / np.maximum(total, 1e-6)
+    if (total < .2).any():
+        lost = total[:, 0] < .2
+        joints[lost], weights[lost] = [np.flatnonzero(rigid)[-1], 0, 0, 0], [1, 0, 0, 0]
+    part = ExportPart("hair", "hair", positions.astype(np.float32), vertex_normals(positions, tris).astype(np.float32),
+                      uv.astype(np.float32), None, tris.astype(np.int32), joints, weights.astype(np.float32))
+    material = {"gltf": {"name": "hair", "doubleSided": True, "alphaMode": "MASK", "alphaCutoff": .5,
+                         "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0.,
+                                                  "roughnessFactor": .6}}, "images": {0: png_bytes(texture)}}
+    return part, material, record | report | {"status": "accepted", "vertices": len(positions)}
+
+
 def _gnm_link(face_dir: Path, vertices: np.ndarray):
     """(HeadLink, alignment, mean error, placed head_skin positions) for a GNM Head topology face rig."""
     from .gnm_body import GNMBody
@@ -567,6 +640,14 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
                                    [j["name"] for j in face_joints], head_index))
     materials = {"body": _png_material(tex, "body")} | face_mats
     parts = [body_part] + face_parts
+    hair_part, hair_mat, hair_report = _hair(out, link, vertices, faces, face_parts, rgba, meta,
+                                             _state_matrix(state_batch[0, head_index].astype(np.float64), bm.unit_to_m)
+                                             @ np.linalg.inv(bind[head_index]),
+                                             np.array([True] * len(body_joints)
+                                                      + [j["name"] in ("root", "neck", "head") for j in face_joints]))
+    if hair_part is not None:
+        parts.append(hair_part)
+        materials["hair"] = hair_mat
     if posture_report["applied"]:
         from .posture import repose
         before = np.stack([_state_matrix(s, bm.unit_to_m) for s in state_batch[0].astype(np.float64)])
@@ -601,7 +682,7 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
               "mhr_parity_mean_m": round(parity_mean, 6) if parity_mean is not None else None,
               "posture": posture_report,
               "pixal3d": pixal_report,
-              "texture": bake_report, "garments": garment_report, "glb": gltf_stats, "usd": usd_stats,
+              "texture": bake_report, "garments": garment_report, "hair": hair_report, "glb": gltf_stats, "usd": usd_stats,
               "seconds": round(time.perf_counter() - start, 2),
               "limitations": [f"{bm.label} pose correctives are baked at the generated bind pose",
                               "A single source view does not determine unseen garment geometry"]

@@ -1,0 +1,280 @@
+"""Scalp hair as a closed shell over the fitted head, shaped by Pixal3D's whole-body mesh.
+
+Pixal3D models the hair of a photographed person well, but its head is not the fitted head. So the hair is measured
+as a height above the fitted scalp. Heights live on a flat map around the crown: a pixel is a direction from the middle
+of the head, its distance from the map's centre is the angle to the crown. The map is also the texture.
+
+Where the photo shows the head, its hair mask decides what is hair; behind that, a usual hairline around the ears and
+the nape does. Hair longer than the nape does not fit this form and is refused.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from .garment_fit import _blur, _fill, _large, depth_layers
+
+SIZE = 224          # map pixels, about 2 mm on the scalp
+REACH = 2.25        # angle from the crown at the map's edge
+TEXTURE = 1024
+MIN_HEIGHT, MAX_HEIGHT = .0012, .07
+MIN_OUTLINE_IOU = .6
+MAX_LENGTH = .06     # how far below the ears photographed hair may reach, in metres
+
+
+@dataclass
+class Frame:
+    """Head axes: rows are right (+x of the person's picture), up and forward through the crown map."""
+    centre: np.ndarray
+    axes: np.ndarray       # rows: right, crown-forward, crown
+    level: np.ndarray      # rows: right, up, forward, level with ears and eyes
+    ears: np.ndarray       # point between the ears
+
+    @classmethod
+    def from_landmarks(cls, ear_a, ear_b, eyes, tilt=.30):
+        """``ear_a`` has the larger x. The crown lies ``tilt`` radians behind the top of the head."""
+        unit = lambda v: v / np.linalg.norm(v)
+        ears = (ear_a + ear_b) / 2
+        right = unit(ear_a - ear_b)
+        forward = eyes - ears
+        forward = unit(forward - right * (forward @ right))
+        up = np.cross(forward, right)
+        up *= np.sign(up[1])
+        crown = np.cos(tilt) * up - np.sin(tilt) * forward
+        ahead = np.cos(tilt) * forward + np.sin(tilt) * up
+        half = np.linalg.norm(ear_a - ear_b) / 2
+        return cls(ears + up * .45 * half, np.stack([right, ahead, crown]), np.stack([right, up, forward]), ears)
+
+    def flatten(self, points):
+        """Points -> map x, map y (pixels), distance from the centre. The face is at the bottom of the map."""
+        q = (points - self.centre) @ self.axes.T
+        r = np.linalg.norm(q, axis=1)
+        angle = np.arccos(np.clip(q[:, 2] / np.maximum(r, 1e-9), -1, 1))
+        flat = np.maximum(np.hypot(q[:, 0], q[:, 1]), 1e-9)
+        s = angle / REACH * (SIZE - 1) / 2
+        return np.column_stack([q[:, 0] / flat * s + (SIZE - 1) / 2, q[:, 1] / flat * s + (SIZE - 1) / 2, r])
+
+    def directions(self, xy):
+        d = (xy - (SIZE - 1) / 2) / ((SIZE - 1) / 2) * REACH
+        angle = np.linalg.norm(d, axis=-1)
+        flat = np.sin(angle) / np.maximum(angle, 1e-9)
+        return np.stack([d[..., 0] * flat, d[..., 1] * flat, np.cos(angle)], -1) @ self.axes
+
+
+def heights(frame: Frame, points, faces):
+    """Distance of the outermost surface from the centre for every map pixel; NaN where there is none."""
+    flat = frame.flatten(points)
+    tri = flat[faces]
+    span = np.maximum(np.ptp(tri[:, :, 0], axis=1), np.ptp(tri[:, :, 1], axis=1))
+    faces = faces[(span < SIZE / 8) & (np.hypot(*(tri[:, :, :2].mean(1) - (SIZE - 1) / 2).T) < SIZE * .72)]
+    flat[:, 2] *= -1
+    return -depth_layers(flat, faces, (SIZE, SIZE))[0]
+
+
+def place(points, faces, mask, head_points, head_faces, face_mask, unproject):
+    """Pixal3D's whole body in the camera of the photo, its depth matched to the front of the fitted head.
+
+    ``mask`` is the person and ``face_mask`` the bare skin of the head in the photo; ``head_points`` are pixel x, y, depth."""
+    ys, xs = np.nonzero(mask)
+    lo, hi = points.min(0), points.max(0)
+    flat = points * [1, -1, -1]
+    start = flat.min(0)
+    per_axis = np.array([np.ptp(xs), np.ptp(ys)]) / np.maximum(hi - lo, 1e-9)[:2]
+    if per_axis.max() > 1.2 * per_axis.min():
+        raise ValueError("the reconstructed body does not have the photo's proportions")
+    xy = (flat[:, :2] - start[:2]) * per_axis + [xs.min(), ys.min()]
+    own = np.column_stack([xy, flat[:, 2] * per_axis.mean()])
+    box = np.flatnonzero(face_mask.any(1))
+    near = faces[(own[faces][:, :, 1] < box[-1] + 5).all(1)]
+    theirs = depth_layers(own, near, mask.shape)[0]
+    ours = depth_layers(head_points, head_faces, mask.shape)[0]
+    use = face_mask & np.isfinite(theirs) & np.isfinite(ours)
+    if use.sum() < 150:
+        raise ValueError("the face is too small in the photo to place the hair")
+    metres = float(np.median(ours[use])) / unproject.focal
+    y, x = np.nonzero(use)
+    rest = ours[use] - theirs[use] * metres
+    # Pixal3D leans whole figures a little: allow a tilt, fitted without the outliers around nose and beard.
+    A = np.column_stack([np.ones(len(y)), y - y.mean(), x - x.mean()])
+    keep = np.ones(len(y), bool)
+    for _ in range(4):
+        c = np.linalg.lstsq(A[keep], rest[keep], rcond=None)[0]
+        error = np.abs(A @ c - rest)
+        keep = error <= max(2 * np.median(error), 1e-4)
+    c[1:] = np.clip(c[1:], -.35 * metres, .35 * metres)
+    depth = own[:, 2] * metres + c[0] + c[1] * (xy[:, 1] - y.mean()) + c[2] * (xy[:, 0] - x.mean())
+    return unproject(xy, depth), {"face_depth_error_m": round(float(np.median(error[keep])), 4)}
+
+
+def usual_hair(level):
+    """1 where people have scalp hair, 0 elsewhere, with soft edges; ``level`` is right, up, forward from the ears."""
+    _, up, ahead = np.moveaxis(level, -1, 0)
+    soft = lambda v, w=.006: np.clip(.5 + v / w, 0, 1)
+    # Generous above the temples: the photo shows the real hairline there.
+    temple = np.interp(up, [-.05, .0, .02, .04, .07], [-.030, -.022, .012, .050, .090])
+    return soft(temple - ahead) * soft(up + .028)
+
+
+def streaks(size, seed=0):
+    """Zero-mean strand pattern running away from the map's centre, standard deviation 1."""
+    from scipy.ndimage import gaussian_filter1d, map_coordinates
+    rng = np.random.default_rng(seed)
+    around, along = 1400, 256
+    total = np.zeros((size, size))
+    yy, xx = np.mgrid[:size, :size] - (size - 1) / 2
+    rho = np.hypot(xx, yy) / (size / 2)
+    phi = np.arctan2(yy, xx) / (2 * np.pi) + .5 + .05 * rho + .012 * np.sin(9 * rho + 2)
+    for scale, weight in ((1.2, .7), (3, .5), (9, .25)):
+        noise = gaussian_filter1d(rng.standard_normal((along, around)), scale, axis=1, mode="wrap")
+        noise = gaussian_filter1d(noise, 14, axis=0)
+        noise /= noise.std()
+        total += weight * map_coordinates(noise, [rho * (along - 1) / 1.5, phi % 1 * around], order=1, mode="wrap")
+    return total / total.std()
+
+
+def _bilinear(image, xy):
+    from scipy.ndimage import map_coordinates
+    image = np.asarray(image, np.float64)
+    planes = image[..., None] if image.ndim == 2 else image
+    out = np.stack([map_coordinates(planes[..., c], [xy[..., 1], xy[..., 0]], order=1, mode="nearest")
+                    for c in range(planes.shape[2])], -1)
+    return out[..., 0] if image.ndim == 2 else out
+
+
+def too_long(hair_mask, project, frame: Frame):
+    """True when the photographed hair hangs well below the ears, which a shell on the scalp cannot show."""
+    limit = project((frame.ears - frame.level[1] * MAX_LENGTH)[None])[0, 1]
+    return hair_mask[max(int(limit), 0):].sum() > .03 * hair_mask.sum()
+
+
+def build(frame: Frame, head, head_faces, ear_faces, source, source_faces, photo, hair_mask, project, towards):
+    """(positions, faces, uv, RGBA texture, report).
+
+    ``head`` and ``source`` (Pixal3D, already placed) share one space. ``project`` maps it to photo pixels and depth;
+    ``towards`` is the direction to the camera. ``ear_faces`` marks the head faces that belong to the ears."""
+    from scipy.ndimage import binary_closing, binary_dilation, distance_transform_edt, gaussian_filter, grey_closing, zoom
+    # Shoulders and collars lie in the same directions as the nape.
+    above = lambda points, f: f[(((points - frame.ears) @ frame.level[1])[f] > -.075).all(1)]
+    head_faces, ear_faces = (above(head, f) for f in (head_faces[~ear_faces], head_faces[ear_faces]))
+    source_faces = above(source, source_faces)
+    metres = float(np.median(np.linalg.norm(head[head_faces[:, 0]] - frame.centre, axis=1))) * 2 * REACH / SIZE
+    grid = np.stack(np.meshgrid(np.arange(SIZE), np.arange(SIZE)), -1).astype(np.float64)
+    ray = frame.directions(grid)
+    inside = np.hypot(*(np.moveaxis(grid, -1, 0) - (SIZE - 1) / 2)) < (SIZE - 1) / 2
+    skin = _fill(heights(frame, head, head_faces))
+    ears = np.isfinite(heights(frame, head, ear_faces))
+    theirs = heights(frame, source, source_faces)
+    known = np.isfinite(theirs) & inside
+    height = np.where(known, np.clip(theirs - skin, MIN_HEIGHT, MAX_HEIGHT), MIN_HEIGHT)
+    # Pixal3D digs a valley between a raised front and the crown.
+    height = np.maximum(height, grey_closing(height, size=max(int(.04 / metres), 1)) - .002)
+    height = _blur(height, known, .003 / metres)
+    # Short hair ends flat on the neck, whatever a high collar does there.
+    _, up, ahead = np.moveaxis((frame.centre + ray * skin[..., None] - frame.ears) @ frame.level.T, -1, 0)
+    flat = np.interp(up, [-.03, .0, .03, .06, .08], [.002, .006, .014, .028, MAX_HEIGHT])
+    height = np.minimum(height, flat + (MAX_HEIGHT - flat) * np.clip((ahead + .03) / .03, 0, 1))  # curls beside the ears stay
+    height = gaussian_filter(height, .004 / metres)
+
+    def surface(h):
+        return frame.centre + ray * (skin + h)[..., None]
+    outer = surface(height)
+    du, dv = np.gradient(outer, axis=1), np.gradient(outer, axis=0)
+    normal = np.cross(du, dv)
+    normal /= np.maximum(np.linalg.norm(normal, axis=-1, keepdims=True), 1e-12)
+    normal *= np.sign((normal * ray).sum(-1, keepdims=True))
+    pixels = project(outer.reshape(-1, 3)).reshape(SIZE, SIZE, 3)
+    facing = normal @ towards
+    seen = np.clip((facing - .10) / .25, 0, 1)
+    # Just outside the person the nearest part of the person decides.
+    nearest = distance_transform_edt(photo[..., 3] <= 127, return_distances=False, return_indices=True)
+    in_photo = _bilinear(hair_mask[tuple(nearest)], pixels[..., :2])
+    level = (outer - frame.ears) @ frame.level.T
+    ears = binary_dilation(ears, iterations=max(int(.003 / metres), 1))
+    prior = usual_hair(level) * ~ears
+    share = np.where(inside, in_photo * seen + prior * (1 - seen), 0)
+    # The two halves may miss each other by a few millimetres at the edge of the photographed side.
+    reach = max(int(.010 / metres), 1)
+    disc = np.hypot(*np.mgrid[-reach:reach + 1, -reach:reach + 1]) <= reach
+    joined = binary_closing(share > .5, disc) & ~ears & (seen < .9) & inside
+    share = gaussian_filter(np.maximum(share, joined), .002 / metres)
+    region = _large(share > .5, .05)
+    if region.sum() * metres ** 2 < .004:
+        raise ValueError("too little hair to build a shell")
+    # A tapered rim lies on the skin, so that no gap shows below it.
+    rim = np.clip(distance_transform_edt(region) * metres / .009, 0, 1)
+    height = MIN_HEIGHT * .6 + (height - MIN_HEIGHT * .6) * np.sqrt(1 - (1 - rim) ** 2)
+    outer = surface(height)
+
+    wide = binary_dilation(region, iterations=2)
+    index = np.full((SIZE, SIZE), -1)
+    corner = np.stack([wide[:-1, :-1], wide[:-1, 1:], wide[1:, 1:], wide[1:, :-1]]).all(0)
+    y, x = np.nonzero(corner)
+    used = np.zeros_like(wide)
+    for dy, dx in ((0, 0), (0, 1), (1, 1), (1, 0)):
+        used[y + dy, x + dx] = True
+    index[used] = np.arange(used.sum())
+    a, b, c, d = index[y, x], index[y, x + 1], index[y + 1, x + 1], index[y + 1, x]
+    faces = np.concatenate([np.column_stack([a, b, c]), np.column_stack([a, c, d])])
+    positions = outer[used].astype(np.float64)
+    tri = positions[faces]
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    if ((tri.mean(1) - frame.centre) * n).sum() < 0:
+        faces = faces[:, [0, 2, 1]]
+    uv = (grid[used] + .5) / SIZE
+
+    # Texture: the photo where the hair faces the camera, strands of its colour elsewhere.
+    k = TEXTURE / SIZE
+    big = lambda m: zoom(m, (k, k) + (1,) * (m.ndim - 2), order=1, grid_mode=True, mode="nearest")
+    where, look, cover = big(pixels[..., :2]), big(seen), big(share)
+    rgb = _bilinear(photo[..., :3][tuple(nearest)], where)
+    solid = distance_transform_edt(hair_mask) > 1.5
+    look = look * np.clip(_bilinear(solid.astype(np.float64), where) * 2 - 1, 0, 1)
+    look = gaussian_filter(look, 4) * (look > 0)
+    pixels_of_hair = photo[..., :3][solid].astype(np.float64)
+    if len(pixels_of_hair) < 60:
+        raise ValueError("too little hair is visible in the photo")
+    light = pixels_of_hair.mean(1)
+    middle = np.median(pixels_of_hair, 0)
+    spread = np.clip(.6 * np.std(np.log(light + 4)), .04, .16)
+    pattern = streaks(TEXTURE)
+    plain = middle * np.exp(spread * pattern)[..., None]
+    near = look > .5
+    if near.any():  # start from the brightness next to the photographed part and settle to the usual one
+        tone = _blur(np.log(rgb.mean(-1) + 4), near, 40)
+        away = np.exp(-distance_transform_edt(~near) / 90)
+        plain *= np.exp(away * (np.clip(tone - np.log(middle.mean() + 4), -.7, .7)))[..., None]
+    colour = rgb * look[..., None] + plain * (1 - look[..., None])
+    alpha = np.clip((cover - .55 + .08 * pattern) * 8 + .5, 0, 1)
+    # Faces outside the hairline must not bleed another colour into it.
+    texture = np.dstack([np.clip(colour, 0, 255), alpha * 255]).astype(np.uint8)
+    spots = region & (height > MIN_HEIGHT)
+    report = {"area_cm2": round(float(region.sum() * metres ** 2 * 1e4)), "height_mean_m": round(float(height[spots].mean()), 4),
+              "height_max_m": round(float(height[region].max()), 4), "seen_in_photo": round(float((seen[region] > .5).mean()), 2)}
+    return positions, faces, uv, texture, report
+
+
+def outline_iou(positions, faces, uv, texture, blockers, blocker_faces, hair_mask, project, zoom=4):
+    """Overlap of the shell, as far as the head does not hide it, with the hair in the photo.
+
+    Drawn ``zoom`` times larger, because the hair is only a few pixels wide in a whole-body picture."""
+    import cv2
+    ys, xs = np.nonzero(hair_mask)
+    low = np.array([xs.min(), ys.min()]) - 12
+    size = np.array([xs.max(), ys.max()]) + 13 - low
+    grid = np.stack(np.meshgrid(*(np.arange(n * zoom) for n in size)), -1) / zoom + low
+    wanted = cv2.remap(hair_mask.astype(np.float32), grid[..., 0].astype(np.float32), grid[..., 1].astype(np.float32),
+                       cv2.INTER_LINEAR) > .5
+    centre = uv[faces].mean(1)
+    n = texture.shape[0]
+    opaque = texture[np.minimum((centre[:, 1] * n).astype(int), n - 1),
+                     np.minimum((centre[:, 0] * n).astype(int), n - 1), 3] > 127
+
+    def draw(points, f):
+        p = project(points)
+        p[:, :2] = (p[:, :2] - low) * zoom
+        near = ((p[f][:, :, :2] > -50).all(-1) & (p[f][:, :, :2] < size * zoom + 50).all(-1)).any(1)
+        return depth_layers(p, f[near], wanted.shape)[0]
+    shell, head = draw(positions, faces[opaque]), draw(blockers, blocker_faces)
+    drawn = np.isfinite(shell) & ~(head < shell)
+    return float((drawn & wanted).sum() / max((drawn | wanted).sum(), 1))

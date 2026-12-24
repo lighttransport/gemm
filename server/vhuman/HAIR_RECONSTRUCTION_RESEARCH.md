@@ -23,7 +23,7 @@ are deferred.
 | `reconstruction/offline_assets.py` | Placeholder scalp hair: straight 8-point curves, 1.5-3.5 mm (short) or 12-32 mm long, rooted only where the photo shows scalp hair. Used by Cycles and, as cards, by the mobile export |
 | `reconstruction/hair_orient.py` | Done: 2D orientation maps, tested. Nothing uses them yet |
 | `agentic/hair_m0.py` | Bald-edit test. Finished for one of five subjects (mask IoU 0.99, bald PSNR 35 dB); its output folder is gone |
-| Body avatars (`body/assemble.py`) | No scalp hair at all. This is why they are bald |
+| Body avatars (`body/hair_shell.py`) | H1 is in place for short hair and the GNM body, from the existing whole-body Pixal3D mesh. Outline IoU on the five portraits: see below |
 | Gaussian hair, strand tracing, hair export for rigged avatars | Not started |
 
 ### Pixal3D already gives the shape of the hair
@@ -73,7 +73,7 @@ Start from the mesh, not from Gaussians. Each step gives a usable avatar.
 
 | Step | Work | Done when |
 |---|---|---|
-| **H1. Hair shell** | Cut the hair out of a Pixal3D mesh with a SAM 3 or face-parser hair mask, fit it to the GNM head along the camera rays (as `garment_fit.py` does), close it to the scalp, and bind it to `gnm_head`. Colour from the photo where seen, matched hair colour elsewhere | All five avatars have hair from every side; outline IoU against the photo's hair mask is at least 0.85; no scalp shows through; ears stay visible |
+| **H1. Hair shell** (done for short hair) | Measure the hair of the Pixal3D mesh as a height above the GNM scalp, inside a SAM 3 hair mask, and bind it to the head. Colour from the photo where seen, matched hair colour elsewhere | All five avatars have hair from every side; outline IoU against the photo's hair mask is at least 0.85; no scalp shows through; ears stay visible |
 | **H2. Strands** | Lift `hair_orient.py` directions onto the shell, spread them over the unseen surface and into the volume with the scalp as root, trace strands. This follows 2608.13679 with our own parts | Strands stay within the shell; orientation error against the photo is reported, and Chamfer distance against MetaHuman grooms (internal use only) |
 | **H3. Export** | Strands to USD `BasisCurves` and Unreal grooms; cards for glTF | Loads in Unreal on the MetaHuman-style rig |
 | **H4. Curls, braids, updos** | Needs a learned prior: in-house grooms, or opt-in non-commercial models | Later |
@@ -81,6 +81,10 @@ Start from the mesh, not from Gaussians. Each step gives a usable avatar.
 This replaces M1 (Gaussian hair) as the next step. The bald edit (M0) is not
 needed for H1, because the GNM fit already gives the scalp; it can still help
 when long hair hides the head shape. Milestones M0b and M4 below still apply.
+
+H1 result (2026-12-24), outline IoU against the SAM 3 hair mask: McClelland 0.85, Taft 0.81, Harding 0.79, Coolidge
+0.74, unidentified officer 0.67. The 0.85 target is missed. The hair is only about 15-30 pixels wide in the whole-body
+picture, and the fitted head sits a few pixels off the photo. A Pixal3D run on a head crop is the next thing to try.
 
 Known limits of H1: a shell looks solid at the edges and hides no scalp between
 strands, the back is invented, and thin or receding hair (Harding, Taft) needs a

@@ -143,6 +143,22 @@ Pixal3D joins sleeves to the side of a coat wherever they touch in the photo. Su
 (`faces_cut_between_limbs`), so that raising an arm does not stretch cloth. The body shows there, painted in the
 garment's colour.
 
+### Hair (`--hair`)
+
+With `--body-model gnm` the avatar gets its scalp hair from the photo (`--hair none` switches it off). SAM 3 marks the
+hair in an enlarged crop of the head, and `hair_shell.py` takes its shape from the whole-body Pixal3D mesh, so no extra
+Pixal3D run is needed. The mesh is laid onto the fitted head by matching the bare part of the face, and the hair is
+stored as a height above the scalp on a map around the crown. The shell is therefore closed, starts at the skin and
+leaves the ears free. It follows the head and neck joints only.
+
+Where the photo shows the head it decides the hairline and the colour. Elsewhere the hairline is a usual one around the
+ears and the nape, and the texture is a strand pattern in the colour of the visible hair; the back is a guess. The hair
+is one mesh with cut-out transparency (`alphaMode` MASK).
+
+`hair` in `body_report.json` gives `outline_iou` against the photo's hair mask; below 0.6 no hair is added. Limits: hair
+that reaches more than 6 cm below the ears is refused, up-dos and hats are untested, the edge looks solid from the
+side, and raised brows do not move the hairline. Beards and brows stay part of the skin texture.
+
 ### Posture (`--posture`)
 
 SAM 3D Body gives people photographed from the front a stoop: chest, neck and head pitched forward by about 15, 18

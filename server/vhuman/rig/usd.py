@@ -92,8 +92,10 @@ def _material_usd(name, spec, tex_dir: Path, rel: str, tex_prefix: str = "") -> 
     c = tex("baseColorTexture", "diffuse")
     if c:
         lines.append(f"                color3f inputs:diffuseColor.connect = {c}")
-        if g.get("alphaMode") == "BLEND":            # e.g. the eyeshell: coverage in the texture's alpha
+        if g.get("alphaMode") in ("BLEND", "MASK"):  # e.g. the eyeshell or hair: coverage in the texture's alpha
             lines.append(f"                float inputs:opacity.connect = {c.replace('outputs:rgb', 'outputs:a')}")
+            if g["alphaMode"] == "MASK":
+                lines.append(f"                float inputs:opacityThreshold = {_f(g.get('alphaCutoff', .5))}")
     else:
         bc = pbr.get("baseColorFactor", [0.8, 0.8, 0.8, 1])
         lines.append(f"                color3f inputs:diffuseColor = ({_f(bc[0])}, {_f(bc[1])}, {_f(bc[2])})")
