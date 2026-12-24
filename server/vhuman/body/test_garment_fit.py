@@ -1,5 +1,6 @@
 """Garment shaping on simple solids."""
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -12,6 +13,7 @@ except ImportError as exc:
 from . import garment_back as gb
 from . import garment_fit as gf
 from . import garment_shell as gs
+from . import garments
 from .assemble import _project
 from .garments import _Unproject
 
@@ -126,6 +128,27 @@ class GarmentBackTest(unittest.TestCase):
         patchy = np.where(self.front | (x > 200), 160., 10.)
         self.assertGreater(gb.judge(self.pixels, self.faces, patchy, self.shape)[1], gb.MAX_UNEVEN)
         self.assertLess(gb.judge(self.pixels, self.faces, np.full(len(self.faces), 90.), self.shape)[1], .1)
+
+    def test_coat_gets_a_plain_back_unless_the_checks_are_asked_for(self):
+        # A coat whose back passes every check, as Pixal3D's patchy one on a real photo did.
+        x = self.pixels[self.faces][:, :, 0].mean(1)
+        light = np.where(self.front, self.pattern(0), 90. + .1 * x)
+        mask = np.zeros(self.shape, bool)
+        mask[50:550, 120:280] = True
+        layout = {"own": self.pixels, "xy": self.pixels[:, :2], "side": (self.pixels[:, 2] > 5).astype(float),
+                  "on_body": mask, "metres": .0025, "middle": np.full(self.shape, 5.), "reach": np.full(self.shape, .1)}
+        image = np.full((*self.shape, 3), 90, np.uint8)
+        backs = {}
+        with mock.patch.object(garments, "_face_luminance", return_value=light), \
+                mock.patch.object(gb, "judge", return_value=(.11, .35)), \
+                mock.patch.object(gb, "MAX_HOLE", 1.1):
+            for plain in (False, True):
+                backs[plain] = garments._new_back(None, self.faces, None, np.ones(len(self.faces), bool), layout, mask,
+                                                  image, _Unproject(META), True, None, plain)
+        self.assertIsNone(backs[False][0])
+        self.assertEqual(backs[False][2]["back"], "pixal3d")
+        self.assertIsNotNone(backs[True][0])
+        self.assertEqual(backs[True][2]["back"], "plain cloth")
 
     def test_open_coat_is_closed_behind(self):
         on_body = np.zeros(self.shape, bool)

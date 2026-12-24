@@ -1,8 +1,8 @@
-"""Plain back panels for garments whose back Pixal3D copied from the front or left open.
+"""Plain back panels for coats, and for garments whose back Pixal3D copied from the front or left open.
 
 One picture never shows the back. Pixal3D often repeats the front there, lapels and
-buttons included, and leaves an opening behind an open coat. Such backs are replaced
-by a panel over the body's back, coloured with the garment's own cloth.
+buttons included, and leaves an opening behind an open coat. Such backs, and by default
+those of all coats and jackets, are replaced by a panel over the body's back, coloured with the garment's own cloth.
 """
 from __future__ import annotations
 
@@ -18,6 +18,11 @@ TOPS = ("coat", "jacket", "blazer", "cardigan", "hoodie", "robe", "cape", "vest"
 MAX_COPIED = .15
 MAX_UNEVEN = .45
 MAX_HOLE = .12
+
+
+def acceptable(copied, uneven, hole) -> bool:
+    """Whether Pixal3D's own back can stay."""
+    return copied < MAX_COPIED and uneven < MAX_UNEVEN and hole < MAX_HOLE
 
 
 def _visible(points, faces, values, shape, nearest):

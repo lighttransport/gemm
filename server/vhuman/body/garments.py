@@ -98,8 +98,11 @@ def _cloth_material(name, texture):
         "baseColorTexture": {"index": 0}, "metallicFactor": 0., "roughnessFactor": .9}}, "images": {0: gb.png(texture)}}
 
 
-def _new_back(source, tris, owner, keep, layout, mask, image, unproject, top: bool, shoulders=None):
-    """((positions, faces, uv, texture) or None, kept faces, report); see garment_back.py."""
+def _new_back(source, tris, owner, keep, layout, mask, image, unproject, top: bool, shoulders=None,
+              plain: bool = False):
+    """((positions, faces, uv, texture) or None, kept faces, report); see garment_back.py.
+
+    ``plain`` replaces the back whatever it looks like."""
     side = layout["side"][tris].mean(1)
     copied, uneven = gb.judge(layout["own"], tris, _face_luminance(source, owner, len(tris)), mask.shape)
     flat = np.column_stack([layout["xy"], np.zeros(len(layout["xy"]))])
@@ -111,7 +114,7 @@ def _new_back(source, tris, owner, keep, layout, mask, image, unproject, top: bo
         cover = gb.raise_collar(cover, shoulders, layout["metres"])
     hole = 1 - (cover & covered(tris[keep & (side > .5)])).sum() / max(cover.sum(), 1)
     report = {"back_copied": round(copied, 2), "back_uneven": round(uneven, 2), "back_hole": round(float(hole), 2)}
-    if copied < gb.MAX_COPIED and uneven < gb.MAX_UNEVEN and hole < gb.MAX_HOLE:
+    if not plain and gb.acceptable(copied, uneven, hole):
         return None, keep, report | {"back": "pixal3d"}
     positions, faces, xy = gb.panel(cover, layout["on_body"] | cover, layout["middle"], layout["reach"], unproject,
                                     layout["metres"])
@@ -123,10 +126,11 @@ def _new_back(source, tris, owner, keep, layout, mask, image, unproject, top: bo
 
 def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
                     joints: np.ndarray, weights: np.ndarray,
-                    image: np.ndarray, meta: dict, names=None):
+                    image: np.ndarray, meta: dict, names=None, coat_back: str = "plain"):
     """Garment parts shaped to the body; see garment_fit.py. ``image`` is the picture ``meta`` describes.
 
-    ``names`` are the joint names, which tell arms from legs. Returns parts, materials, the report and
+    ``names`` are the joint names, which tell arms from legs. ``coat_back`` "auto" keeps Pixal3D's back of a
+    coat when it passes the checks of garment_back.py. Returns parts, materials, the report and
     (body vertices under cloth, their cloth colours, pixels of cloth in the picture)."""
     from scipy.spatial import cKDTree
     manifest = out / "garments.json"
@@ -228,7 +232,8 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
                 shoulders = None if limbs is None else np.isfinite(
                     depth_layers(body, faces[(limbs.head[faces] < .5).all(1)], mask.shape)[0])
                 back, keep, back_report = _new_back(source, tris, owner, keep, layout, mask, image, unproject,
-                                                    word in gb.TOPS, shoulders)
+                                                    word in gb.TOPS, shoulders,
+                                                    coat_back == "plain" and word in OUTER)
                 fit_report.update(back_report)
             kept = np.flatnonzero(keep)
             keep[kept[~gb.main_pieces(tris[kept], group)]] = False

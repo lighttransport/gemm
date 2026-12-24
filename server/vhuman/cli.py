@@ -341,6 +341,7 @@ def cmd_body(args) -> dict:
                               "quality": args.quality, "steps": args.steps,
                               "qwen_preset": args.qwen_preset, "body_model": args.body_model,
                               "posture": args.posture, "metahuman": args.metahuman, "hair": args.hair,
+                              "coat_back": args.coat_back,
                               "garments": [x.strip() for x in args.garments.split(",") if x.strip()]},
                              _progress, threading.Event(), python=args.qwen_python,
                              rig_python=args.rig_python, model_dir=args.sam3d_body_model,
@@ -688,6 +689,9 @@ def main(argv=None) -> int:
     sp.add_argument("--body-model", choices=("mhr", "soma", "gnm"), default="mhr",
                     help="body model: mhr (default), soma (SOMA-X; needs $VHUMAN_SOMA_PYTHON with py-soma-x) "
                          "or gnm (GNM Body; needs $VHUMAN_GNM_PYTHON with torch)")
+    sp.add_argument("--coat-back", choices=("plain", "auto"), default="plain",
+                    help="plain: plain cloth on the back of coats and jackets (default); auto: keep the back Pixal3D "
+                         "made when it passes the checks")
     sp.add_argument("--hair", choices=("auto", "none"), default="auto",
                     help="scalp hair as a shell on the head, for short hair (--body-model gnm only)")
     sp.add_argument("--posture", choices=("auto", "upright", "estimated"),

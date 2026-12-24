@@ -506,6 +506,9 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
     hair = request.get("hair") or "auto"
     if hair not in ("auto", "none"):
         raise ValueError("hair must be auto or none")
+    coat_back = request.get("coat_back") or "plain"
+    if coat_back not in ("plain", "auto"):
+        raise ValueError("coat_back must be plain or auto")
     posture = request.get("posture")
     if posture not in (None, "auto", "upright", "estimated"):
         raise ValueError("posture must be auto, upright or estimated")
@@ -557,6 +560,7 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
                "--out", str(out), "--mhr-assets", str(model_dir / "safetensors"),
                "--head-assets", str(model_dir / "safetensors/sam3d_body_mhr_head.safetensors"),
                "--res", str(res), "--body-model", body_model]
+        cmd += ["--coat-back", coat_back]
         if posture:
             cmd += ["--posture", posture]
         with gpu.device_session(2048, cancel) if gpu.backend() == "cuda" else nullcontext():

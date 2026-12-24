@@ -133,8 +133,9 @@ body. `exposed` is the share of the body under the garment, seen from all sides,
 Python.
 
 A photo from the front does not show the back, and Pixal3D often repeats the front there, lapels and buttons included,
-or leaves it open. `garment_back.py` replaces such a back with plain cloth over the body's back, in the garment's own
-colour. It does so when at least 15% of the back repeats the front (`back_copied`), its brightness is very uneven
+or leaves it open. `garment_back.py` replaces the back of coats and jackets with plain cloth over the body's back, in the
+garment's own colour. `--coat-back auto` keeps Pixal3D's back when it passes the checks that all other garments get: it is
+replaced only when at least 15% of the back repeats the front (`back_copied`), its brightness is very uneven
 (`back_uneven` 0.45 or more), or at least 12% of it is missing (`back_hole`). `back` says which one was used:
 `pixal3d` or `plain cloth`. Seams, vents and folds of the real back are not guessed. Faces outside the garment's mask
 are dropped and open edges, such as collars, are smoothed.

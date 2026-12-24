@@ -526,7 +526,7 @@ def _posture(assets, params, shape, mode: str, meta: dict):
 
 def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
              head_assets: Path = DEFAULT_HEAD, res: int = 2048, *, mhr_assets: Path | None = None,
-             body_model: str = "mhr", posture: str | None = None) -> dict:
+             body_model: str = "mhr", posture: str | None = None, coat_back: str = "plain") -> dict:
     from . import model as body_models
     bm = body_models.get(body_model)
     start = time.perf_counter()
@@ -625,7 +625,7 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     # Optional garments are registered in the photographed pose, then follow the body into the bind pose.
     from .garments import import_garments
     garment_parts, garment_mats, garment_report, under = import_garments(out, photo_vertices, faces, joints4, weights4,
-                                                                         rgba, meta, list(rig["names"]))
+                                                                         rgba, meta, list(rig["names"]), coat_back=coat_back)
     clothed = None
     if under is not None:
         colors, clothed, skin_report = _clothed_colours(colors, under, photo_vertices, faces, joints4, weights4,
@@ -701,11 +701,13 @@ def main(argv=None) -> int:
     ap.add_argument("--head-assets", type=Path, default=DEFAULT_HEAD)
     ap.add_argument("--res", type=int, choices=(1024, 2048, 4096), default=2048)
     ap.add_argument("--body-model", default="mhr", help="body model backend (default mhr)")
+    ap.add_argument("--coat-back", choices=("plain", "auto"), default="plain")
     ap.add_argument("--posture", choices=("auto", "upright", "estimated"),
                     help="auto removes SAM 3D Body's stoop from standing people (default for gnm)")
     args = ap.parse_args(argv)
     print(json.dumps(assemble(args.head_dir, args.out, args.model, args.head_assets, args.res,
-                              mhr_assets=args.mhr_assets, body_model=args.body_model, posture=args.posture), default=float),
+                              mhr_assets=args.mhr_assets, body_model=args.body_model, posture=args.posture,
+                              coat_back=args.coat_back), default=float),
           flush=True)
     return 0
 
