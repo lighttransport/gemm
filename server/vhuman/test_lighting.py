@@ -102,6 +102,29 @@ class LightingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             f = envmap.save(d, image, r, report=dict(eyes=[])); np.testing.assert_allclose(cv2.imread(str(f), cv2.IMREAD_UNCHANGED)[..., ::-1], image, atol=.02*image.max()); self.assertEqual(json.loads((Path(d)/'light.json').read_text())['up'], 'y')
 
+    def test_light_stage_tells_why_there_is_none(self):
+        """The reconstruction goes on without a light: no learned skin colour, or too little bare skin."""
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from server.vhuman.agentic import photo_light
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d); r = photo_light.build(d, 'photo.png', None, d); self.assertIsNone(r['light']); self.assertIn('--skin-prior', r['reason'])
+            for f in ('learned_colour_0.png', 'learned_normals_0.npz'):
+                (d/f).touch()
+            with mock.patch.object(estimate, 'estimate', side_effect=ValueError('too little bare skin')):
+                self.assertEqual(photo_light.build(d, 'photo.png', None, d)['reason'], 'too little bare skin')
+            self.assertFalse((d/'light.hdr').exists())
+
+    def test_photo_sheet_has_both_pictures(self):
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from server.vhuman.agentic import photo_light
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d); Image.new('RGB', (64, 64), 'red').save(d/'a.png'); Image.new('RGBA', (32, 32), (0, 0, 255, 255)).save(d/'b.png'); photo_light.compare(d/'a.png', d/'b.png', d/'c.png', side=100)
+            im = Image.open(d/'c.png').convert('RGB'); self.assertEqual((im.getpixel((50, 80)), im.getpixel((158, 80))), ((255, 0, 0), (0, 0, 255)))
+
     def test_iris_is_found_beside_its_guess(self):
         image = np.full((300, 300, 3), .5); yy, xx = np.mgrid[:300, :300]; image[np.hypot(xx+.5-160, yy+.5-141) < 30] = .03; image[:125] = .3        # a lid over the top
         xy, width, jump = eyes.find_iris(image, np.array([150., 150.]), 58.); self.assertLess(np.hypot(*(xy-[160, 141])), 2); self.assertAlmostEqual(width, 60, delta=3); self.assertGreater(jump, .5)

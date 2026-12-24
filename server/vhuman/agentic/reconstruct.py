@@ -107,6 +107,7 @@ def main(argv=None):
     p.add_argument('--stage', choices=["geometry", "eyes", "skin", "sides", "scene"], default="scene")
     from ..reconstruction.render_cameras import CAMERAS
     p.add_argument('--render', choices=list(CAMERAS), action='append', default=[])
+    p.add_argument('--photo-light', action='store_true', help='also render the head from the photo\'s camera in the light estimated from the photo (needs the learned skin colour)')
     inputs = p.add_mutually_exclusive_group()
     inputs.add_argument('--ear-views', type=Path, help='manifest of real or generated side images')
     inputs.add_argument('--generate-sides', choices=['qwen2511'])
@@ -166,7 +167,7 @@ def main(argv=None):
         p.error('--ear-normals/--ear-bake require --ear-calibrated')
     if a.ear_masks and not (a.ear_calibrated or a.ear_prior):
         p.error('--ear-masks requires --ear-calibrated or --ear-prior')
-    if not 0 < a.vram_budget_gib <= 8 or ((a.render or a.ear_detail) and a.stage != 'scene'):
+    if not 0 < a.vram_budget_gib <= 8 or ((a.render or a.ear_detail or a.photo_light) and a.stage != 'scene'):
         p.error('renders require scene stage and a positive budget of at most 8 GiB')
     a.res, a.iterations = (1024, 20) if a.quality == 'preview' else (2048, 400)
     if len(a.view) > 15:
@@ -240,6 +241,10 @@ def execute(a, root, config):
         from .portrait_detail import eye_depth
         stage('placement', lambda out: eye_depth(root, out))
         stage('review', lambda out: review(root, candidate, out))
+        from . import photo_light
+        light = stage('light_v1', lambda out: photo_light.build(candidate, a.front, a.front_full, out))
+        if not light['light']:
+            print(f"No light from the photo: {light['reason']}", flush=True)
         if a.ear_detail:
             from .auricle import build
             stage('auricle', lambda out: build(root, out))
@@ -292,6 +297,9 @@ def execute(a, root, config):
                 stage(name, lambda out: render(root, out, camera, a.device, a.vram_budget_gib,
                                                a.quality == 'preview', ear_detail=a.ear_detail, fusion=fusion,
                                                albedo_gain=gain))
+        if a.photo_light and light['light']:
+            stage(f'render_photo_light_{a.device}_{a.vram_budget_gib:g}', lambda out: photo_light.render(root, root/'light_v1', a.front, out, device=a.device, preview=a.quality == 'preview', budget_gib=a.vram_budget_gib))
+        if a.render or a.photo_light:
             render_gallery(root)
 
 
@@ -308,6 +316,8 @@ def render_gallery(root):
         name = escape(folder.name)
         pages.append(f'<h2>{name}</h2><a href="{name}/report.json">Measurements</a><br>'
                      f'<img src="{name}/beauty.png" alt="{name}">')
+        if (folder/'photo_comparison.png').is_file():
+            pages.append(f'<p>Photo beside the render in its estimated light</p><img src="{name}/photo_comparison.png">')
         if report.get('eye_crops'):
             pages.append('<p>Source, render and three times absolute difference</p>')
             for side, scores in sorted(report['eye_crops'].items(),
