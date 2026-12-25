@@ -400,6 +400,29 @@ def _face_parts(face_dir: Path, alignment: np.ndarray, joints_offset: int,
     return parts, mats
 
 
+def _clean_face(face_dir: Path, materials: dict) -> dict:
+    """Take the dark patches out of the face skin's base colour in ``materials``; see face_tone.py."""
+    from .face_tone import clean
+    confidence = face_dir / "rig_confidence.png"
+    if not confidence.is_file():
+        return {"status": "none", "reason": "the face rig has no confidence map"}
+    g = GLB.load(face_dir / "rig.glb")
+    prim = next((p for m in g.doc["meshes"] if m["name"] == "head_skin" for p in m["primitives"]), None)
+    if prim is None:
+        return {"status": "none", "reason": "the face rig has no head_skin mesh"}
+    material = materials[f"face_{prim['material']}"]
+    index = material["gltf"]["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+    image = np.asarray(Image.open(io.BytesIO(material["images"][index])).convert("RGB"))
+    teeth = [p for m in g.doc["meshes"] if m["name"] == "teeth_upper" for p in m["primitives"]]
+    mouth = float(g.accessor(teeth[0]["attributes"]["POSITION"])[:, 1].mean()) if teeth else None
+    cleaned, report = clean(image, np.asarray(Image.open(confidence).convert("L")),
+                            g.accessor(prim["attributes"]["POSITION"]).astype(np.float64),
+                            g.accessor(prim["attributes"]["TEXCOORD_0"]).astype(np.float64),
+                            g.accessor(prim["indices"]).reshape(-1, 3).astype(np.int64), mouth=mouth)
+    material["images"][index] = png_bytes(cleaned)
+    return report
+
+
 def _mhr_rig(rig, state: np.ndarray, unit_to_m: float = .01):
     names = rig["names"]
     parents = rig["parents"]
@@ -677,6 +700,7 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
         face_dir, alignment, len(body_joints), vertices, neck_y,
         None if link is None else (link[0], vertices, faces, joints4, weights4,
                                    [j["name"] for j in face_joints], head_index))
+    face_report = _clean_face(face_dir, face_mats)
     materials = {"body": _png_material(tex, "body")} | face_mats
     parts = [body_part] + face_parts
     (out / "hair_strands.usda").unlink(missing_ok=True)
@@ -722,7 +746,7 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
               "mhr_parity_mean_m": round(parity_mean, 6) if parity_mean is not None else None,
               "posture": posture_report,
               "pixal3d": pixal_report,
-              "texture": bake_report, "garments": garment_report, "hair": hair_report, "glb": gltf_stats, "usd": usd_stats,
+              "texture": bake_report, "face_texture": face_report, "garments": garment_report, "hair": hair_report, "glb": gltf_stats, "usd": usd_stats,
               "seconds": round(time.perf_counter() - start, 2),
               "limitations": [f"{bm.label} pose correctives are baked at the generated bind pose",
                               "A single source view does not determine unseen garment geometry"]

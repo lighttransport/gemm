@@ -173,6 +173,13 @@ is cut away or partly hidden ends higher.
 
 Garments other than footwear get a roughness of at least 0.65, because Pixal3D sometimes makes a coat shine.
 
+### Face texture
+
+The face rig's colour comes from one portrait. While assembling, `face_tone.py` gives skin the portrait did not show the
+subject's own tone, lifts the shadowed side of the face towards the other side, and treats the neck below the chin and
+jaw as unseen, where a collar is usually painted. Only broad brightness changes, so brows, lips and beard stay. The head
+folder is not changed. The result is a guess wherever the portrait showed nothing, and a long beard is cut at the chin.
+
 ### Hair (`--hair`)
 
 With `--body-model gnm` the avatar gets its scalp hair from the photo (`--hair none` switches it off). SAM 3 marks the
