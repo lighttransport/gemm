@@ -727,6 +727,16 @@ STUDIO_WORLD=(.1,.15)
 CALIBRATED_HDRI={'e945ff5c1ddd7a3aaf05e9fb5c3bc9cb93c5518414febd44ed2c394e013f0cbd':(.8351,1.,1.4483,2.0**.6840)}
 
 
+def add_face_hair(data,objects):
+    """Brow and lash strands with their own widths. An opaque shader: their colour was read as that of an opaque surface, and a hair BSDF
+    lets so much light through sparse hairs that brows turn pale."""
+    for name in sorted(k[:-len('_points')] for k in data.files if k.endswith('_points')):
+        mat,principled=material('face_'+name,tuple(float(c) for c in data[name+'_colour']),.55)
+        obj=curve_object(name,data[name+'_points'],mat,.00004)
+        obj.data.attributes['radius'].data.foreach_set('value',(data[name+'_width']/2).astype(np.float32).ravel())
+        objects[name]=obj
+
+
 def add_color_chart(scene,camera_obj,data,out,lighting):
     """24-patch matte ColorChecker 2 cm in front of the face, facing the camera, under the scene's lights.
     Writes chart.json (patch names, reference linear albedo, pixel centres) for color_chart.calibrate_render."""
@@ -829,9 +839,12 @@ def run(request):
     color=image_node(nodes,out/'ear_color.png' if request.get('ear_color') else candidate/'skin_basecolor.png');skin_color=color.outputs['Color']
     hair_share=float((request.get('material_overrides') or {}).get('facial_hair',float(os.environ.get('VHUMAN_FACIAL_HAIR','1')!='0')))
     hair_cover=None
+    # brow and lash strands (hair/face.py); the layer they come with has the brows cleared, so no hair is drawn twice
+    face_hair=np.load(out/'face_hair.npz',allow_pickle=False) if request.get('face_hair') else None
+    faded=out/'face_facial_hair.png'
     if hair_share>0 and (candidate/'skin_facial_hair.png').is_file():
         # facial hair is its own layer over the hair-free skin (reconstruction/facial_hair.py); material_overrides facial_hair=0 leaves it off
-        layer=image_node(nodes,candidate/'skin_facial_hair.png');layer.image.alpha_mode='CHANNEL_PACKED'
+        layer=image_node(nodes,faded if face_hair is not None and faded.is_file() else candidate/'skin_facial_hair.png');layer.image.alpha_mode='CHANNEL_PACKED'
         share=nodes.new('ShaderNodeMath');share.operation='MULTIPLY';share.inputs[1].default_value=hair_share;links.new(layer.outputs['Alpha'],share.inputs[0])
         over=nodes.new('ShaderNodeMix');over.data_type='RGBA';links.new(share.outputs['Value'],over.inputs['Factor'])
         socket=lambda sockets,name:next(s for s in sockets if s.name==name and s.type=='RGBA')
@@ -1347,6 +1360,9 @@ def run(request):
     hair.node_tree.links.new(shader.outputs[0],nodes.get('Material Output').inputs[0])
     hair_object=curve_object('hair',data['hair_curves'],hair,.000035)
     if hair_object:objects['hair']=hair_object
+    if face_hair is not None:
+        add_face_hair(face_hair,objects)
+        if objects.get('eyelashes'):objects['eyelashes'].hide_render=True   # the few lash tubes the strands replace (kept for motion)
     for name in config['curves']:
         tear=name.endswith('_tearline')
         objects[name]=curve_object(name,data[name],materials['tear' if tear else 'frame'],.00012 if tear else .001,

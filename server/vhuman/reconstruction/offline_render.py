@@ -33,7 +33,8 @@ def render(candidate, out, *, device='hip', preset='draft', accessories='keep',
            hdri=None, hdri_strength=1., hdri_rotation=0., hdri_up='z', samples=None, resolution=None, quality='baseline',
            ablate=(), noisy=True, eyes=None, chart=False, displacement_scale=1., micro_scale=1., save_blend=True,
            lip_coat_scale=.6, lip_coat_roughness=.30, teeth_glow=0., mouth_fill=.02, explicit_camera=None,
-           skin_normal_map=False, skin_normal_strength=1., material_overrides=None, stage_only=False, truth=False):
+           skin_normal_map=False, skin_normal_strength=1., material_overrides=None, stage_only=False, truth=False,
+           face_hair=os.environ.get('VHUMAN_FACE_HAIR','1')!='0'):
     """camera: a render_cameras.CAMERAS preset; yaw/pitch/distance_scale/focal_scale override its values.
     lighting 'hdri' lights the scene with `hdri` (default DEFAULT_HDRI; its sha256 is recorded).
     preset hero = 2048^2 / 1024 spp; samples/resolution override any preset. noisy=True also writes the
@@ -116,6 +117,11 @@ def render(candidate, out, *, device='hip', preset='draft', accessories='keep',
             raise ValueError('appearance belongs to a different reconstruction')
         for name in ('expression_appearance.npz','expression_appearance.json'):
             shutil.copyfile(appearance/name,out/name)
+    face_report=None
+    if face_hair:
+        # brow and lash strands (hair/face.py); they replace the scene's lash tubes and the painted brows
+        from ..hair.face import build as build_face_hair
+        face_report=build_face_hair(candidate,out,motion=motion,frame=frame)
     res_px,spp=PRESETS[preset]
     request = dict(out=str(out), device=device, preset=preset, gpu_index=gpu_index,lighting=lighting,yaw=yaw,exposure=exposure,sss_weight=sss_weight,
                    camera=camera,pitch=pitch,distance_scale=distance_scale,focal_scale=focal_scale,hdri=hdri_record,
@@ -124,6 +130,7 @@ def render(candidate, out, *, device='hip', preset='draft', accessories='keep',
                    lip_coat_scale=float(lip_coat_scale), lip_coat_roughness=float(lip_coat_roughness), teeth_glow=float(teeth_glow), mouth_fill=float(mouth_fill), explicit_camera=explicit_camera,
                    skin_normal_map=bool(skin_normal_map), skin_normal_strength=float(skin_normal_strength),
                    material_overrides=dict(material_overrides or {}))
+    if face_report:request['face_hair']=face_report
     if truth:
         if not noisy:raise ValueError('truth passes are written by the noisy output node; keep noisy=True')
         request['truth']=True
@@ -236,6 +243,8 @@ def main():
     parser.add_argument('--device', choices=('hip','cuda','optix','cpu'), default='hip')
     parser.add_argument('--head-fit');parser.add_argument('--parsing-model')
     parser.add_argument('--no-hair',dest='include_hair',action='store_false')
+    parser.add_argument('--no-face-hair',dest='face_hair',action='store_false',default=os.environ.get('VHUMAN_FACE_HAIR','1')!='0',
+                        help='no brow and lash strands: the painted brows and the few lash tubes of before')
     parser.add_argument('--fit-eyes',action='store_true')
     parser.add_argument('--preset', choices=tuple(PRESETS), default='draft')
     parser.add_argument('--samples',type=int);parser.add_argument('--resolution',type=int)

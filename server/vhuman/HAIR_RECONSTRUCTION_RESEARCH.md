@@ -53,7 +53,7 @@ Read at the source on 2026-12-24 unless marked otherwise.
 |---|---|---|
 | [LRM + LMM hairstyles](https://arxiv.org/abs/2608.13679) (2608.13679) | One image → mesh from an image-to-3D model → directions lifted onto the mesh → orientation field by diffusion on a graph → strands. **No hair training data.** About 20 min | No code found. Uses Tripo 3D and Nano Banana 2, both replaceable here |
 | [HairLRM](https://arxiv.org/abs/2606.15238) (2606.15238) | Same idea with a trained orientation autoencoder; about 15 min and 4 GB | No code found. Trained on 52K styles including DiffLocks |
-| [SAFE-Hair](https://arxiv.org/abs/2611.12037) (2611.12037) | One portrait → strands from a scalp-space field in about 4 s | No code found; only a benchmark is promised. Training data not named |
+| [SAFE-Hair](https://github.com/SAFE-Hair/Code) ([2611.12037](https://arxiv.org/abs/2611.12037), NeurIPS 2026) | One portrait → scalp strands from a scalp-space field; about 40 s per photo with refinement | **Code and weights are out** (the first version of this survey said no). Weights CC BY-NC 4.0, no licence file for the code, setup needs USC-HairSalon: opt-in comparison only |
 | [HairFlow](https://arxiv.org/abs/2610.17348) (2610.17348) | Coarse mesh + multi-view sketches → strands (abstract only) | Not checked further |
 | [HairDeck](https://github.com/hyz317/HairDeck) (2610.40599) | One image → hair cards with spring bones, GLB | Code and weights Apache-2.0. Trained on [CHARM](https://huggingface.co/datasets/hyz317/CHARM) (GPL-3.0) and VRM characters; needs DINOv3 and SAM 3 (own licences). Made for stylized characters; realistic photos untested |
 | [HairCS](https://huggingface.co/datasets/HairCS2027/HairCS) (2609.16465) | Hair cards → strands; 50K strand styles | Dataset is CC BY-NC 4.0: opt-in only |
@@ -67,6 +67,104 @@ Gaussian-Splatting license applies to the combined project, "therefore
 **non-commercial**". Read it for ideas only.
 
 There is still no permissive strand dataset or strand prior.
+
+### Facial hair, cards and mesh-2-hair (added later on 2026-12-24)
+
+**No released model makes brows, lashes or a beard from one photo.** What exists:
+
+| Work | What it does | Availability |
+|---|---|---|
+| [EMS](https://arxiv.org/abs/2309.12787) (2023) | One photo → eyebrow strands, in three parts: roots, direction, where a hair ends | No code or data link found. Trained on 400 artist-made brows |
+| [Wispy to Voluminous](https://arxiv.org/abs/2606.08041) (2026) | 13-20 cameras → beard, brow and lash strands, no trained prior | No code link found. Useful rules for telling the root end from the tip |
+| [Eyelash model](https://doi.org/10.1111/cgf.15040) (Kerbiriou, 2024) | Statistical model of lashes from 57 people | A dataset is announced; its licence is unverified |
+| [HairOrbit](https://arxiv.org/abs/2604.02867) (2026) | One photo → generated video around the head → scalp strands | No code link found |
+| [Im2Haircut](https://github.com/Vanessik/Im2Haircut) (ICCV 2025) | One photo → scalp strands, about 10 min on an A100 | CC BY-NC-SA 4.0 in its README: opt-in only |
+
+**Hair cards.** HairDeck is the only permissive image-to-cards model found, and it makes stylized hair. For realistic cards, bake them from our own
+strands.
+
+**[mesh-2-hair](https://github.com/vibegameengine/mesh-2-hair): not adopted.** Judged from its source, not run. MIT, TypeScript, hand-written rules, no
+trained model. It takes a finished 3D head, not a photo, and is designed for skin painted green. It places facial hair where the mesh has
+it, but length, angle and curve come from fixed formulas, so it does not match the person. No lashes were found in it. Worth
+borrowing: the Unreal groom attributes it exports, moustache rows that get longer towards the lip, and the rule that keeps
+strands out of the mouth. Its viewer `studio-engine` is GPL-3.0 and is fetched when the repository is installed; the conversion files that were
+checked do not import it.
+
+### MetaHuman grooms as ground truth
+
+`hair/groom_asset.py` reads the strands straight from the `.uasset` files: no Unreal, no GPU, seconds per style. `hair/transfer.py`
+puts them on the GNM head. Each groom is made on one of three head meshes, and the first 24,049 vertices of the two that were checked are the MetaHuman
+face in its usual order. The existing registration of GNM onto that face therefore carries over by vertex number, without
+another fit. On four styles (brow, lash, beard, buzz cut) the roots lie a median of 0.03-0.04 mm from the GNM skin.
+
+Strand widths in the assets are not usable: similar styles differ fifty-fold. The strands, everything fitted to them and
+per-style numbers stay on this PC and out of the repository.
+
+### Eyebrow pilot (2026-12-24, CPU only)
+
+`hair/grow.py` grows brow strands from a coverage map and the photo's line directions. Settings were chosen on 5 MetaHuman styles; the
+other 13 were run once. These are averages over the 13, with coverage drawn from the true strands (no photo errors, lighting or matting):
+
+| Measure | Result | Proposed limit |
+|---|---|---|
+| Direction error | 17.0° (two halves of one true brow differ by 11.2°) | 15° — **not met** |
+| Coverage overlap, fitted front view | 0.81 | 0.80 |
+| Coverage overlap, 45° and 75° (not fitted) | 0.76 and 0.74 | – |
+| Points inside the skin | 0 | 0 |
+| Hair length error | 30% | – |
+
+On three photos (2026-12-25) the strands' colour (luminance within 0.002) and coverage (within 0.03, at the photo camera it was fitted to)
+match what was read from the photo. An earlier pale result was a preview fault: the skin was shaded and the hair was not.
+
+Cycles close-ups of two people (not an accuracy measure):
+
+- With an opaque shader on the curves, the strands look sharper than the texture layer.
+- Blender's Principled Hair BSDF with the same colour comes out pale and orange. The colour is read as that of an opaque surface, so a hair
+  shader needs its own colour conversion.
+- A misplaced brow on two people was a pilot fault, now fixed: it grew against `observations.json`'s camera, which is the one before the
+  fit. The fit turns the camera, not the head (9° of roll on one photo), so use `geometry.fitted_cameras` from `manifest.json` together with
+  `full_captured` from `geometry.npz`. With both, the fitted eyelids sit 2.6–3.6 px (about 1 mm) from the photo's landmarks.
+
+**Brow weight** (2026-12-25, mean darkening of the brow zone; photo against its estimated skin, renders against a bare-skin render, three
+people, six brows):
+
+| Photo | Texture layer | Strands, 70 µm | Strands, 35 µm |
+|---|---|---|---|
+| 0.25–0.45 | 0.22–0.38 | 0.47–0.63 | 0.34–0.50 |
+
+The strands are too heavy, 1.1–1.5 times the photo even at half width. A likely cause, not tested: the coverage read from the photo
+includes the hairs' shadows, which Cycles then casts again. Calibrate the amount of hair against a render, not against the coverage map.
+
+Calibrated: `grow.brow(..., amount=)` makes only that share of the coverage from hair. Rendering 0.30, 0.50 and 0.75, the amount that
+matches the photo is 0.38–0.56 by brow; `grow.PHOTO_AMOUNT = .45` (70 µm) is used for photo mattes, and 1.0 stays for true coverage. At
+0.45 the six brows darken 0.25–0.38 against 0.25–0.45 in the photos (within 0.02 on four; one varas brow 0.04 over, one s5 brow 0.07
+under). The constant was fitted to these three photos, so this is a fit, not accuracy on new people.
+
+### Eyelash pilot (2026-12-25)
+
+`hair/lash.py` roots 120 upper and 70 lower lashes per eye on the skin mesh's own eye openings. Counts, lengths, curl and colour are
+guessed from general anatomy; nothing is read from the photo. In Cycles close-ups with plain eyeballs they read as lashes. Three faults of
+earlier versions are fixed: upper lashes crossed the eyeball at the outer corner (their directions followed the sloping lid edge; now
+level head directions), 3–6% of points were under the lid skin (such hairs move forwards), and the upper roots made a knotted line (they
+started 18° downwards and curled up across each other; now 2°). Open, on the three heads, at most 2% of any lid's points are more than
+0.2 mm under the skin and none inside the eyeball mesh.
+
+**Blink** (two shapes: the runtime's `rig/native_lids` eyeBlink, and one fitted with GNM's eye-region expression basis; neutral head pose).
+The generic `strands.pose` fails here: each lash takes its turn from a 2 mm piece of lid edge, which tilts unevenly, and lashes turned
+anywhere from +5° to −58° next to each other, many vanishing into the other lid. `lash.pose` instead turns each lash by its root's angle
+about the eye (upper lashes 1.7 times that, a chosen value) and moves what the other lid covers in front of it, keeping lengths. Shut, the
+upper lashes turn about 40° and lie over the lower lid; 4% of lower points at most stay under the skin, none in the eyeball. Half shut,
+the upper lash roots still show as a faint ragged fringe below the lid edge. `lash.pose` is Python and takes both heads in one head pose (the offline render
+takes the turn out first); a runtime needs it baked as morph targets, which is not done.
+
+### Brows and lashes in the offline render (2026-12-25)
+
+`offline_render.render` now calls `hair/face.py`, which writes `face_hair.npz` (brow strands from the photo when the candidate has the
+learned hair coverage, lashes always) and `face_facial_hair.png` (the facial hair layer with the grown brows cleared).
+`cycles_scene.py` draws them with an opaque shader and hides the old lash tubes. On by default; `--no-face-hair` or `VHUMAN_FACE_HAIR=0`
+gives the old picture. With `motion`, the hair is made for the rendered frame: checked with a two-frame blink and head turn made for the
+test, not with a fitted video. In a saved `head.blend` the strands follow the head's turn but keep that frame's lids. Not yet in the
+mobile or glTF export.
 
 ### Changed plan
 
