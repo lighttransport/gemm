@@ -123,7 +123,8 @@ Their front starts at the hem of the coat, so that they do not poke through it i
 
 The body under clothes is painted in the cloth's colour, including the inside of the arms and legs under a coat. Hands
 that the photo does not show get the colour of the visible hand, or else of the face (`hidden_hands` under `pixal3d` in
-`body_report.json`). The photo is never painted onto a part that something else covers.
+`body_report.json`). The photo is never painted onto a part that something else covers. Where a garment ends, such as the edges of an open
+coat over a shirt, this is decided per texel from the garment masks, so the border follows the picture, not the triangles.
 
 Coats and jackets hang: their back falls from the shoulders and the seat instead of following the small of the back and
 each leg, and below the hips the cloth follows both legs, weighted by how near each one is.

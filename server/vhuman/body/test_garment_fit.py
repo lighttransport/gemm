@@ -363,7 +363,7 @@ class TrouserTest(unittest.TestCase):
             shape = np.isfinite(gf.depth_layers(pixels, f[(owner[f] == i).all(1)], (600, 400))[0])
             image[shape] = (value, value, value, 255)
         under = (owner == 0) | (owner == 3), np.full((len(v), 3), 60.), cloth
-        colours, (visible, covered, darkest), report = _clothed_colours(
+        colours, (visible, covered, darkest, rim, _), report = _clothed_colours(
             np.zeros((len(v), 3), np.float32), under, v, f, j, w, names, image, META, True)
         self.assertEqual(report, {"left": "same hand", "right": "other hand"})
         np.testing.assert_allclose(colours[owner == 3], 180, atol=1)
@@ -372,6 +372,17 @@ class TrouserTest(unittest.TestCase):
         self.assertFalse(covered[(owner[f] == 3).all(1)].any())
         self.assertGreater(darkest[(owner[f] == 3).all(1)].min(), 60)
         self.assertLess(visible.mean(), .8)
+        self.assertFalse(rim.any())                             # separate balls share no border
+
+    def test_rim_lies_on_both_sides_of_the_border(self):
+        from .assemble import _rim_faces
+        n = 20                                                  # a strip, covered on its right half
+        faces = np.array([[i, i + 1, i + 2] for i in range(n)])
+        covered = np.arange(n) >= 10
+        rim = _rim_faces(faces, covered)
+        self.assertTrue(rim[8:12].all())
+        self.assertFalse(rim[:5].any())
+        self.assertFalse(rim[15:].any())
 
     def test_only_legged_garments_use_it(self):
         self.assertTrue(gs.is_legged("dark wool trousers"))
