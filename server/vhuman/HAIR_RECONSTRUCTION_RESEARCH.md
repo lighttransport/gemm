@@ -432,3 +432,4 @@ and updo.
 - No reconstruction with a full beard and geometry was at hand: that case is another subject's layer (s2) on the s5 head, a test only.
 - Fault found in renders: `grow.clear` looked only at skin within 6 cm of the middle of the roots, which threw far beard hairs into long spikes. It now takes a `reach`.
 - Not checked: motion with an opening jaw, side and profile views, and how dark the strands are against the photo.
+- Curl, locks and uneven length (`beard.curl`, fixed guesses): the outline of the full beard is more ragged; the 8 mm moustache looks almost the same.

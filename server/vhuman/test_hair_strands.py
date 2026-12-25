@@ -166,6 +166,10 @@ class BeardTest(unittest.TestCase):
         self.assertGreater(len(s), 500); self.assertGreater((p[:, -1, 1] < p[:, 0, 1]).mean(), .9); self.assertGreaterEqual(p[..., 2].min(), -1e-9)
         self.assertGreater(weight.max(), .9); self.assertEqual(sum(len(t) for t in beard.tones(s)), len(s))
 
+    def test_hairs_differ_in_length_and_are_not_straight(self):
+        v, (s, _, _) = self.grow(200); p = strands.pose(s, v); run = strands.lengths(p); chord = np.linalg.norm(p[:, -1]-p[:, 0], axis=1)
+        self.assertGreater(np.std(run)/run.mean(), .2); self.assertGreater(np.median(run/chord), 1.02); self.assertLess(np.median(run/chord), 1.5)
+
     def test_thin_stubble_stays_in_the_texture(self):
         _, (s, weight, _) = self.grow(30)
         self.assertIsNone(s); self.assertEqual(weight.max(), 0)

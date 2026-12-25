@@ -11,12 +11,16 @@ from scipy.spatial import cKDTree
 from . import strands
 from .grow import clear, smooth_normals
 
-POINTS = 8
+POINTS = 12
 WIDTH = 9e-5            # of a beard hair near its root
 DENSE = (.2, .45)       # mean coverage within 3 mm: under the first it stays texture, over the second it is all strands
 STUBBLE = (.5, .25)     # a part stays texture if under this share of its hairy area (mean coverage over .2) is denser than this coverage
 AMOUNT = .8             # share of the layer's coverage made from hair
 LONG = dict(moustache=8e-3, beard=6e-3)
+UNEVEN = .35            # spread of length from hair to hair (of its logarithm)
+LOCK = 2.5e-3           # neighbouring hairs within about this distance bend together
+CURL = dict(moustache=2.5e-4, beard=5e-4)           # how far the wave of a hair takes it off its line, at the tip
+WAVE = 4.5e-3           # length of one wave
 MOST = 30000
 TONES = 4               # hairs of a greying beard differ; one material each
 
@@ -37,6 +41,24 @@ def samples(vertices, triangles, many, rng):
     a, b, c = (vertices[triangles[:, i]] for i in range(3)); area = np.linalg.norm(np.cross(b-a, c-a), axis=1)/2
     rows = rng.choice(len(triangles), many, p=area/area.sum()); u, v = rng.random((2, many)); u = np.sqrt(u)
     return rows, np.stack([1-u, u*(1-v), u*v], 1), float(area.sum()/many)
+
+
+def curl(points, length, size, rng):
+    """(S, P, 3) hairs with waves: neighbours form locks that lean one way and draw together towards the tips, and each hair waves on its own."""
+    n, many = points.shape[:2]; root = points[:, 0]; t = np.linspace(0, 1, many)
+    lead = rng.choice(n, max(min(n, int(np.ptp(root[:, 0])*np.ptp(root[:, 1])/LOCK**2)), n//25, 1), replace=False)
+    lock = cKDTree(root[lead]).query(root)[1]; k = len(lead)
+    axis = points[:, -1]-root; axis /= np.maximum(np.linalg.norm(axis, axis=1, keepdims=True), 1e-9)
+    a = np.cross(axis, rng.normal(0, 1, 3)); a /= np.maximum(np.linalg.norm(a, axis=1, keepdims=True), 1e-9); b = np.cross(axis, a)
+    phase = (rng.uniform(0, 2*np.pi, k)[lock]+rng.normal(0, .8, n))[:, None]; turns = (length/WAVE*np.exp(rng.normal(0, .25, n)))[:, None]
+    angle = 2*np.pi*turns*t+phase; wave = (np.sin(angle)-np.sin(phase))[..., None]*a[:, None]+.6*(np.cos(angle)-np.cos(phase))[..., None]*b[:, None]
+    lean = rng.normal(0, 1, (k, 3))[lock]; lean -= (lean*axis).sum(1, keepdims=True)*axis
+    out = points+size[:, None, None]*(.7*wave*t[None, :, None]+1.3*lean[:, None]*(t**2)[None, :, None])
+    # draw the tips of a lock together, without pulling a short hair out to a long one's tip
+    pull = np.zeros((k, 3)); np.add.at(pull, lock, out[:, -1]-root); pull /= np.bincount(lock, minlength=k)[:, None]
+    target = root[lead]+pull; away = target[lock]-out[:, -1]; far = np.linalg.norm(away, axis=1, keepdims=True)
+    away *= np.minimum(1, .25*length[:, None]/np.maximum(far, 1e-9))
+    return out+.6*away[:, None]*(t**2)[None, :, None]
 
 
 def grow(layer, vertices, triangles, uvs, lips, *, top=None, seed=0, amount=AMOUNT, many=250000):
@@ -60,7 +82,7 @@ def grow(layer, vertices, triangles, uvs, lips, *, top=None, seed=0, amount=AMOU
     weight = np.zeros(len(vertices)); used = np.unique(tri); weight[used] = gate[tree.query(vertices[used])[1]]
 
     long = np.where(upper, LONG['moustache'], LONG['beard']); thin = WIDTH*.8
-    per_m2 = -np.log(1-np.minimum(amount*cover, .85))/(long*thin)*gate; chance = per_m2*each
+    per_m2 = -np.log(1-np.minimum(amount*cover, .85))/(long*np.exp(UNEVEN**2/2)*thin)*gate; chance = per_m2*each
     if chance.sum() < 30:
         return None, weight*0, dict(status='only stubble or no beard: left in the texture', hairs=0)
     chance *= min(MOST/chance.sum(), 1); keep = np.flatnonzero(rng.random(many) < chance); n = len(keep)
@@ -72,13 +94,16 @@ def grow(layer, vertices, triangles, uvs, lips, *, top=None, seed=0, amount=AMOU
     under = np.clip(-up[:, 1], 0, 1); wanted[:, 2] -= under                                  # under the chin, down means back
     along = wanted-(wanted*up).sum(1, keepdims=True)*up; along /= np.maximum(np.linalg.norm(along, axis=1, keepdims=True), 1e-9)
     along += rng.normal(0, .18, (n, 3)); along /= np.linalg.norm(along, axis=1, keepdims=True)
-    length = np.where(upper, LONG['moustache'], LONG['beard'])*np.exp(rng.normal(0, .2, n)); stand = np.radians(np.clip(rng.normal(28, 9, n), 8, 55))
+    length = np.where(upper, LONG['moustache'], LONG['beard'])*np.exp(np.clip(rng.normal(0, UNEVEN, n), -.8, .6)); stand = np.radians(np.clip(rng.normal(28, 9, n), 8, 55))
     direction = along*np.cos(stand)[:, None]+up*np.sin(stand)[:, None]
     # a moustache ends at the lips, it does not fill the mouth
     tip = root+direction*length[:, None]; low = seam-.0015; over = upper & (np.abs(tip[:, 0]) < half) & (tip[:, 1] < low)
     length = np.where(over, length*np.clip((root[:, 1]-low)/np.maximum(root[:, 1]-tip[:, 1], 1e-9), .15, 1), length)
     t = np.linspace(0, 1, POINTS); points = root[:, None]+direction[:, None]*(length[:, None]*t)[..., None]
     points[..., 1] -= length[:, None]*.18*t**2                                              # weight bends the ends down
+    points = curl(points, length, np.where(upper, CURL['moustache'], CURL['beard']), rng)
+    low_tip = upper & (np.abs(points[:, -1, 0]) < half) & (points[:, -1, 1] < low)         # the curl must not undo the trim at the lips
+    points[low_tip, :, 1] += ((low-points[low_tip, -1, 1])[:, None])*t
     points, deep = clear(points, vertices, triangles, reach=.2)          # a beard is wider than a brow
     # a hair still thrown far from its root had nowhere sound to go: leave it out
     sound = np.linalg.norm(points-points[:, :1], axis=-1).max(1) < 1.3*length
