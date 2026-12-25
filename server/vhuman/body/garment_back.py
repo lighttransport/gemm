@@ -176,6 +176,53 @@ def smooth_rim(points, faces, group, rounds, locked=None):
     return x[group]
 
 
+def _edges(g):
+    return np.sort(np.concatenate([g[:, [0, 1]], g[:, [1, 2]], g[:, [2, 0]]]), 1)
+
+
+def ears(faces, group, rounds=3):
+    """Faces to keep once teeth are gone: triangles that hang on to the rest by one edge only."""
+    keep = np.ones(len(faces), bool)
+    for _ in range(rounds):
+        kept = np.flatnonzero(keep)
+        _, index, count = np.unique(_edges(group[faces[kept]]), axis=0, return_inverse=True, return_counts=True)
+        open_ = (count[index.reshape(-1)] == 1).reshape(3, -1).sum(0)
+        if not (open_ >= 2).any():
+            break
+        keep[kept[open_ >= 2]] = False
+    return keep
+
+
+def even_rim(points, faces, group, rounds=40):
+    """Straighten ragged open edges without shrinking them, and relax the two rings of cloth behind them."""
+    edges, count = np.unique(_edges(group[faces]), axis=0, return_counts=True)
+    rim = edges[count == 1]
+    n = group.max() + 1
+    x = np.zeros((n, 3))
+    x[group] = points
+    move = np.bincount(rim.ravel(), minlength=n) == 2
+    for i in range(2 * rounds):
+        total = np.zeros((n, 3))
+        for a, b in ((0, 1), (1, 0)):
+            np.add.at(total, rim[:, a], x[rim[:, b]])
+        x[move] += (.5 if i % 2 == 0 else -.52) * (.5 * total[move] - x[move])
+    ring = np.bincount(rim.ravel(), minlength=n) > 0
+    near = ring.copy()
+    for _ in range(2):
+        grown = near.copy()
+        grown[edges[near[edges[:, 0]], 1]] = True
+        grown[edges[near[edges[:, 1]], 0]] = True
+        near = grown
+    free = near & ~ring
+    degree = np.maximum(np.bincount(edges.ravel(), minlength=n), 1)[:, None]
+    for _ in range(6):
+        total = np.zeros((n, 3))
+        for a, b in ((0, 1), (1, 0)):
+            np.add.at(total, edges[:, a], x[edges[:, b]])
+        x[free] = .5 * x[free] + .5 * (total / degree)[free]
+    return x[group]
+
+
 def main_pieces(faces, group, share=.01):
     """Faces of connected pieces holding at least ``share`` of all faces."""
     from scipy.sparse import coo_matrix

@@ -139,7 +139,8 @@ garment's own colour. `--coat-back auto` keeps Pixal3D's back when it passes the
 replaced only when at least 15% of the back repeats the front (`back_copied`), its brightness is very uneven
 (`back_uneven` 0.45 or more), or at least 12% of it is missing (`back_hole`). `back` says which one was used:
 `pixal3d` or `plain cloth`. Seams, vents and folds of the real back are not guessed. Faces outside the garment's mask
-are dropped and open edges, such as collars, are smoothed.
+are dropped, teeth left by the cut are removed and open edges, such as collars and lapels, are straightened
+together with the two rings of cloth behind them. Folds and patches that Pixal3D itself modelled there remain.
 
 Pixal3D joins sleeves to the side of a coat wherever they touch in the photo. Such faces are cut
 (`faces_cut_between_limbs`), so that raising an arm does not stretch cloth. The body shows there, painted in the

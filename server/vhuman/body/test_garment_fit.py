@@ -208,6 +208,23 @@ class GarmentBackTest(unittest.TestCase):
         near = cKDTree(body).query(points)[1]
         self.assertEqual(gf.bridges(near, np.array([[0, 1, 2], [3, 4, 5]]), points, body, faces).tolist(), [True, False])
 
+    def test_ragged_edge_is_straightened(self):
+        n = 30
+        x, y = np.meshgrid(np.arange(n), np.arange(n))
+        points = np.column_stack([x.ravel(), y.ravel(), np.zeros(n * n)]).astype(float)
+        points[: n, 1] -= .6 * (np.arange(n) % 2)          # sawtooth along one side
+        q = (np.arange(n - 1)[:, None] * n + np.arange(n - 1)).ravel()
+        faces = np.concatenate([np.stack([q, q + 1, q + n], 1), np.stack([q + 1, q + n + 1, q + n], 1)])
+        out = gb.even_rim(points, faces, np.arange(n * n))
+        self.assertLess(np.ptp(out[10:n - 10, 1]), .1)          # away from the corners, which round off
+        inner = (points[:, :2] > 4).all(1) & (points[:, :2] < n - 5).all(1)
+        np.testing.assert_array_equal(out[inner], points[inner])
+
+    def test_teeth_are_removed(self):
+        strip = [[0, 1, 4], [1, 5, 4], [1, 2, 5], [2, 6, 5], [2, 3, 6], [3, 7, 6]]
+        faces = np.array(strip + [[5, 4, 8]])                   # one triangle sticking out
+        self.assertFalse(gb.ears(faces, np.arange(9), rounds=1)[-1])
+
     def test_specks_are_dropped(self):
         faces = np.array([[0, i, i + 1] for i in range(1, 300)] + [[400, 401, 402]])
         keep = gb.main_pieces(faces, np.arange(403))

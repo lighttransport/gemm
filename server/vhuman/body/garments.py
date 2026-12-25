@@ -263,6 +263,9 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
         if made is None:
             return
         positions, normals, uv, tris, ids, texture = made
+        every = np.arange(len(ids))
+        tris = tris[gb.ears(tris, every)]
+        positions = gb.even_rim(positions, tris, every)
         j4, w4 = joints[ids], weights[ids]
         if hangs:
             j4, w4 = share_legs(positions, vertices, ids, limbs.left_leg, limbs.right_leg, joints, weights)
@@ -374,8 +377,11 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
             keep[kept[torn(near, tris[kept], placed)]] = False
             fit_report["faces_cut_between_limbs"] = int(len(kept) - keep.sum())
             kept = np.flatnonzero(keep)
+            kept = np.flatnonzero(keep)
+            keep[kept[~gb.ears(tris[kept], group)]] = False
+            kept = np.flatnonzero(keep)
             keep[kept[~gb.main_pieces(tris[kept], group, .002)]] = False
-            placed = gb.smooth_rim(placed, tris[keep], group, 4)
+            placed = gb.even_rim(placed, tris[keep], group)
             normals = welded_normals(placed, tris, group)
             candidates, follow = [], []
             j4, w4 = follow_body(near, placed)
@@ -395,6 +401,9 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
                 panel, panel_tris, uv, texture = back
                 panel, near = clear_body(panel, panel_tris, np.arange(len(panel)), vertices, body_normals, tree, gap)
                 panel_tris = panel_tris[~torn(near, panel_tris, panel)]
+                every = np.arange(len(panel))
+                panel_tris = panel_tris[gb.ears(panel_tris, every)]
+                panel = gb.even_rim(panel, panel_tris, every)
                 j4, w4 = follow_body(near, panel)
                 name_i = f"garment_{name}_back"
                 materials[name_i] = _cloth_material(name_i, without_colour(texture) if greyscale else texture)
