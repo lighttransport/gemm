@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from server.vhuman.hair import face, groom_asset, lash, measure, strands
+from server.vhuman.hair import beard, face, groom_asset, lash, measure, strands
 from server.vhuman.hair.grow import brow, patch, taper
 
 
@@ -149,6 +149,26 @@ class GrowTest(unittest.TestCase):
     def test_no_brow(self):
         v, f = dome(); cam, _ = measure.look(np.zeros(3), 0); p = patch(cam, v, f, np.zeros(3), (.02, .01)); out, report = brow(p, np.zeros(p.size[::-1]), v, f, 1)
         self.assertIsNone(out); self.assertEqual(report['status'], 'no eyebrow in the photo')
+
+
+class BeardTest(unittest.TestCase):
+    def grow(self, alpha):
+        # a flat face in the x-y plane facing +z, mouth at y = 0, the layer spread over it
+        n = 21; x, y = np.meshgrid(np.linspace(-.05, .05, n), np.linspace(-.05, .03, n)); v = np.stack([x, y, 0*x], -1).reshape(-1, 3)
+        i = np.arange(n*n).reshape(n, n); a, b, c, d = i[:-1, :-1].ravel(), i[:-1, 1:].ravel(), i[1:, 1:].ravel(), i[1:, :-1].ravel()
+        tri = np.concatenate([np.stack([a, b, c], 1), np.stack([a, c, d], 1)]); uv = ((v[:, :2]+.05)/.1)[tri]
+        lips = (np.flatnonzero((np.abs(v[:, 0]) < .02) & (np.abs(v[:, 1]-.005) < .003)), np.flatnonzero((np.abs(v[:, 0]) < .02) & (np.abs(v[:, 1]+.005) < .003)))
+        layer = np.zeros((64, 64, 4), np.uint8); layer[..., :3] = 90; layer[..., 3] = alpha
+        return v, beard.grow(layer, v, tri, uv, lips, many=40000)
+
+    def test_dense_hair_grows_down_and_stays_on_the_skin(self):
+        v, (s, weight, report) = self.grow(200); p = strands.pose(s, v)
+        self.assertGreater(len(s), 500); self.assertGreater((p[:, -1, 1] < p[:, 0, 1]).mean(), .9); self.assertGreaterEqual(p[..., 2].min(), -1e-9)
+        self.assertGreater(weight.max(), .9); self.assertEqual(sum(len(t) for t in beard.tones(s)), len(s))
+
+    def test_thin_stubble_stays_in_the_texture(self):
+        _, (s, weight, _) = self.grow(30)
+        self.assertIsNone(s); self.assertEqual(weight.max(), 0)
 
 
 if __name__ == '__main__':

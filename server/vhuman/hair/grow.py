@@ -206,9 +206,10 @@ def choose(p, px, q, width, cover, n, draw, *, rounds=14, detail=.2e-3):
     return np.flatnonzero(found)
 
 
-def clear(q, vertices, triangles, least=3e-5):
-    """(points, share that was moved): no point but the root is lower than `least` above the skin."""
-    near = triangles[np.linalg.norm(vertices[triangles].mean(1)-q[:, 0].mean(0), axis=1) < .06]; moved = 0.
+def clear(q, vertices, triangles, least=3e-5, reach=.06):
+    """(points, share that was moved): no point but the root is lower than `least` above the skin. reach: how far from the middle
+    of the roots skin is looked at; it must cover every hair, or far ones are thrown to the edge of what was looked at."""
+    near = triangles[np.linalg.norm(vertices[triangles].mean(1)-q[:, 0].mean(0), axis=1) < reach]; moved = 0.
     for k in range(3):
         h = strands.height(q[:, 1:], vertices, near); low = h < least; moved = max(moved, float(low.mean()))
         if not low.any():

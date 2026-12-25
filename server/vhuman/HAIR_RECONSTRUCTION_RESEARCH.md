@@ -422,3 +422,13 @@ and updo.
   so budget for 200K–500K.
 - **License drift.** Recheck the licenses and transitive dependencies
   (rasterizer, DINOv3, SAM 3 terms) before any distribution.
+
+### Moustache and beard strands (2026-12-25)
+
+`hair/beard.py`, used by `hair/face.py`: roots are spread on the face skin from the facial hair layer (UV, unseen side already mirrored); colour per hair from the layer, in four tones; the layer is cleared where strands replace it. Jaw and head motion follow the skin binding.
+
+- **Observed:** where hair is, how much, its colour. **Guessed:** length (moustache 8 mm, beard 6 mm), lift (28°), direction (down; moustache out and down).
+- **Stubble stays paint.** Moustache and the rest are judged apart: under 25% of the hairy area denser than 0.5 means stubble. Set on three faces (dense share: stubble 13%, moustache 47%, full beard 87%), so not validated.
+- No reconstruction with a full beard and geometry was at hand: that case is another subject's layer (s2) on the s5 head, a test only.
+- Fault found in renders: `grow.clear` looked only at skin within 6 cm of the middle of the roots, which threw far beard hairs into long spikes. It now takes a `reach`.
+- Not checked: motion with an opening jaw, side and profile views, and how dark the strands are against the photo.

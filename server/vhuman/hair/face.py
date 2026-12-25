@@ -1,9 +1,10 @@
 """Brow and lash strands of a finished reconstruction, written for the Cycles scene (reconstruction/offline_render).
 
-    face_hair.npz           {brow_left, brow_right, lash}_points (S, P, 3) metres, _width (S, P), _colour (3,) linear
-    face_facial_hair.png    the facial hair layer without the brows that are now strands, so no hair is drawn twice
+    face_hair.npz           {brow_left, brow_right, lash, beard_N}_points (S, P, 3) metres, _width (S, P), _colour (3,) linear
+    face_facial_hair.png    the facial hair layer without the parts that are now strands, so no hair is drawn twice
 
-Brows come from the photo (only when the candidate has the learned hair coverage); lashes are guessed from anatomy.
+Brows come from the photo (only when the candidate has the learned hair coverage), moustache and beard from the facial hair layer
+(their shape is guessed); lashes are guessed from anatomy.
 """
 import json
 from pathlib import Path
@@ -11,7 +12,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from . import lash, strands
+from . import beard, lash, strands
 from .grow import PHOTO_AMOUNT, brow, brow_only, patch
 
 NAME, LAYER = 'face_hair.npz', 'face_facial_hair.png'
@@ -56,8 +57,17 @@ def _brows(candidate, z, full, skin, exterior):
     return made, report
 
 
-def _fade(candidate, out, z, exterior, grown):
-    """The facial hair layer with the brow areas of the grown sides cleared."""
+def _beard(candidate, z, full, exterior):
+    """(Strands or None, weight per head vertex of the layer they replace, report) from the facial hair layer."""
+    from ..reconstruction import facial_hair as fh
+    if not (candidate/fh.NAME).is_file():
+        return None, None, dict(status='no facial hair layer in the candidate')
+    layer = np.array(Image.open(candidate/fh.NAME).convert('RGBA')); triangles = z['full_triangles']; use = exterior[triangles].all(1)
+    return beard.grow(layer, full, triangles[use], z['full_triangle_uvs'][use], beard.lip_groups())
+
+
+def _fade(candidate, out, z, exterior, grown, replaced=None):
+    """The facial hair layer with the brow areas of the grown sides cleared, and what beard strands replace (weight per vertex)."""
     import cv2
     from ..reconstruction import facial_hair as fh
     layer = np.array(Image.open(candidate/fh.NAME).convert('RGBA')); h, w = layer.shape[:2]
@@ -65,12 +75,18 @@ def _fade(candidate, out, z, exterior, grown):
     for label, area in zip(('left', 'right'), fh.brow_area()):
         if label in grown:
             weight[exterior] = np.maximum(weight[exterior], np.clip(2*area, 0, 1))
+    if replaced is not None:
+        weight = np.maximum(weight, replaced)
     triangles, uv = z['full_triangles'], z['full_triangle_uvs']; corner = weight[triangles]; mask = np.zeros((h, w), np.float32)
     for k in np.flatnonzero(corner.max(1) > 0):
-        cv2.fillConvexPoly(mask, np.round(uv[k]*[w, h]-.5).astype(np.int32), float(corner[k].max()))
+        cv2.fillConvexPoly(mask, np.round(uv[k]*[w, h]-.5).astype(np.int32), float(corner[k].mean()))
     mask = cv2.GaussianBlur(mask, (0, 0), w/1024)
     layer[..., 3] = np.round(layer[..., 3]*(1-np.clip(mask, 0, 1))).astype(np.uint8)
     Image.fromarray(layer).save(out/LAYER)
+
+
+def _arrays(name, points, item):
+    return {name+'_points': points.astype(np.float32), name+'_width': item.width.astype(np.float32), name+'_colour': np.median(item.colour, 0).astype(np.float32)}
 
 
 def build(candidate, out, *, motion=None, frame=1):
@@ -100,8 +116,11 @@ def build(candidate, out, *, motion=None, frame=1):
     R, t = rigid(neutral[top], head[top]); q = lash.pose(s, (head-t)@R, neutral, skin)@R.T+t
     for label, (points, item) in list(grown.items())+[('lash', (q, s))]:
         name = label if label == 'lash' else 'brow_'+label
-        arrays.update({name+'_points': points.astype(np.float32), name+'_width': item.width.astype(np.float32), name+'_colour': np.median(item.colour, 0).astype(np.float32)})
+        arrays.update(_arrays(name, points, item))
+    bristles, replaced, chin = _beard(candidate, z, full, exterior)
+    for k, part in enumerate(beard.tones(bristles) if bristles is not None else ()):
+        arrays.update(_arrays(f'beard_{k}', strands.pose(part, head), part))
     np.savez_compressed(out/NAME, **arrays)
-    if made:
-        _fade(candidate, out, z, exterior, made)
-    return dict(brows=report, brow_strands={k: len(v) for k, v in made.items()}, lash_strands=len(s), lash_shape='guessed from anatomy, not observed')
+    if made or bristles is not None:
+        _fade(candidate, out, z, exterior, made, replaced)
+    return dict(beard=chin, brows=report, brow_strands={k: len(v) for k, v in made.items()}, lash_strands=len(s), lash_shape='guessed from anatomy, not observed')
