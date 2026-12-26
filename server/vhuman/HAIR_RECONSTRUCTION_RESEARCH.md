@@ -466,3 +466,39 @@ strands are grown through it. Mean overlap over 36 styles at 0 / 45 / 90 / 180 d
   down the neck. With the true length the overlap is still only .34-.45.
 - Curls, braids and updos fail with the rule: gravity pulls the hair to the bottom of an afro. No curl is modelled.
 - The overlap is flattered, as the shape comes from the answer. Whether Pixal3D gives such a shape is not tested.
+
+## Pixal3D's hair shape against the true hair (2026-12-26)
+
+Four UE portraits of MetaHumans (bust framing), Pixal3D `preview`, mesh placed in the portrait camera with its depth matched
+on the bare upper face only (0.8-1.1 mm). Measured one way: distance from the true hair's outer boundary to the nearest mesh
+surface, median mm (bare head without hair in brackets).
+
+| Style | Camera side | Far side | Down to about the chin | Below the chin (share of boundary) |
+|---|---|---|---|---|
+| curly bob | 5.2 (18) | 5.1 (26) | 4.4 | 11 (21%) |
+| straight bob | 3.1 (14) | 11 (27) | 6.6 | 21 (1%) |
+| long straight | 4.1 (14) | 30 (31) | 11 | 69 (32%) |
+| long with bangs | 5.8 (20) | 41 (51) | 4.4 | 72 (57%) |
+
+- At head level the mesh is a usable outer shape for these styles; long hair below the chin is mostly missing.
+- The bangs portrait cuts the hair off at its lower edge, so that row does not test what Pixal3D can do with visible length.
+- One-way distance: it does not penalise surface that should not be there, and nearby body surface can flatter it.
+- Four subjects, synthetic portraits.
+- Scripts (scratch): `/mnt/nvme01/tmp/hair/pixprep.py`, `pixrun.py`, `pixcmp.py`, `pixgrow.py`.
+
+### Strands grown inside the two bob meshes (2026-12-26)
+
+Hair surface: mesh points the portrait camera sees take the photo's hair mask; hidden points are classed by texture colour and
+position from those. Solid: up to 4 cm inwards from that surface. Roots: the usual scalp area under it. Directions: our rule.
+Overlap (IoU) of drawn hair with the true groom at 0 / 90 / 180 deg:
+
+| Style | Old placeholder | Inside the true shape | Inside the Pixal3D shape | Direction error, true / Pixal3D |
+|---|---|---|---|---|
+| curly bob | .22 / .13 / .04 | .78 / .88 / .90 | .76 / .78 / .84 | 19 / 20 deg |
+| straight bob | .26 / .15 / .05 | .81 / .92 / .94 | .65 / .70 / .72 | 15 / 16 deg |
+
+- The hair mask is the render's own, so photo segmentation error is not included.
+- Two faults in the labelling were fixed after looking at these same two subjects (position weight; visibility now tested
+  against triangles, not sample points; before the fix the back was bald, IoU .42-.52). Expect new faces to do worse.
+- Still wrong: a thin patch at the crown, some shirt and neck taken as hair with stray strands there, no curl.
+- The true shape arm is given the true root area; the Pixal3D arm is given nothing from the true hair.
