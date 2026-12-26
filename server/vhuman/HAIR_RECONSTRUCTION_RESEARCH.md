@@ -539,3 +539,28 @@ drawn strands with the pipeline's predicted hair mask from the same photo, so th
 - Without a length estimate the hair trails down the neck. Length is the first thing needed for short hair.
 - With the cap the hair still hangs straight down (the photo's is swept up and to the side), misses a band at the outer
   edge of the hair, and ends in a blunt line at the nape.
+
+#### Estimated length and direction (2026-12-27)
+
+Scratch `lenfeat.py`, `lenfit.py`, `estgrow.py`.
+
+**Length** is fitted on the outer shape: median and 90th percentile height above the skin, and how far the hair hangs.
+Leaving each of the 36 scalp styles out in turn, the typical error is a factor of 1.44 (2.86 for one constant length;
+the features were picked from six sets by this same score, so it is a little optimistic). Loose short hair is close;
+updos, ponytails and curls fail (worst factor 7).
+
+**Direction** takes the strand lines in the photo's hair, laid onto the skin, with the sign from the rule.
+
+Four synthetic portraits (own style left out of the length fit), means:
+
+| Arm | Front | Side | Back | Direction error |
+|---|---|---|---|---|
+| Rule, no length | 0.69 | 0.76 | 0.83 | 23° |
+| Estimated length, rule | 0.71 | 0.77 | 0.85 | 23° |
+| Estimated length and photo direction | 0.65 | 0.69 | 0.83 | 24° |
+
+- Estimated / true length in cm: 24.8 / 18.9, 15.9 / 19.6, 17.9 / 13.7, 14.9 / 9.9.
+- Real photo (Hadfield): estimate 5.6 cm, true length unknown; overlap with the predicted hair mask 0.45 → 0.58,
+  and 0.51 with the photo direction. The neck trails are gone.
+- **Verdict:** use the estimated length. Leave the photo direction off: it does not reduce the error and lowers overlap,
+  although the fringe of one bob looks more like the true one. Taking the sign from the rule cannot recover swept-up hair.
