@@ -124,7 +124,8 @@ Their front starts at the hem of the coat, so that they do not poke through it i
 The body under clothes is painted in the cloth's colour, including the inside of the arms and legs under a coat. Hands
 that the photo does not show get the colour of the visible hand, or else of the face (`hidden_hands` under `pixal3d` in
 `body_report.json`). The photo is never painted onto a part that something else covers. Where a garment ends, such as the edges of an open
-coat over a shirt, this is decided per texel from the garment masks, so the border follows the picture, not the triangles.
+coat over a shirt, the body just under the edge keeps the
+photo, so the border follows the picture, not the triangles.
 
 Coats and jackets hang: their back falls from the shoulders and the seat instead of following the small of the back and
 each leg, and below the hips the cloth follows both legs, weighted by how near each one is.
@@ -141,7 +142,13 @@ replaced only when at least 15% of the back repeats the front (`back_copied`), i
 (`back_uneven` 0.45 or more), or at least 12% of it is missing (`back_hole`). `back` says which one was used:
 `pixal3d` or `plain cloth`. Seams, vents and folds of the real back are not guessed. Faces outside the garment's mask
 are dropped, teeth left by the cut are removed and open edges, such as collars and lapels, are straightened
-together with the two rings of cloth behind them. Folds and patches that Pixal3D itself modelled there remain.
+together with the two rings of cloth behind them. Where placing the cloth on the body has folded triangles over, which
+shows as dark polygons, those spots are relaxed.
+
+Pixal3D's collars look torn once trimmed, so `--collar-band` has `garment_collar.py` replace them on coats and jackets with a plain
+band that stands where the body's neck begins, in the coat's colour. It is left open where the coat has nothing at the neck.
+The collar's own shape and anything within 6 cm of the neck, such as a top button, are lost. It is off by default: walking in Unreal, the band reads as a loose ring and stand-up
+collars disappear.
 
 Pixal3D joins sleeves to the side of a coat wherever they touch in the photo. Such faces are cut
 (`faces_cut_between_limbs`), so that raising an arm does not stretch cloth. The body shows there, painted in the

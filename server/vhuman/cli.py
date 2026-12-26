@@ -342,6 +342,7 @@ def cmd_body(args) -> dict:
                               "qwen_preset": args.qwen_preset, "body_model": args.body_model,
                               "posture": args.posture, "metahuman": args.metahuman, "hair": args.hair,
                               "coat_back": args.coat_back, "clothes_sheet": args.clothes_sheet,
+                              "collar_band": args.collar_band,
                               "garments": [x.strip() for x in args.garments.split(",") if x.strip()]},
                              _progress, threading.Event(), python=args.qwen_python,
                              rig_python=args.rig_python, model_dir=args.sam3d_body_model,
@@ -695,6 +696,8 @@ def main(argv=None) -> int:
     sp.add_argument("--clothes-sheet", action="store_true",
                     help="lay photographed clothes that are in no garment mask (shirt, apron) on the body as a thin "
                          "sheet; off by default, it can look flat in Unreal")
+    sp.add_argument("--collar-band", action="store_true",
+                    help="replace the modelled collar of coats with a plain band; off by default, it reads as a loose ring")
     sp.add_argument("--hair", choices=("auto", "shell", "none"), default="auto",
                     help="scalp hair, for short hair (--body-model gnm only). auto: strands over a shell on the head; "
                          "shell: only the solid shell")

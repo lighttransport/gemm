@@ -241,18 +241,16 @@ def _clothed_colours(colors, under, vertices, faces, joints, weights, names, ima
     if greyscale:
         colors = without_colour(np.clip(colors, 0, 255).astype(np.uint8)[None])[0]
     covered = under[faces].all(1)
-    return colors, (visible, covered, darkest[faces].min(1), _rim_faces(faces, covered), cloth_pixels), report
+    return colors, (visible, covered & ~_rim_faces(faces, covered), darkest[faces].min(1)), report
 
 
 def _rim_faces(faces, covered, rings=2):
-    """Faces within ``rings`` of the border between covered and uncovered faces, on either side."""
-    def reach(chosen):
-        near = np.zeros(faces.max() + 1, bool)
-        near[faces[chosen]] = True
-        for _ in range(rings - 1):
-            near[faces[near[faces].any(1)]] = True
-        return near[faces].any(1)
-    return np.where(covered, reach(~covered), reach(covered))
+    """Covered faces within ``rings`` of an uncovered one."""
+    near = np.zeros(faces.max() + 1, bool)
+    near[faces[~covered]] = True
+    for _ in range(rings - 1):
+        near[faces[near[faces].any(1)]] = True
+    return covered & near[faces].any(1)
 
 
 def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, weights: np.ndarray,
@@ -263,9 +261,9 @@ def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, wei
     # toward the MHR surface before export, so this hidden overlap avoids a gap.
     # A mesh seam (keep: face mask) replaces the height cut; normals still use every face.
     # photo_vertices: the same body in the photographed pose, when `vertices` were straightened.
-    # clothed: (faces the camera sees, faces under cloth, darkest photo value per face, faces along the
-    # cloth's border, pixels of cloth); the photo is not used where something else is in front. Along the
-    # border this is decided per texel, so that cloth ends where the picture shows it ending.
+    # clothed: (faces the camera sees, faces well under cloth, darkest photo value per face); the photo is
+    # not used where something else is in front. Faces under the edge of the cloth keep the photo, so that
+    # the cloth ends where the picture shows it ending.
     photo_vertices = vertices if photo_vertices is None else photo_vertices
     all_faces = faces
     faces = faces[vertices[faces].mean(axis=1)[:, 1] <= neck_y + .025] if keep is None else faces[keep]
@@ -291,8 +289,7 @@ def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, wei
     front_count = 0
     if clothed is not None:
         chosen = vertices[all_faces].mean(axis=1)[:, 1] <= neck_y + .025 if keep is None else keep
-        visible, covered, darkest, rim = (x[chosen] for x in clothed[:4])
-        cloth = clothed[4]
+        visible, covered, darkest = (x[chosen] for x in clothed)
     # At 2048 this visits about one million texels. Interpolating projected
     # pixels retains detail that vertex-colour transfer would discard.
     for i, tri in enumerate(faces):
@@ -303,8 +300,8 @@ def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, wei
         if not len(xs) or not len(ys):
             continue
         xx, yy = np.meshgrid(xs, ys)
-        u = xx / res * grid - col[i]
-        v = yy / res * grid - row[i]
+        u = (xx + .5) / res * grid - col[i]
+        v = (yy + .5) / res * grid - row[i]
         b1, b2 = (u - .09) / .78, (v - .09) / .78
         b0 = 1 - b1 - b2
         inside = (b0 >= 0) & (b1 >= 0) & (b2 >= 0)
@@ -326,13 +323,14 @@ def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, wei
             ix = np.clip(ix, 0, photo.shape[1] - 1)
             iy = np.clip(iy, 0, photo.shape[0] - 1)
             ok &= photo[iy, ix, 3] > 127
-            if clothed is not None and rim[i]:
-                ok &= ~cloth[iy, ix]
-            elif clothed is not None and covered[i]:
+            if clothed is not None and covered[i]:
                 ok[:] = False  # whatever the photo shows there lies on the cloth
+            weight = np.ones(len(ix))
             if clothed is not None and darkest[i] > 0:
-                ok &= photo[iy, ix, :3].mean(1) > darkest[i]
-            fill[ok] = photo[iy[ok], ix[ok], :3]
+                # Fade out what is too dark to be this hand; a hard switch leaves patches.
+                weight = np.clip((photo[iy, ix, :3].mean(1) - darkest[i]) / (.6 * darkest[i]), 0, 1)
+                ok &= weight > 0
+            fill[ok] += weight[ok, None] * (photo[iy[ok], ix[ok], :3] - fill[ok])
             front_count += int((ok & inside.reshape(-1)).sum())
         tex[yy, xx] = np.clip(fill, 0, 255).astype(np.uint8).reshape(len(ys), len(xs), 3)
     return part, tex, {"triangles": int(len(faces)), "atlas": res, "photo_texels": front_count}
@@ -603,7 +601,8 @@ def _posture(assets, params, shape, mode: str, meta: dict):
 def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
              head_assets: Path = DEFAULT_HEAD, res: int = 2048, *, mhr_assets: Path | None = None,
              body_model: str = "mhr", posture: str | None = None, coat_back: str = "plain",
-             hair: str = "strands", clothes_sheet: bool = False) -> dict:
+             hair: str = "strands", clothes_sheet: bool = False,
+             collar_band: bool = False) -> dict:
     from . import model as body_models
     bm = body_models.get(body_model)
     start = time.perf_counter()
@@ -703,7 +702,7 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     from .garments import import_garments
     garment_parts, garment_mats, garment_report, under = import_garments(out, photo_vertices, faces, joints4, weights4,
                                                                          rgba, meta, list(rig["names"]), coat_back=coat_back,
-                                                                         clothes_sheet=clothes_sheet)
+                                                                         clothes_sheet=clothes_sheet, collar_band=collar_band)
     clothed = None
     if under is not None:
         colors, clothed, skin_report = _clothed_colours(colors, under, photo_vertices, faces, joints4, weights4,
@@ -784,13 +783,14 @@ def main(argv=None) -> int:
     ap.add_argument("--coat-back", choices=("plain", "auto"), default="plain")
     ap.add_argument("--hair", choices=("strands", "shell"), default="strands")
     ap.add_argument("--clothes-sheet", action="store_true")
+    ap.add_argument("--collar-band", action="store_true")
     ap.add_argument("--posture", choices=("auto", "upright", "estimated"),
                     help="auto removes SAM 3D Body's stoop from standing people (default for gnm)")
     args = ap.parse_args(argv)
     print(json.dumps(assemble(args.head_dir, args.out, args.model, args.head_assets, args.res,
                               mhr_assets=args.mhr_assets, body_model=args.body_model, posture=args.posture,
                               coat_back=args.coat_back, hair=args.hair,
-                              clothes_sheet=args.clothes_sheet), default=float),
+                              clothes_sheet=args.clothes_sheet, collar_band=args.collar_band), default=float),
           flush=True)
     return 0
 

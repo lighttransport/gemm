@@ -14,7 +14,7 @@ from ..rig.build import ExportPart
 from ..rig.common import vertex_normals
 from .assemble import FLIP_CAMERA, FLIP_PIXAL, _project, is_greyscale, without_colour
 from . import garment_back as gb
-from . import garment_extra, garment_lining
+from . import garment_collar, garment_extra, garment_lining
 from . import garment_shell as gs
 from .garment_fit import (FOOTWEAR, OUTER, bridges, clear_body, clearance, closed_patch, depth_layers, exposed, fit,
                           in_picture, share_legs, weld, welded_normals)
@@ -157,11 +157,12 @@ def _new_back(source, tris, owner, keep, layout, mask, image, unproject, top: bo
 def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
                     joints: np.ndarray, weights: np.ndarray,
                     image: np.ndarray, meta: dict, names=None, coat_back: str = "plain",
-                    clothes_sheet: bool = False):
+                    clothes_sheet: bool = False, collar_band: bool = False):
     """Garment parts shaped to the body; see garment_fit.py. ``image`` is the picture ``meta`` describes.
 
     ``names`` are the joint names, which tell arms from legs. ``coat_back`` "auto" keeps Pixal3D's back of a
-    coat when it passes the checks of garment_back.py. ``clothes_sheet`` adds the sheet of garment_extra.py.
+    coat when it passes the checks of garment_back.py. ``clothes_sheet`` adds the sheet of garment_extra.py,
+    ``collar_band`` replaces modelled collars by garment_collar.py's band.
     Returns parts, materials, the report and
     (body vertices under cloth, their cloth colours, pixels of cloth in the picture)."""
     from scipy.spatial import cKDTree
@@ -277,6 +278,39 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
         rec["lining_vertices"] = len(ids)
         rec["vertices"] += len(ids)
 
+    def add_collar(rec, gap):
+        """A plain band instead of the top's modelled collar."""
+        line = None if limbs is None else garment_collar.neckline(vertices, limbs.head)
+        if line is None:
+            return
+        own = [p for p in parts if p.name.startswith(f"garment_{rec['name']}_")]
+        cloth = np.concatenate([p.positions[np.unique(p.tris)] for p in own if len(p.tris)]).astype(np.float64)
+        made = garment_collar.band(vertices, line, cloth, gap)
+        if made is None:
+            return
+        colours = []
+        for p in own:
+            colour = None if p.name.endswith(("_back", "_lining")) else _face_colours(p, materials[p.material])
+            if colour is not None and len(p.tris):
+                hit = garment_collar.replaced(p.positions[p.tris].mean(1), line)
+                colours.append(colour[hit])
+        colours = np.concatenate(colours) if colours else np.zeros((0, 3))
+        if len(colours) < 20:
+            return
+        positions, tris = made
+        near = tree.query(positions)[1]
+        for p in own:
+            p.tris = p.tris[~garment_collar.replaced(p.positions[p.tris].mean(1), line)]
+        name = f"garment_{rec['name']}_collar"
+        texture = np.full((8, 8, 3), np.median(colours, axis=0), np.uint8)
+        materials[name] = _cloth_material(name, without_colour(texture) if greyscale else texture)
+        parts.append(ExportPart(name, name, positions.astype(np.float32),
+                                welded_normals(positions, tris, np.arange(len(positions))).astype(np.float32),
+                                np.full((len(positions), 2), .5, np.float32), None, tris.astype(np.int32),
+                                joints[near].astype(np.uint16), weights[near].astype(np.float32)))
+        rec["collar_vertices"] = len(positions)
+        rec["vertices"] += len(positions)
+
     def add_extra(offset):
         """Photographed clothes that are no garment of their own, just below the tops."""
         accepted = {True: np.zeros_like(coats), False: np.zeros_like(coats)}
@@ -382,6 +416,8 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
             kept = np.flatnonzero(keep)
             keep[kept[~gb.main_pieces(tris[kept], group, .002)]] = False
             placed = gb.even_rim(placed, tris[keep], group)
+            if word not in FOOTWEAR:  # shoes do not fold, and smoothing them bares the feet
+                placed = gb.unfold(placed, tris[keep], group)
             normals = welded_normals(placed, tris, group)
             candidates, follow = [], []
             j4, w4 = follow_body(near, placed)
@@ -424,6 +460,8 @@ def import_garments(out: Path, vertices: np.ndarray, faces: np.ndarray,
         part.tris = part.tris[~lined[near[part.tris]].all(1)]
     for top in tops:
         add_lining(*top)
+        if collar_band:
+            add_collar(top[0], top[4])
     if tops and clothes_sheet:
         add_extra(min(top[4] for top in tops) * .75)
     parts = [p for p in parts if len(p.tris)]

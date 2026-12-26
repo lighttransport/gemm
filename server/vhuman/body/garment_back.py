@@ -223,6 +223,34 @@ def even_rim(points, faces, group, rounds=40):
     return x[group]
 
 
+def unfold(points, faces, group, rounds=30):
+    """Relax only the spots where triangles have folded over, which would shade as dark polygons."""
+    edges = np.unique(_edges(group[faces]), axis=0)
+    edges = edges[edges[:, 0] != edges[:, 1]]
+    n = group.max() + 1
+    x = np.zeros((n, 3))
+    x[group] = points
+    g = group[faces]
+    degree = np.maximum(np.bincount(edges.ravel(), minlength=n), 1)[:, None]
+    for _ in range(rounds):
+        face = np.cross(x[g[:, 1]] - x[g[:, 0]], x[g[:, 2]] - x[g[:, 0]])
+        total = np.zeros((n, 3))
+        for c in range(3):
+            np.add.at(total, g[:, c], face)
+        total /= np.maximum(np.linalg.norm(total, axis=1, keepdims=True), 1e-12)
+        face /= np.maximum(np.linalg.norm(face, axis=1, keepdims=True), 1e-12)
+        folded = g[((total[g] * face[:, None]).sum(2) < .5).any(1)]
+        move = np.zeros(n, bool)
+        move[folded] = True
+        if not move.any():
+            break
+        around = np.zeros((n, 3))
+        for a, b in ((0, 1), (1, 0)):
+            np.add.at(around, edges[:, a], x[edges[:, b]])
+        x[move] = .5 * x[move] + .5 * (around / degree)[move]
+    return x[group]
+
+
 def main_pieces(faces, group, share=.01):
     """Faces of connected pieces holding at least ``share`` of all faces."""
     from scipy.sparse import coo_matrix

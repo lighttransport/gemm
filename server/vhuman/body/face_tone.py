@@ -11,7 +11,7 @@ import numpy as np
 from ..rig.bake import dilate, rasterize_uv
 
 LUMA = np.array([.2126, .7152, .0722])
-TRUST = (.1, .45)     # confidence at which the portrait starts to count, and counts fully
+TRUST = (.2, .65)     # confidence at which the portrait starts to count, and counts fully
 RADIUS = .012         # metres; brightness is compared over patches of this size
 MAX_GAIN = 3.
 # Below the chin, and behind and under the jaw, the portrait mostly shows a collar. Metres.
