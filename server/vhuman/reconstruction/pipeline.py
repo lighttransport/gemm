@@ -1,6 +1,7 @@
 """Offline worker. Publish candidates only after all requested outputs succeed."""
 import argparse
 import json
+import os
 import shutil
 import time
 import uuid
@@ -131,7 +132,6 @@ def foreign_boundary_mask(rgb, labels, confidence, ipd, *, guard_ipd=MASK_GUARD_
        chroma. Brows, eyes, nose, mouth and lips are never excluded here. Excluded texels get the prior;
     3. strands: loose hair strands on the skin near the hair label (hair_strand_mask; VHUMAN_MASK_STRANDS=0 off).
     Returns (bool mask, report)."""
-    import os
     import cv2
     from scipy.ndimage import distance_transform_edt, gaussian_filter, binary_opening, binary_dilation
     labels, confidence = np.asarray(labels), np.asarray(confidence)
@@ -339,7 +339,6 @@ def background_exclusions(views, out, guard=SKIN_PRIOR_BG_GUARD_PX, foreign_boun
     """Remove the photo background (face parser) from the skin bake so backdrop pixels at the head's
     outline are refilled by the texture prior instead of baked in as grey or white patches.
     foreign_boundary: also drop the hair/clothing bleed band (foreign_boundary_mask); VHUMAN_MASK_BOUNDARY=0 off."""
-    import os
     from PIL import Image
     from scipy.ndimage import binary_dilation
     from ..face_parsing import FaceParser, parse_face
@@ -551,6 +550,13 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
             bind_residual=(full_rest-offset)@rotation/scale-rest
             full_capture = np.stack([scale*full.evaluate(beta,e,r,t,bind_residual=bind_residual)[0]@rotation.T+offset
                                      for e,r,t in zip(expr,native_rot,native_trans)])
+            lid_shift=None
+            if os.environ.get('VHUMAN_LID_FIT','0')=='1' and len(doc['views'])==1:       # before the bake, so that the lid skin of the texture belongs to the fitted lids
+                from . import lid_fit, lid_line
+                before=full_capture[0].copy()
+                full_capture[0],report['lid_fit']=lid_fit.fit_head(before,full_rest,scale*joints@rotation.T+offset,full.data['triangles'],exterior,cams[0],
+                                                                 np.asarray(Image.open(doc['views'][0]['image_path']).convert('RGB')),lid_line.weights_file(),lining=full.group('skin'))
+                lid_shift=(full_capture[0]-before).astype(np.float32)
             captured=full_capture[:,exterior].astype(np.float32)
             component_names = full.data['mesh_component_names']
             component = np.full(len(full.data['triangles']),-1,np.int16)
@@ -563,6 +569,7 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
                 full_triangles=full.data['triangles'],full_triangle_uvs=full.data['triangle_uvs'],
                 full_component_ids=component,component_names=component_names,
                 gnm_alignment_offset=offset,gnm_bind_residual=bind_residual,gnm_identity=beta,gnm_expressions=expr,gnm_rotations=native_rot,gnm_translations=native_trans,gnm_joint_positions=scale*joints@rotation.T+offset)
+            if lid_shift is not None:anatomy['lid_shift']=lid_shift
             report['complete_anatomy'] = dict(vertices=len(rest),identity_dim=full.identity_dim,
                 expression_dim=full.expression_dim,unsupported_identity_modes='eye and tooth parameters remain neutral priors')
         np.savez_compressed(staging/'geometry.npz',neutral=neutral,captured=captured,
@@ -573,7 +580,6 @@ def run(folder, *, observation_file=None, profile='full', face_model='gnm_v3',
         guide_report=learned_report=None
         learned=bool(skin_estimator and skin_prior)
         if flat_guide is None:
-            import os
             flat_guide=bool(skin_prior) and os.environ.get('VHUMAN_FLAT_GUIDE','1')!='0'
         if flat_guide and not learned:
             from . import flat_guide as fg

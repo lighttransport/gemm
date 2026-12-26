@@ -235,7 +235,7 @@ def prepare(candidate, out, *, accessories='keep', detail_preset='mature',head_f
         if 'full_captured' not in z:raise ValueError('offline rendering needs complete GNM anatomy; rebuild candidate')
         full=z['full_captured'][0];tri=z['full_triangles'];uv=z['full_triangle_uvs']
         joints=z['gnm_joint_positions'];component=z['full_component_ids'];names=z['component_names']
-        if 'full_neutral' in z:joints,eye_socket_shift=follow_eye_sockets(joints,z['full_neutral'],full)
+        if 'full_neutral' in z:joints,eye_socket_shift=follow_eye_sockets(joints,z['full_neutral'],full-z['lid_shift'] if 'lid_shift' in z else full)     # the lids slid over the eyeball; it stays
         else:eye_socket_shift=None
         # Optional refined ears: surface-bound vertices replacing native ear faces.
         bound_keys=('dense_captured','dense_triangles','dense_triangle_uvs','bind_ids','bind_weights','bind_offsets','removed_triangles')
