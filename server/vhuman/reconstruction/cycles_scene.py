@@ -14,6 +14,51 @@ import numpy as np
 from mathutils import Matrix,Vector
 
 
+def soft_limbus(materials,cornea,width,wet,out,crisp=0.,request=None):
+    """The eye white reaches `width` (share of the iris radius) over the cornea as a film that goes from clear to opaque, so that the iris fades
+    into the white as in a real eye; the cornea alone is glass up to a sharp line. wet: weight of a smooth tear film over the white.
+    crisp: strength of the lamps of a light estimated from a photo (light.json beside the map) as small sharp reflections. In the map they are
+    as blurred as the skin allows to tell, and an eye in such a light looks dry. Seen by the camera only, they do not light anything."""
+    import bpy,json
+    size=float(json.loads((out/'eye_params.json').read_text())['cornea']['size'])
+    def white(nt):
+        """Principled node with the colour of the white; inside the iris edge the texture is empty, so the colour just outside continues."""
+        n=nt.nodes;l=nt.links;uv=n.new('ShaderNodeUVMap');off=n.new('ShaderNodeVectorMath');off.operation='SUBTRACT';off.inputs[1].default_value=(.5,.5,0);l.new(uv.outputs['UV'],off.inputs[0])
+        length=n.new('ShaderNodeVectorMath');length.operation='LENGTH';l.new(off.outputs['Vector'],length.inputs[0]);unit=n.new('ShaderNodeVectorMath');unit.operation='NORMALIZE';l.new(off.outputs['Vector'],unit.inputs[0])
+        far=n.new('ShaderNodeMath');far.operation='MAXIMUM';l.new(length.outputs['Value'],far.inputs[0]);far.inputs[1].default_value=size*1.08
+        scale=n.new('ShaderNodeVectorMath');scale.operation='SCALE';l.new(unit.outputs['Vector'],scale.inputs[0]);l.new(far.outputs[0],scale.inputs['Scale'])
+        back=n.new('ShaderNodeVectorMath');back.operation='ADD';back.inputs[1].default_value=(.5,.5,0);l.new(scale.outputs['Vector'],back.inputs[0])
+        return length.outputs['Value'],back.outputs['Vector']
+    m=materials['sclera'];nt=m.node_tree;_,at=white(nt);tex=next(x for x in nt.nodes if x.type=='TEX_IMAGE');nt.links.new(at,tex.inputs['Vector'])
+    skin=next(x for x in nt.nodes if x.type=='BSDF_PRINCIPLED')
+    def coat(node):
+        node.inputs['Coat Weight'].default_value=wet;node.inputs['Coat Roughness'].default_value=.03;node.inputs['Coat IOR'].default_value=1.336
+    coat(skin)
+    nt=materials['cornea'].node_tree;radius,at=white(nt);film=nt.nodes.new('ShaderNodeBsdfPrincipled');image=nt.nodes.new('ShaderNodeTexImage');image.image=tex.image;nt.links.new(at,image.inputs['Vector']);nt.links.new(image.outputs['Color'],film.inputs['Base Color'])
+    film.inputs['Roughness'].default_value=skin.inputs['Roughness'].default_value;coat(film)
+    fade=nt.nodes.new('ShaderNodeMapRange');fade.interpolation_type='SMOOTHERSTEP';fade.clamp=True;fade.inputs['From Min'].default_value=size*(1-width);fade.inputs['From Max'].default_value=size;nt.links.new(radius,fade.inputs['Value'])
+    bend=nt.nodes.new('ShaderNodeMath');bend.operation='POWER';bend.inputs[1].default_value=2.;nt.links.new(fade.outputs['Result'],bend.inputs[0])     # most of the change close to the rim: the iris keeps its size
+    mix=nt.nodes.new('ShaderNodeMixShader');nt.links.new(bend.outputs[0],mix.inputs[0]);nt.links.new(cornea.outputs['BSDF'],mix.inputs[1]);nt.links.new(film.outputs['BSDF'],mix.inputs[2]);nt.links.new(mix.outputs[0],nt.nodes.get('Material Output').inputs['Surface'])
+    path=Path(request['hdri']['path']).with_name('light.json') if crisp and request.get('lighting')=='hdri' else None
+    lamps=[v for v in json.loads(path.read_text())['lamps'] if v['width_degrees']>3.] if path and path.is_file() else []
+    for key in ('sclera','cornea') if lamps else ():
+        materials[key].cycles.emission_sampling='NONE'                 # not a lamp: it would take light samples from the real ones, and the skin turns grainy
+        nt=materials[key].node_tree;n=nt.nodes;l=nt.links;target=n.get('Material Output').inputs['Surface'];surface=target.links[0].from_socket
+        def math(op,a,b):
+            m=n.new('ShaderNodeMath');m.operation=op
+            for i,v in enumerate((a,b)):
+                if isinstance(v,(int,float)):m.inputs[i].default_value=float(v)
+                else:l.new(v,m.inputs[i])
+            return m.outputs[0]
+        mirror=n.new('ShaderNodeTexCoord').outputs['Reflection'];fresnel=n.new('ShaderNodeFresnel');fresnel.inputs['IOR'].default_value=1.376;eye=n.new('ShaderNodeLightPath').outputs['Is Camera Ray']
+        for v in lamps:
+            radius=np.radians(np.clip(.35*v['width_degrees'],2.,5.));dot=n.new('ShaderNodeVectorMath');dot.operation='DOT_PRODUCT';l.new(mirror,dot.inputs[0]);dot.inputs[1].default_value=v['direction']
+            edge=n.new('ShaderNodeMapRange');edge.interpolation_type='SMOOTHSTEP';edge.clamp=True;edge.inputs['From Min'].default_value=np.cos(radius*1.2);edge.inputs['From Max'].default_value=np.cos(radius*.8);l.new(dot.outputs['Value'],edge.inputs['Value'])
+            glow=n.new('ShaderNodeEmission');glow.inputs['Color'].default_value=(*v['energy'],1.);l.new(math('MULTIPLY',math('MULTIPLY',edge.outputs['Result'],fresnel.outputs['Fac']),math('MULTIPLY',eye,crisp/(np.pi*np.sin(radius)**2))),glow.inputs['Strength'])
+            add=n.new('ShaderNodeAddShader');l.new(surface,add.inputs[0]);l.new(glow.outputs[0],add.inputs[1]);surface=add.outputs[0]
+        l.new(surface,target)
+
+
 def rotations_from_vectors(vectors):
     vectors=np.asarray(vectors)
     angle=np.sqrt(np.maximum((vectors*vectors).sum(-1),1e-8))
@@ -312,6 +357,8 @@ def full_skin_graph(skin,node,bound,out,request):
         legacy_k=k
         if float(mo.get('skin_pore_scale',1.))!=1.:
             k=math('MULTIPLY',k,float(mo['skin_pore_scale']))
+        if preserve_lids and float(mo.get('skin_lid_pore_scale',1.))!=1.:      # the skin around the eyes has its own pore pattern
+            legacy_k=math('MULTIPLY',legacy_k,float(mo['skin_lid_pore_scale']))
         strength=float(request.get('skin_normal_strength',1.))
         st=strength
         if mo.get('peri_knobs'):
@@ -1004,6 +1051,8 @@ def run(request):
     materials['cornea'],cornea=material('cornea',(1,1,1),float(eye_mo.get('cornea_roughness',.025)),1,
                                         float(eye_mo.get('cornea_ior',config['optical_eyes']['ior'])))
     if 'cornea_specular' in eye_mo:cornea.inputs['Specular IOR Level'].default_value=float(eye_mo['cornea_specular'])
+    if float(eye_mo.get('eye_limbus_width',0.))>0 and eye_mo.get('eye_unified',0.)<.5 and not eye_mo.get('eye_model_layered2') and (out/'eye_params.json').is_file():
+        soft_limbus(materials,cornea,float(eye_mo['eye_limbus_width']),float(eye_mo.get('eye_wet_coat',0.)),out,float(eye_mo.get('eye_crisp_lamps',0.)),request)
     if eye_mo.get('eye_unified',0.) >= .5:
         # UE's eye shading model shades a single opaque surface with a separate iris normal;
         # this diagnostic uses a unified albedo and a dielectric highlight, not a glass cap.

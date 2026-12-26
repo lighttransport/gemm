@@ -13,8 +13,9 @@ class SkinProfileTests(unittest.TestCase):
         self.assertEqual(defaults['skin_normal_weighted_blend'],1)
         self.assertEqual(defaults['skin_micro_isotropic'],1)
         self.assertEqual(defaults['skin_normal_preserve_lids'],1)
-        self.assertEqual(defaults['skin_pore_scale'],.5)
+        self.assertEqual((defaults['skin_pore_scale'],defaults['skin_lid_pore_scale']),(.25,.5))
         self.assertEqual(defaults['eye_contact_skin_strength'],1)
+        self.assertEqual([defaults[k] for k in ('eye_limbus_width','eye_wet_coat','eye_crisp_lamps')],[.16,1,1])
         self.assertEqual(defaults['eye_contact_skin_width_m'],.0012)
         self.assertEqual(defaults['eye_contact_strength'],.8472126447375768)
         self.assertNotIn('skin_indirect_firefly_guard',defaults)
@@ -26,6 +27,11 @@ class SkinProfileTests(unittest.TestCase):
         self.assertNotIn('skin_micro_isotropic',disabled)
         self.assertNotIn('skin_lighting_profile',default_overrides('baseline', ()))
         self.assertNotIn('skin_lighting_profile',default_overrides('full', ('2c',)))
+
+    def test_eye_surface_values_are_checked(self):
+        preflight(dict(quality='full',ablate=(),material_overrides=default_overrides('full', ())))
+        for key,value in (('eye_limbus_width',.9),('eye_wet_coat',2),('eye_crisp_lamps',-1)):
+            with self.assertRaises(ValueError):preflight(dict(quality='full',ablate=(),material_overrides=default_overrides('full', (),{key:value})))
 
     def test_previous_profile_flags_remain_explicit(self):
         old=dict(skin_lighting_profile=1,skin_normal_weighted_blend=0,skin_micro_isotropic=0,

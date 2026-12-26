@@ -26,10 +26,14 @@ def default_overrides(quality, ablate, overrides=None):
             result.setdefault('eye_contact_strength',.8472126447375768)
             result.setdefault('eye_contact_skin_strength',1.)
             result.setdefault('eye_lid_shade',.4)
+            result.setdefault('eye_limbus_width',.16)          # soft edge of the iris, wet eye white, sharp reflections (cycles_scene.soft_limbus)
+            result.setdefault('eye_wet_coat',1.)
+            result.setdefault('eye_crisp_lamps',1.)
             result.setdefault('eye_contact_skin_width_m',.0012)
             result.setdefault('skin_normal_weighted_blend',1.)
             result.setdefault('skin_micro_isotropic',1.)
-            result.setdefault('skin_pore_scale',.5)
+            result.setdefault('skin_pore_scale',.25)          # stronger generic pores look like orange peel and hide the wrinkles of the photo
+            result.setdefault('skin_lid_pore_scale',.5)
             result.setdefault('skin_normal_preserve_lids',1.)
     return result
 
@@ -90,6 +94,9 @@ def preflight(request):
     skin_strength=float(mo.get('eye_contact_skin_strength',0.))
     if not np.isfinite(skin_strength) or not 0<=skin_strength<=1:
         raise ValueError('eye_contact_skin_strength must be in [0,1]')
+    for key,most in (('eye_limbus_width',.5),('eye_wet_coat',1.),('eye_crisp_lamps',10.)):
+        value=float(mo.get(key,0.))
+        if not np.isfinite(value) or not 0<=value<=most:raise ValueError(f'{key} must be in [0,{most:g}]')
     lid=float(mo.get('eye_lid_shade',0.))
     if not np.isfinite(lid) or not 0<=lid<=1:raise ValueError('eye_lid_shade must be in [0,1]')
     contact=float(mo.get('eye_contact_blur',0.))
@@ -100,8 +107,9 @@ def preflight(request):
     skin_coverage=float(mo.get('eye_contact_skin_coverage',0.))
     if not np.isfinite(skin_coverage) or skin_coverage not in (0.,1.):
         raise ValueError('eye_contact_skin_coverage must be 0 or 1')
-    pore_scale=float(mo.get('skin_pore_scale',1.))
-    if not np.isfinite(pore_scale) or pore_scale<0:raise ValueError('skin_pore_scale must be finite and nonnegative')
+    for key in ('skin_pore_scale','skin_lid_pore_scale'):
+        pore_scale=float(mo.get(key,1.))
+        if not np.isfinite(pore_scale) or pore_scale<0:raise ValueError(f'{key} must be finite and nonnegative')
 
 
 def compose(native, passes, metadata, overrides):
