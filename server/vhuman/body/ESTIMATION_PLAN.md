@@ -86,3 +86,29 @@ different points on the GNM body, so the head came out a tenth too small, and GN
 where a template neck ends. The head is now fitted to the body's head by its surface, the body is cut at the neck
 opening, and the opening's rim follows the body's skin weights. Checked on one pair (head 291dfa911553, body
 650ac67354cd). A skin colour step remains, and a nod or a backward tilt of about 20 degrees shows a thin sliver.
+
+## Step 3 results (2026-12-27): separate photos in different poses
+
+32 new rendered bodies with 4 pictures each (one shape; new pose, camera and clothes per picture). "1 photo" is the
+mean over using each of the four pictures on its own; "4 photos" uses the same picture for the pose and the shape of
+all four. In mm.
+
+| Measure | 1 photo | 4 photos | Change (95% range) |
+|---|---|---|---|
+| Shape in rest pose | 26.8 | 26.0 | -0.8 (-1.1 to -0.5) |
+| Shape at known height | 16.3 | 15.7 | -0.6 (-0.7 to -0.5) |
+| Height | 65.4 | 64.1 | -1.2 (-2.3 to -0.3) |
+| Joint, best similarity alignment | 27.3 | 27.3 | 0.0 |
+| Vertex, pelvis aligned | 78.1 | 77.8 | -0.3 |
+
+- The gain is real but under 1 mm. SAM 3D Body makes the same mistake in every picture: height estimates of one
+  person differ by 15 mm between pictures, while the error left after averaging them and removing the mean bias is
+  78 mm.
+- Averaging SAM's shape and bone scales or the fitted GNM identity gave the same result.
+- One shared shape fitted to four outlines was not better than the outline of one picture: shape at known height 9.5
+  against 9.7 mm with tight clothes, 22.2 against 22.3 mm with outlines widened by 8 px. That code is not in the repository.
+- At a known height, SAM's shape (16.3 mm) is worse than the average body scaled to that height (13.0 mm). Moving the
+  estimate three quarters of the way to the average gave 12.7 mm. Not applied: it makes people look alike, and these
+  test bodies come from GNM's own shape space, which favours the average.
+
+Limits: renders only, and every picture of a person is drawn the same way. Real photos may disagree more.

@@ -124,13 +124,15 @@ def colours(g: GNMBody, vertices, rng) -> np.ndarray:
     return out.astype(np.float32)
 
 
-def make(out: Path, count: int, seed: int) -> None:
+def make(out: Path, count: int, seed: int, photos: int = 1) -> None:
+    """``count`` subjects with ``photos`` pictures each: one shape, a new pose, camera and clothes per picture."""
     b, rng = Bodies(), np.random.default_rng(seed)
     (out / "mesh").mkdir(parents=True, exist_ok=True)
-    truth = {k: [] for k in ("identity", "rotations", "vertices", "joints", "cam_t", "focal", "yaw", "posed")}
-    for n in range(count):
+    truth = {k: [] for k in ("identity", "rotations", "vertices", "joints", "cam_t", "focal", "yaw", "posed", "subject")}
+    for n in range(count * photos):
         posed = n % 3 == 2
-        identity = b.identity(rng)
+        if n % photos == 0:
+            identity = b.identity(rng)
         rotations = b.random_pose(rng, identity, posed)
         vertices, joints = b.pose(identity, rotations)
         yaw = rng.uniform(-.6, .6)
@@ -152,11 +154,11 @@ def make(out: Path, count: int, seed: int) -> None:
                  camera=camera, shift=shift, focal=pixels, size=SIZE, sun=sun, strength=rng.uniform(2., 4.))
         for key, value in (("identity", identity), ("rotations", rotations), ("vertices", vertices.astype(np.float32)),
                            ("joints", joints), ("cam_t", camera * (-1, 1, 1)), ("focal", pixels), ("yaw", yaw),
-                           ("posed", posed)):
+                           ("posed", posed), ("subject", n // photos)):
             truth[key].append(value)
     np.savez_compressed(out / "truth.npz", **{k: np.stack(v) for k, v in truth.items()})
     heights = [float(v[:, 1].max() - v[:, 1].min()) for v in truth["vertices"]]
-    print(f"{count} subjects, standing height {min(heights):.2f} to {max(heights):.2f} m")
+    print(f"{count} subjects, {photos} picture(s) each, standing height {min(heights):.2f} to {max(heights):.2f} m")
 
 
 def canvas(render: Image.Image):
@@ -187,7 +189,9 @@ def render(out: Path, blender: str) -> None:
             print(f"warning: subject {n} touches the edge of its picture")
         page, bbox, scale = canvas(picture)
         page.save(out / "images" / f"{n:03d}.png")
-        for variant, value in (("assumed", focal(*page.size)), ("true", float(pixels) * scale)):
+        # With several pictures per subject only the focal length the pipeline assumes is run.
+        single = "subject" not in truth or len(set(truth["subject"].tolist())) == len(truth["focal"])
+        for variant, value in (("assumed", focal(*page.size)), ("true", float(pixels) * scale))[:2 if single else 1]:
             rows.append([variant, f"{n:03d}", f"{value:.1f}", *map(str, bbox)])
     (out / "runs.tsv").write_text("".join(" ".join(r) + "\n" for r in rows))
     print(f"{len(truth['focal'])} pictures, {len(rows)} SAM 3D Body runs listed in {out / 'runs.tsv'}")
@@ -282,12 +286,13 @@ def main(argv=None) -> int:
     ap.add_argument("directory", type=Path)
     ap.add_argument("--count", type=int, default=48)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--photos", type=int, default=1, help="pictures per subject (make)")
     ap.add_argument("--blender", default=os.environ.get("VHUMAN_BLENDER",
                                                           str(Path.home() / "local/blender-5.2.2-linux-x64/blender")))
     args = ap.parse_args(argv)
     out = args.directory.resolve()
     if args.command == "make":
-        make(out, args.count, args.seed)
+        make(out, args.count, args.seed, args.photos)
     elif args.command == "render":
         render(out, args.blender)
     else:

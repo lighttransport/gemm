@@ -25,6 +25,7 @@ MODEL_DIR = MODELS_ROOT / "sam3d-body"
 SAM3_MODEL = MODELS_ROOT / "sam3/sam3.model.safetensors"
 CLIP_BPE = MODELS_ROOT / "clip-bpe"
 DEFAULT_RIG_PYTHON = environment_path(ROOT / "tmp/vhuman-rig-venv") / "bin/python"
+MAX_SHAPE_IMAGES = 8
 FILES = ("body_image.png", "body_image_raw.png", "body_mhr.glb", "body_mhr.glb.json",
          "pixal3d_full.glb", "body_basecolor.png", "avatar.glb", "avatar.usda", "avatar_usd.zip",
          "avatar.json", "body_report.json", "garments.json", "hair.json", "hair_mask.png", "hair_head.png",
@@ -322,6 +323,24 @@ def _sam_body(out: Path, bbox, model_dir: Path, mock: bool, cancel, focal: float
     return {"backend": gpu.backend() if use_cuda else "cpu", "bbox": bbox}
 
 
+def _shape_photos(photos, out: Path, model_dir: Path, mock: bool, progress, cancel, sam3_model, clip_bpe,
+                  focal: float | None) -> list[dict]:
+    """SAM 3D Body on the other photos of the person. assemble.py reads out/shape_photos.json."""
+    found, report = [], []
+    for n, photo in enumerate(photos):
+        progress(.13 + .2 * n / len(photos), f"shape photo {n + 1} of {len(photos)}")
+        folder = out / f"shape_{n}"
+        folder.mkdir()
+        cut = _photo_image(photo, folder, mock, cancel, sam3_model, clip_bpe)
+        _sam_body(folder, cut["bbox"], model_dir, mock, cancel, focal)
+        meta = json.loads((folder / "body_mhr.glb.json").read_text())
+        found.append({k: meta[k] for k in ("model_params", "shape")})
+        report.append({k: cut[k] for k in ("file", "sha256", "person_pixels")})
+        shutil.rmtree(folder)
+    (out / "shape_photos.json").write_text(json.dumps(found))
+    return report
+
+
 def _pixal(out: Path, image: Path, name: str, quality: str, mock: bool, cancel) -> dict:
     if mock:
         return {"runner": "mock", "status": "skipped"}
@@ -506,13 +525,19 @@ def _hair(out: Path, cancel, sam3_model: Path, clip_bpe: Path) -> dict:
 
 def body_job(service, request: dict, progress, cancel, *, python=None, rig_python=None,
              model_dir=MODEL_DIR, sam3_model=SAM3_MODEL, clip_bpe=CLIP_BPE, mock=False,
-             body_image=None) -> dict:
-    """``body_image`` is a local photo used instead of the Qwen image. It is an argument, not a
-    request field, so that HTTP clients cannot make the server open local files."""
+             body_image=None, shape_images=()) -> dict:
+    """``body_image`` is a local photo used instead of the Qwen image. ``shape_images`` are further photos of the
+    same person, used for the body shape only (shape_pool.py). Both are arguments, not request fields, so that
+    HTTP clients cannot make the server open local files."""
     if body_image is not None:
         body_image = Path(body_image).resolve()
         if not body_image.is_file():
             raise ValueError("body image must be an existing local image")
+    shape_images = [Path(p).resolve() for p in shape_images or ()]
+    if shape_images and body_image is None:
+        raise ValueError("shape images show the person in the body image, so a body image is needed too")
+    if len(shape_images) > MAX_SHAPE_IMAGES or not all(p.is_file() for p in shape_images):
+        raise ValueError("shape images must be at most %d existing local images" % MAX_SHAPE_IMAGES)
     head_id = request.get("head_id")
     head = service.head_file(head_id, "head.json").parent
     from ..reconstruction.job import publish_direct_rig
@@ -592,6 +617,9 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
             with Image.open(out / "body_image.png") as im:
                 focal = posture_focal(*im.size)
         sam = _sam_body(out, generated["bbox"], model_dir, mock, cancel, focal)
+        if shape_images:
+            sam["shape_photos"] = _shape_photos(shape_images, out, model_dir, mock, progress, cancel,
+                                                sam3_model, clip_bpe, focal)
         progress(.37, "Pixal3D whole-body appearance")
         pixal = None
         try:

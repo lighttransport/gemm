@@ -347,7 +347,7 @@ def cmd_body(args) -> dict:
                              _progress, threading.Event(), python=args.qwen_python,
                              rig_python=args.rig_python, model_dir=args.sam3d_body_model,
                              sam3_model=args.sam3_model, clip_bpe=args.clip_bpe, mock=args.mock,
-                             body_image=args.body_image)
+                             body_image=args.body_image, shape_images=args.shape_image)
 
 
 def cmd_body_metahuman(args) -> dict:
@@ -680,6 +680,9 @@ def main(argv=None) -> int:
     sp.add_argument("--body-image", help="existing head-to-toe photo to use instead of generating one with Qwen; "
                                          "a transparent background is kept, otherwise the largest person is cut out "
                                          "(--outfit, --seed, --steps and --qwen-preset are then unused)")
+    sp.add_argument("--shape-image", action="append", default=[],
+                    help="another head-to-toe photo of the person in --body-image; repeat for more. They are used for "
+                         "the body shape only")
     sp.add_argument("--outfit", default="plain fitted shirt, trousers and shoes")
     sp.add_argument("--seed", type=int, default=11)
     sp.add_argument("--quality", choices=("preview", "standard", "high"), default="standard")

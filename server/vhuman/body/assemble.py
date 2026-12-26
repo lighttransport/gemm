@@ -26,6 +26,7 @@ from ..eye.glb import GLB, GLBBuilder, png_bytes
 from ..rig import gltf, usd
 from ..rig.build import ExportPart, RigAsset
 from ..rig.common import normalize, quat_from_matrix, vertex_normals
+from . import shape_pool
 
 DEFAULT_HEAD = MODELS_ROOT / "sam3d-body/safetensors/sam3d_body_mhr_head.safetensors"
 FLIP_CAMERA = np.array([1.0, -1.0, -1.0])
@@ -714,6 +715,13 @@ def _posture(assets, params, shape, mode: str, meta: dict):
 HEIGHT_RANGE = (1.2, 2.3)   # metres
 
 
+def _mhr_body(mhr_assets, model_path, params, shape) -> np.ndarray:
+    """MHR vertices in metres. They stand for the body when the camera is placed, whichever model is fitted to them."""
+    from . import mhr
+    assets = mhr.resolve_assets(mhr_assets, model_path)
+    return np.asarray(mhr.decode(assets, params[None], shape, backend="cpu", threads=8)[0][0], np.float64) * .01
+
+
 def _standing_height(bm, assets, params, shape, rig) -> float:
     """Height of the estimated body in its neutral pose, in metres."""
     if bm.name == "gnm":
@@ -747,6 +755,10 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     shape = np.asarray(meta["shape"], np.float32)
     bm.check_params(model_params, shape)
     assets = bm.resolve_assets(mhr_assets, model_path)
+    others_path = out / "shape_photos.json"
+    others = json.loads(others_path.read_text()) if others_path.is_file() else []
+    own_params, own_shape = model_params, shape        # what body_mhr.glb was made from
+    model_params, shape = shape_pool.pool(model_params, shape, others)
     upright_params, posture_report = _posture(assets, model_params, shape, posture or bm.posture, meta)
     # Frame 0 is the photographed pose, which textures and garments are matched in; the last frame is the bind pose.
     poses = np.stack([model_params, upright_params]) if posture_report["applied"] else model_params[None]
@@ -765,9 +777,11 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
             source = GLB.load(out / "body_mhr.glb")
             prim = source.doc["meshes"][0]["primitives"][0]
             predicted = source.accessor(prim["attributes"]["POSITION"])
+            # The file shows the main photo's own shape.
+            photo_shape = _mhr_body(mhr_assets, model_path, own_params, own_shape) if others else photo_vertices
             if predicted.shape != vertices.shape:
                 raise ValueError("SAM 3D Body and MHR vertex counts differ")
-            parity_max = float(np.max(np.abs(predicted * FLIP_CAMERA - photo_vertices)))
+            parity_max = float(np.max(np.abs(predicted * FLIP_CAMERA - photo_shape)))
             if parity_max > .02:
                 raise ValueError(f"decoded MHR mesh differs from SAM 3D Body by {parity_max:.4f} m")
     else:
@@ -786,6 +800,13 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
         raw.doc["meshes"].append({"name": "body", "primitives": [prim]})
         raw.node("body", mesh=0)
         raw.write(out / "body_mhr.glb")
+    pool_report = None
+    if others:
+        # The new shape changes the body's size, so the camera of the main photo moves with it.
+        moved = shape_pool.camera(_mhr_body(mhr_assets, model_path, own_params, own_shape), meta["cam_t"],
+                                  _mhr_body(mhr_assets, model_path, model_params, shape))
+        meta = dict(meta, cam_t=moved.tolist())
+        pool_report = {"photos": 1 + len(others), "cam_t": meta["cam_t"]}
     scale, height_report = 1.0, None
     if body_height is not None:
         estimated = _standing_height(bm, assets, model_params, shape, rig)
@@ -930,7 +951,7 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
               "mhr_parity_max_m": round(parity_max, 6) if parity_max is not None else None,
               "mhr_parity_mean_m": round(parity_mean, 6) if parity_mean is not None else None,
               "posture": posture_report,
-              "height": height_report,
+              "height": height_report, "shape_photos": pool_report,
               "outline": (decode_report.get("conversion_error_m") or {}).get("outline") if fit_outline else None,
               "pixal3d": pixal_report,
               "texture": bake_report, "face_texture": face_report, "garments": garment_report, "hair": hair_report, "glb": gltf_stats, "usd": usd_stats,

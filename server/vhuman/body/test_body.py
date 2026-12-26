@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import tempfile
 import threading
 import unittest
@@ -289,6 +290,23 @@ class PhotoInputTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "existing local image"):
             job.body_job(None, {}, None, None, body_image=self.out / "none.png")
         self.assertNotIn('request.get("body_image"', Path(job.__file__).read_text())
+
+    def test_shape_photos_are_estimated_and_listed(self):
+        photos = [self.photo((150, 50, 250, 650), name=f"p{n}.png") for n in range(2)]
+        report = job._shape_photos(photos, self.out, self.out, True, lambda *_: None, threading.Event(),
+                                   self.out, self.out, None)
+        found = json.loads((self.out / "shape_photos.json").read_text())
+        self.assertEqual([len(f["shape"]) for f in found], [45, 45])
+        self.assertEqual([r["file"] for r in report], ["p0.png", "p1.png"])
+        self.assertFalse(list(self.out.glob("shape_[0-9]")))      # their work folders are removed
+
+    def test_shape_photos_need_the_main_photo(self):
+        photo = self.photo((150, 50, 250, 650))
+        with self.assertRaisesRegex(ValueError, "body image is needed"):
+            job.body_job(None, {}, None, None, shape_images=[photo])
+        with self.assertRaisesRegex(ValueError, "existing local images"):
+            job.body_job(None, {}, None, None, body_image=photo, shape_images=[self.out / "none.png"])
+        self.assertNotIn('request.get("shape_image', Path(job.__file__).read_text())
 
 
 class NeckJoinTest(unittest.TestCase):

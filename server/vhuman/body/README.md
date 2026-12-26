@@ -246,6 +246,16 @@ MetaHuman rig follows the scale; the `terra` and `musclemimic` motion backends r
 the picture's. Use it for tight clothes or bare skin: a coat or loose clothes would make the body larger. Depth is not
 visible in a front picture. Measurements are in [ESTIMATION_PLAN.md](ESTIMATION_PLAN.md).
 
+### More photos (`--shape-image`)
+
+`--shape-image other.jpg` (repeatable, up to 8, together with `--body-image`) estimates further head-to-toe photos of
+the same person and averages body shape and bone lengths over all of them. Pose, colours, clothes and face still come
+from `--body-image`, and the camera is moved so that the reshaped body covers that picture as before.
+
+Expect little from it: on 32 rendered bodies, four photos in different poses lowered the shape error from 26.8 to
+26.0 mm, because SAM 3D Body errs the same way on every picture. `--body-height` helps far more. Each photo adds one
+SAM 3D Body run. See [ESTIMATION_PLAN.md](ESTIMATION_PLAN.md).
+
 ## Body model: MHR (default) or SOMA-X
 
 `body --body-model {mhr,soma,gnm}` (or `"body_model"` in the `/v1/jobs` request)
