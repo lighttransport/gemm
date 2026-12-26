@@ -33,7 +33,8 @@ def python() -> str:
     return exe
 
 
-def decode(assets, params, identity, face=None, *, skeleton_only=False, backend=None, device=None, threads=8):
+def decode(assets, params, identity, face=None, *, skeleton_only=False, backend=None, device=None, threads=8,
+           outline=None):
     if face is not None:
         raise ValueError("GNM Body does not take MHR facial coefficients; faces use the vhuman face rig")
     exe = python()
@@ -53,6 +54,11 @@ def decode(assets, params, identity, face=None, *, skeleton_only=False, backend=
         # One subject's motion frames share a shape even if SAM's scale estimate drifts between them.
         if np.asarray(identity).ndim != 1:
             cmd.append("--per-frame-shape")
+        if outline is not None:
+            alpha, camera = outline
+            np.savez(directory / "outline.npz", alpha=np.asarray(alpha), focal_px=camera["focal_px"],
+                     cam_t=np.asarray(camera["cam_t"], np.float64))
+            cmd += ["--outline", str(directory / "outline.npz")]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, cwd=ROOT,
                               env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
         if proc.returncode:

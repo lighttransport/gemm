@@ -598,11 +598,32 @@ def _posture(assets, params, shape, mode: str, meta: dict):
     return straighten(params, decode, mode, float(meta["focal_px"]) / diagonal)
 
 
+HEIGHT_RANGE = (1.2, 2.3)   # metres
+
+
+def _standing_height(bm, assets, params, shape, rig) -> float:
+    """Height of the estimated body in its neutral pose, in metres."""
+    if bm.name == "gnm":
+        from .gnm_body import CONTROL, GNMBody
+        v, _ = GNMBody().evaluator()(rig["gnm"]["identity"][-1].astype(np.float64),
+                                     np.zeros((1, CONTROL, 3)), np.zeros((1, 3)))
+        return float(np.ptp(v[0, :, 1]))
+    neutral = params.copy()
+    neutral[:136] = 0   # the rest of model_params are bone scales
+    vertices = bm.decode(assets, neutral[None], shape)[0]
+    return float(np.ptp(vertices[0][:, 1])) * bm.unit_to_m
+
+
 def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
              head_assets: Path = DEFAULT_HEAD, res: int = 2048, *, mhr_assets: Path | None = None,
              body_model: str = "mhr", posture: str | None = None, coat_back: str = "plain",
              hair: str = "strands", clothes_sheet: bool = False,
-             collar_band: bool = False) -> dict:
+             collar_band: bool = False, body_height: float | None = None, fit_outline: bool = False) -> dict:
+    """``body_height`` is the person's standing height in metres; one picture does not show it."""
+    if body_height is not None and not HEIGHT_RANGE[0] <= body_height <= HEIGHT_RANGE[1]:
+        raise ValueError("body height must be %.1f to %.1f metres" % HEIGHT_RANGE)
+    if fit_outline and body_model != "gnm":
+        raise ValueError("fitting to the outline needs --body-model gnm")
     from . import model as body_models
     bm = body_models.get(body_model)
     start = time.perf_counter()
@@ -616,7 +637,11 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     upright_params, posture_report = _posture(assets, model_params, shape, posture or bm.posture, meta)
     # Frame 0 is the photographed pose, which textures and garments are matched in; the last frame is the bind pose.
     poses = np.stack([model_params, upright_params]) if posture_report["applied"] else model_params[None]
-    vertices_batch, state_batch, rig, decode_report = bm.decode(assets, poses, shape)
+    extra = {}
+    if fit_outline:
+        alpha = np.asarray(Image.open(out / "body_image.png").convert("RGBA"))[..., 3] > 127
+        extra["outline"] = alpha, {"focal_px": float(meta["focal_px"]), "cam_t": meta["cam_t"]}
+    vertices_batch, state_batch, rig, decode_report = bm.decode(assets, poses, shape, **extra)
     photo_vertices = vertices_batch[0].astype(np.float64) * bm.unit_to_m
     vertices = vertices_batch[-1].astype(np.float64) * bm.unit_to_m
     state = state_batch[-1].astype(np.float64)
@@ -648,6 +673,18 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
         raw.doc["meshes"].append({"name": "body", "primitives": [prim]})
         raw.node("body", mesh=0)
         raw.write(out / "body_mhr.glb")
+    scale, height_report = 1.0, None
+    if body_height is not None:
+        estimated = _standing_height(bm, assets, model_params, shape, rig)
+        scale = body_height / estimated
+        height_report = {"given_m": body_height, "estimated_m": round(estimated, 4), "scale": round(scale, 5)}
+        # Body and camera distance grow together, so the body still covers the same pixels.
+        vertices, photo_vertices = vertices * scale, photo_vertices * scale
+        state, state_batch = state.copy(), state_batch.astype(np.float64)
+        state[:, :3] *= scale
+        state_batch[..., :3] *= scale
+        meta = dict(meta, cam_t=[float(c) * scale for c in meta["cam_t"]])
+        height_report["cam_t"] = meta["cam_t"]   # the camera that shows this avatar; body_mhr.glb.json keeps SAM's
     joint_ids, skin_weights = rig["joint_indices"], rig["skin_weights"]
     order = np.argsort(-skin_weights, axis=1)[:, :4]
     joints4 = np.take_along_axis(joint_ids, order, 1).astype(np.uint16)
@@ -672,8 +709,10 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     if link is not None:
         seam, alignment, landmark_error, placed = link
         merged = seam.merge(placed, vertices)
-        parameters = seam.parameters(merged, {k: v[-1] for k, v in rig["gnm"].items()})
-        np.savez_compressed(out / "gnm_body.npz", **{k: v for k, v in parameters.items() if k != "error"})
+        # GNM parameters describe the unscaled body; "scale" takes it to the avatar.
+        parameters = seam.parameters(merged / scale, {k: v[-1] for k, v in rig["gnm"].items()})
+        np.savez_compressed(out / "gnm_body.npz", scale=np.float32(scale),
+                            **{k: v for k, v in parameters.items() if k != "error"})
         head_connection = {"mode": "gnm_seam", "ring_vertices": len(seam.ring), "face_fit_error_m": round(landmark_error, 5),
                            "reconstruction_error_m": parameters["error"]}
         vertices = merged
@@ -685,6 +724,8 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     definition["joints"] = body_joints + face_joints
     definition["body"] = {"model": bm.label, "joints": len(body_joints),
                           "bind_pose": bm.bind_note, "pose_correctives": "baked at bind pose"}
+    if height_report:
+        definition["body"]["height_scale"] = scale
     for item in ([definition["ml_deformer"]["model"]] if definition.get("ml_deformer") else []):
         shutil.copyfile(face_dir / item, out / item)
     for item in (entry["file"] for entry in definition.get("wrinkles", {}).get("maps", [])):
@@ -760,6 +801,8 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
               "mhr_parity_max_m": round(parity_max, 6) if parity_max is not None else None,
               "mhr_parity_mean_m": round(parity_mean, 6) if parity_mean is not None else None,
               "posture": posture_report,
+              "height": height_report,
+              "outline": (decode_report.get("conversion_error_m") or {}).get("outline") if fit_outline else None,
               "pixal3d": pixal_report,
               "texture": bake_report, "face_texture": face_report, "garments": garment_report, "hair": hair_report, "glb": gltf_stats, "usd": usd_stats,
               "seconds": round(time.perf_counter() - start, 2),
@@ -779,6 +822,8 @@ def main(argv=None) -> int:
     ap.add_argument("--mhr-assets", type=Path)
     ap.add_argument("--head-assets", type=Path, default=DEFAULT_HEAD)
     ap.add_argument("--res", type=int, choices=(1024, 2048, 4096), default=2048)
+    ap.add_argument("--body-height", type=float, help="standing height in metres")
+    ap.add_argument("--fit-outline", action="store_true")
     ap.add_argument("--body-model", default="mhr", help="body model backend (default mhr)")
     ap.add_argument("--coat-back", choices=("plain", "auto"), default="plain")
     ap.add_argument("--hair", choices=("strands", "shell"), default="strands")
@@ -790,7 +835,9 @@ def main(argv=None) -> int:
     print(json.dumps(assemble(args.head_dir, args.out, args.model, args.head_assets, args.res,
                               mhr_assets=args.mhr_assets, body_model=args.body_model, posture=args.posture,
                               coat_back=args.coat_back, hair=args.hair,
-                              clothes_sheet=args.clothes_sheet, collar_band=args.collar_band), default=float),
+                              clothes_sheet=args.clothes_sheet, collar_band=args.collar_band,
+                              body_height=args.body_height, fit_outline=args.fit_outline),
+                     default=float),
           flush=True)
     return 0
 

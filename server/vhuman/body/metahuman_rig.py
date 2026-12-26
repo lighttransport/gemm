@@ -190,6 +190,9 @@ class Conversion:
         g = body or GNMBody(correctives=False)
         _, (R, P) = g.evaluator(np.arange(1))(np.asarray(identity, np.float64), np.zeros((1, CONTROL, 3)), np.zeros((1, 3)))
         self.model, self.identity = g, np.asarray(identity, np.float64)
+        # A known body height scales the avatar away from its GNM parameters.
+        self.scale = float(definition["body"].get("height_scale", 1.0))
+        P = P * self.scale
         self.combinations = {k["name"]: k["inputs"] for k in definition.get("correctives", [])}  # weight: their product
         self.names = [j["name"] for j in definition["joints"]]
         self.index = {n: i for i, n in enumerate(self.names)}
@@ -673,7 +676,7 @@ def parity(c: Conversion, parts, poses=12, seed=0) -> dict:
         for k in range(poses):
             world = c.rest.copy()
             for i, n in enumerate(c.model.rig_names):
-                world[c.index["gnm_" + n], :3, :3], world[c.index["gnm_" + n], :3, 3] = R[k, i], P[k, i] - [0, c.floor, 0]
+                world[c.index["gnm_" + n], :3, :3], world[c.index["gnm_" + n], :3, 3] = R[k, i], P[k, i] * c.scale - [0, c.floor, 0]
             for i, n in enumerate(c.names):
                 if not n.startswith("gnm_"):
                     world[i] = world[head] @ inverse[head] @ c.rest[i]

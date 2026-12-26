@@ -83,7 +83,7 @@ class ConversionTest(unittest.TestCase):
         cls.old, cls.new = GLB.load(cls.root / "avatar.glb"), GLB.load(cls.root / "avatar_metahuman.glb")
 
     @classmethod
-    def _avatar(cls, root):
+    def _avatar(cls, root, scale=1.0):
         """A sampled GNM body in a bent pose, with jaw morph and a two-key animation."""
         g, rng = cls.body, np.random.default_rng(3)
         identity = np.zeros(352)
@@ -93,6 +93,7 @@ class ConversionTest(unittest.TestCase):
         poses[:, 0] = 0
         v, (R, P) = g.evaluator(ids)(identity, poses, np.zeros((3, 3)))
         cls.expected = v
+        v, P = v * scale, P * scale
         names = ["gnm_" + n for n in g.rig_names] + list(mr.FACE)
         head = g.rig_names.index("head")
 
@@ -104,7 +105,7 @@ class ConversionTest(unittest.TestCase):
         joints = [{"name": n, "parent": "gnm_head" if i >= 88 else None, "bind": m.tolist(),
                    "rest_translation": [0, 0, 0], "rest_rotation": np.eye(3).tolist()}
                   for i, (n, m) in enumerate(zip(names, world(0)))]
-        definition = {"body": {"model": "GNM Body"}, "joints": joints,
+        definition = {"body": {"model": "GNM Body"} | ({"height_scale": scale} if scale != 1 else {}), "joints": joints,
                       "joint_matrix": [{"input": "jawOpen", "joint": "jaw", "attr": "rx", "value": .3}]}
         weights = g.data["deformation_rig/skinning_weights"][:, ids].T
         top = np.argsort(-weights, 1)[:, :4]
@@ -150,6 +151,14 @@ class ConversionTest(unittest.TestCase):
         b.write(root / "avatar.glb")
         (root / "avatar.json").write_text(json.dumps(definition))
         np.savez(root / "gnm_body.npz", identity=identity)
+
+    def test_avatar_scaled_to_a_known_height(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self._avatar(Path(folder), 1.1)
+            mr.convert_folder(Path(folder), body=self.body)
+            scaled = GLB.load(Path(folder) / "avatar_metahuman.glb")
+            at = lambda g: g.accessor(g.doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"])
+            np.testing.assert_allclose(at(scaled), at(self.new) * 1.1, atol=1e-4)
 
     def test_skeleton_in_the_file(self):
         doc = self.new.doc

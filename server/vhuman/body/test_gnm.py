@@ -19,6 +19,50 @@ except ImportError:
     HAVE_TORCH = False
 
 
+class BodyHeightTest(unittest.TestCase):
+    def test_heights_outside_the_range_are_rejected(self):
+        from .assemble import assemble
+        for height in (0.5, 3.0, 180.0, float("nan")):
+            with self.assertRaisesRegex(ValueError, "body height"):
+                assemble(Path("none"), Path("none"), body_height=height)
+
+    @unittest.skipUnless(HAVE_BODY, "GNM Body weights are not installed")
+    def test_standing_height_of_the_average_body(self):
+        from .assemble import _standing_height
+        rig = {"gnm": {"identity": np.zeros((1, 352), np.float32)}}
+        tall = _standing_height(model.get("gnm"), None, np.zeros(204, np.float32), np.zeros(45), rig)
+        self.assertAlmostEqual(tall, 1.708, delta=.01)
+
+
+@unittest.skipUnless(HAVE_BODY and HAVE_TORCH, "needs GNM Body weights and torch")
+class OutlineTest(unittest.TestCase):
+    def test_outline_brings_back_a_turned_arm(self):
+        try:
+            from . import gnm_outline as outline
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        from .gnm_runner import Fitter
+        fit = Fitter("cpu")
+        g = fit.g
+        arm = list(g.joint_names).index("left_arm")
+        camera = {"focal_px": 1800.0, "cam_t": [0.0, 0.9, 4.0], "size": (512, 960)}
+        identity, translation = np.zeros(352), np.zeros(3)
+        evaluate = g.evaluator(identity_ids=fit.ids)
+
+        def body(rotations):
+            v = evaluate(fit.shape(g.array(np.zeros(len(fit.ids)))), g.array(rotations)[None], g.array(translation)[None])[0]
+            return v[0].numpy().astype(np.float64)
+        truth, start = np.zeros((64, 3)), np.zeros((64, 3))
+        start[arm] = (.15, 0, 0)     # raises the arm; z would only twist it
+        alpha = outline.silhouette(outline.project(body(truth), camera), g.data["triangles"], camera["size"])
+        _, rot, _, report = outline.fit_outline(fit, identity, start, translation, alpha, camera)
+        self.assertGreater(report["outline_iou_after"], report["outline_iou_before"] + .02)
+        error = lambda r: np.linalg.norm(body(r) - body(truth), axis=1).mean()
+        self.assertLess(error(rot), .6 * error(start))
+        with self.assertRaisesRegex(ValueError, "picture sizes"):
+            outline.fit_outline(fit, identity, start, translation, alpha[:-1], camera)
+
+
 class GNMBackendTest(unittest.TestCase):
     def test_registered(self):
         bm = model.get("gnm")

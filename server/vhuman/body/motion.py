@@ -259,6 +259,8 @@ def fit(service, request: dict, progress, cancel, *, model_dir=body_job.MODEL_DI
     bm = body_models.from_avatar(avatar_def)
     if bm.name != "mhr" and backend != "sam3d":
         raise ValueError(f"backend {backend} supports MHR avatars only; this avatar uses {bm.label}")
+    if backend != "sam3d" and (avatar_def.get("body") or {}).get("height_scale"):
+        raise ValueError(f"backend {backend} does not support avatars built with --body-height")
     if backend == "terra":
         from .terra import fit as terra_fit
         return terra_fit(service, request, progress, cancel, model_dir=model_dir,

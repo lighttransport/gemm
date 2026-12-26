@@ -58,3 +58,28 @@ Limits: renders, not photos (bald, flat colours, tight clothes), and bodies draw
 
 Run: `python -m server.vhuman.body.estimation_eval make|render|score DIR` (SAM 3D Body runs separately, from
 `DIR/runs.tsv`).
+
+## Step 2 results (2026-12-26)
+
+- SAM 3D Body's 2D keypoints are its 3D keypoints projected (0.001 px apart), so refining against them is useless.
+- `body --body-height` scales body and camera distance together. On the 48 renders, shape error falls from 28 to
+  14 mm. On one real photo (Harding, 1.83 m) outline overlap and neck seam are unchanged.
+- `body --fit-outline` (`gnm_outline.py`, off by default) moves the GNM fit onto the picture's outline. Settings were
+  chosen on 16 bodies; the figures below are from the other 32, in mm.
+
+| Measure | Before | Tight clothes | Outline 8 px wider (loose clothes) |
+|---|---|---|---|
+| Joint, best similarity alignment | 25.6 | 21.7 | 24.8 |
+| Vertex, pelvis aligned | 75.8 | 70.6 | 83.9 |
+| Shape in rest pose | 31.5 | 32.6 | 42.8 |
+| Shape at known height | 13.4 | 10.5 | 18.0 |
+
+  So it is for tight clothes or bare skin only, and helps body shape only together with a known height.
+- Matching fully on head and hands only, and elsewhere just keeping the body inside the outline, changed little
+  (shape at known height 13.4 -> 13.4, widened 12.7). It is not in the repository.
+- A front picture does not show depth. On the one fitted-clothes picture tried, outline overlap rose from 0.92 to
+  0.98, and the chest and hips also grew in side view, which nothing confirms.
+- Not checked: photos with much hair (it widens the head's outline), and any real person with measured shape.
+
+Found on the way, not fixed: with `--body-model gnm` and a face rig that is not on the GNM Head topology (neck
+cut), the head can float a few centimetres above the body (3.5 cm with head 291dfa911553 on body 650ac67354cd).

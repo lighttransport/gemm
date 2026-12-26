@@ -551,6 +551,14 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
         raise ValueError("coat_back must be plain or auto")
     clothes_sheet = bool(request.get("clothes_sheet"))
     collar_band = bool(request.get("collar_band"))
+    body_height = request.get("body_height")
+    if body_height is not None:
+        body_height = float(body_height)
+        if not 1.2 <= body_height <= 2.3:
+            raise ValueError("body height must be 1.2 to 2.3 metres")
+    fit_outline = bool(request.get("fit_outline"))
+    if fit_outline and body_model != "gnm":
+        raise ValueError("fitting to the outline needs the gnm body model")
     posture = request.get("posture")
     if posture not in (None, "auto", "upright", "estimated"):
         raise ValueError("posture must be auto, upright or estimated")
@@ -610,6 +618,10 @@ def body_job(service, request: dict, progress, cancel, *, python=None, rig_pytho
             cmd += ["--collar-band"]
         if posture:
             cmd += ["--posture", posture]
+        if body_height is not None:
+            cmd += ["--body-height", f"{body_height:.4f}"]
+        if fit_outline:
+            cmd += ["--fit-outline"]
         with gpu.device_session(2048, cancel) if gpu.backend() == "cuda" else nullcontext():
             _run(cmd, cancel, timeout=1200)
         report = json.loads((out / "body_report.json").read_text())

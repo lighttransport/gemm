@@ -230,6 +230,16 @@ An upright chest and neck are an assumption: one front view cannot confirm them,
 average amount is straightened too. On five photos the outline overlap fell by up to 0.03. `body-motion` clips are not
 corrected.
 
+### Height (`--body-height`) and outline (`--fit-outline`)
+
+One picture does not show how tall somebody is, and SAM 3D Body's estimates stay close to 1.75 m. `--body-height 1.83`
+scales the body and the camera distance together, so the picture still lines up. It works with every body model. The
+MetaHuman rig follows the scale; the `terra` and `musclemimic` motion backends refuse such an avatar.
+
+`--fit-outline` (`--body-model gnm` only, off by default) moves the pose and shape until the body's outline matches
+the picture's. Use it for tight clothes or bare skin: a coat or loose clothes would make the body larger. Depth is not
+visible in a front picture. Measurements are in [ESTIMATION_PLAN.md](ESTIMATION_PLAN.md).
+
 ## Body model: MHR (default) or SOMA-X
 
 `body --body-model {mhr,soma,gnm}` (or `"body_model"` in the `/v1/jobs` request)

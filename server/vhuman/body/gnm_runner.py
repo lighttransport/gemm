@@ -328,8 +328,13 @@ def build_map(fit: Fitter, vertices, state, faces, names, out: Path, log=print):
             "matched_by_part": {p: round(float(ok[exterior & (part == p)].mean()), 3) for p in np.unique(part)}}
 
 
-def fit_bodies(fit: Fitter, vertices, state, names, *, samples=2500, same_shape=True, steps=14, map_path=MAP):
-    """MHR vertices [B,V,3] metres and native joint state -> GNM parameters, vertices and residuals."""
+def fit_bodies(fit: Fitter, vertices, state, names, *, samples=2500, same_shape=True, steps=14, map_path=MAP,
+               outline=None):
+    """MHR vertices [B,V,3] metres and native joint state -> GNM parameters, vertices and residuals.
+
+    ``outline`` is (alpha, camera) of the picture that the first frame was estimated from; see gnm_outline.py.
+    The residuals stay those of the fit to the MHR mesh.
+    """
     g = fit.g
     with np.load(map_path, allow_pickle=False) as z:
         corr = {k: z[k] for k in z.files}
@@ -355,18 +360,29 @@ def fit_bodies(fit: Fitter, vertices, state, names, *, samples=2500, same_shape=
         rots += list(more_r)
         trans += list(more_t)
     full = g.evaluator(identity_ids=fit.ids)
-    out_v, R, P = [], [], []
-    with torch.no_grad():
-        for z, r, t in zip(latents, rots, trans):
-            v, (rr, pp) = full(fit.shape(g.array(z)), g.array(r)[None], g.array(t)[None])
-            out_v.append(v[0].cpu().numpy()), R.append(rr[0].cpu().numpy()), P.append(pp[0].cpu().numpy())
-    out_v = np.stack(out_v)
+
+    def evaluate():
+        out_v, R, P = [], [], []
+        with torch.no_grad():
+            for z, r, t in zip(latents, rots, trans):
+                v, (rr, pp) = full(fit.shape(g.array(z)), g.array(r)[None], g.array(t)[None])
+                out_v.append(v[0].cpu().numpy()), R.append(rr[0].cpu().numpy()), P.append(pp[0].cpu().numpy())
+        return np.stack(out_v), np.stack(R), np.stack(P)
+    out_v, R, P = evaluate()
     err = np.linalg.norm(out_v - points, axis=-1)[:, valid]
     part = _part_ids(g)[valid]
     report = {"mean": float(err.mean()), "p99": float(np.quantile(err, .99)), "max": float(err.max()),
               "mean_by_part": {p: float(err[:, part == p].mean()) for p in np.unique(part)},
               "vertices_compared": int(valid.sum())}
-    return {"vertices": out_v, "R": np.stack(R), "P": np.stack(P), "identity": np.stack([fit.identity(z) for z in latents]),
+    if outline is not None:
+        from .gnm_outline import fit_outline, latent
+        identity, rot, t, report["outline"] = fit_outline(fit, fit.identity(latents[0]), rots[0], trans[0], *outline)
+        turned, moved = rot - rots[0], t - trans[0]
+        latents = [latent(fit, identity)] * len(latents)
+        rots = [r + turned for r in rots]          # the same correction in every posture
+        trans = [x + moved for x in trans]
+        out_v, R, P = evaluate()
+    return {"vertices": out_v, "R": R, "P": P, "identity": np.stack([fit.identity(z) for z in latents]),
             "rotations": np.stack(rots), "translation": np.stack(trans)}, report
 
 
@@ -379,6 +395,7 @@ def main(argv=None) -> int:
     ap.add_argument("--mhr-faces")
     ap.add_argument("--map", type=Path, help="build the correspondence instead of decoding")
     ap.add_argument("--per-frame-shape", action="store_true")
+    ap.add_argument("--outline", type=Path, help="npz with alpha, focal_px and cam_t of the first frame's picture")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--threads", type=int, default=8)
     args = ap.parse_args(argv)
@@ -393,7 +410,13 @@ def main(argv=None) -> int:
     if args.map:
         report = build_map(fit, vertices[0], state[0], np.load(args.mhr_faces, allow_pickle=False).astype(np.int64), names, args.map)
     else:
-        out, error = fit_bodies(fit, vertices, state, names, same_shape=not args.per_frame_shape)
+        outline = None
+        if args.outline:
+            with np.load(args.outline, allow_pickle=False) as z:
+                alpha = z["alpha"]
+                outline = alpha, {"focal_px": float(z["focal_px"]), "cam_t": z["cam_t"].astype(np.float64),
+                                  "size": (alpha.shape[1], alpha.shape[0])}
+        out, error = fit_bodies(fit, vertices, state, names, same_shape=not args.per_frame_shape, outline=outline)
         g = fit.g
         q = _quats(out.pop("R").astype(np.float64))
         q[q[..., 3] < 0] *= -1

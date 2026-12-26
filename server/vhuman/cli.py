@@ -340,7 +340,7 @@ def cmd_body(args) -> dict:
     return body_job.body_job(svc, {"head_id": args.head, "outfit": args.outfit, "seed": args.seed,
                               "quality": args.quality, "steps": args.steps,
                               "qwen_preset": args.qwen_preset, "body_model": args.body_model,
-                              "posture": args.posture, "metahuman": args.metahuman, "hair": args.hair,
+                              "posture": args.posture, "body_height": args.body_height, "fit_outline": args.fit_outline, "metahuman": args.metahuman, "hair": args.hair,
                               "coat_back": args.coat_back, "clothes_sheet": args.clothes_sheet,
                               "collar_band": args.collar_band,
                               "garments": [x.strip() for x in args.garments.split(",") if x.strip()]},
@@ -701,6 +701,12 @@ def main(argv=None) -> int:
     sp.add_argument("--hair", choices=("auto", "shell", "none"), default="auto",
                     help="scalp hair, for short hair (--body-model gnm only). auto: strands over a shell on the head; "
                          "shell: only the solid shell")
+    sp.add_argument("--body-height", type=float,
+                    help="the person's standing height in metres (1.2-2.3); scales the body, because one picture "
+                         "does not show how tall somebody is")
+    sp.add_argument("--fit-outline", action="store_true",
+                    help="move the body onto the outline of the picture (--body-model gnm only). For tight clothes or "
+                         "bare skin only: loose clothes and coats would make the body larger")
     sp.add_argument("--posture", choices=("auto", "upright", "estimated"),
                     help="auto: remove SAM 3D Body's forward stoop from standing people (default for gnm); "
                          "upright: always; estimated: keep SAM 3D Body's pose (default for mhr and soma)")
