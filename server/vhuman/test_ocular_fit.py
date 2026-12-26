@@ -16,8 +16,15 @@ class OcularFitTests(unittest.TestCase):
         self.assertTrue(result['accepted']);self.assertTrue(result['globe_center_fixed'])
         self.assertLess(result['center_error_after_px'],.01)
         r=np.asarray(result['rotation']);np.testing.assert_allclose(r@r.T,np.eye(3),atol=1e-10)
-        self.assertLessEqual(np.linalg.norm(result['rotation_degrees']),20)
+        self.assertLessEqual(np.linalg.norm(result['rotation_degrees']),35)
         self.assertTrue(.9<=result['scale']<=1.1)
+
+    def test_gaze_far_to_the_side(self):
+        """25 degrees are an ordinary look to the side; a little past the limit the eye turns as far as it may instead of not at all."""
+        for degrees in (25.,38.):
+            a=np.radians(degrees);pixel,_=self.camera.project(np.array([[.012*np.sin(a),0,.012*np.cos(a)]]))
+            result=fit_eye(self.camera,np.zeros(3),.012,.006,dict(center=pixel[0].tolist(),radius=1200*.006*np.cos(a)/.99))
+            self.assertTrue(result['accepted'],result);self.assertLess(result['center_error_after_px'],.25*result['center_error_before_px']+1e-9)
 
     def test_unreachable_detection_is_not_promoted(self):
         result=fit_eye(self.camera,np.zeros(3),.012,.006,dict(center=[300,300],radius=8))

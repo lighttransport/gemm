@@ -4,10 +4,10 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 
-def fit_eye(camera,centre,iris_z,iris_radius,observation, *, max_angle_degrees=20.,scale_bounds=(.9,1.1)):
+def fit_eye(camera,centre,iris_z,iris_radius,observation, *, max_angle_degrees=35.,scale_bounds=(.9,1.1)):
     centre=np.asarray(centre,float);target=np.asarray(observation['center'],float);radius=float(observation['radius'])
     if (centre.shape!=(3,) or target.shape!=(2,) or not np.isfinite(np.r_[centre,target,radius,iris_z,iris_radius]).all()
-        or radius<=0 or iris_z<=0 or iris_radius<=0 or not 0<max_angle_degrees<=30
+        or radius<=0 or iris_z<=0 or iris_radius<=0 or not 0<max_angle_degrees<=45
         or not 0<scale_bounds[0]<=1<=scale_bounds[1]):raise ValueError('invalid ocular observations or bounds')
     angles=np.arange(64)*2*np.pi/64
     ring=np.column_stack((iris_radius*np.cos(angles),iris_radius*np.sin(angles),np.full(64,iris_z)))
@@ -25,8 +25,9 @@ def fit_eye(camera,centre,iris_z,iris_radius,observation, *, max_angle_degrees=2
     limit=np.deg2rad(max_angle_degrees)
     fit=least_squares(residual,[0,0,1],bounds=([-limit,-limit,scale_bounds[0]],[limit,limit,scale_bounds[1]]),xtol=1e-12,ftol=1e-12,gtol=1e-12)
     before,br,_=prediction([0,0,1]);after,ar,rotation=prediction(fit.x)
-    accepted=bool(fit.success and np.linalg.norm(fit.x[:2])<=limit+1e-9 and np.linalg.norm(after-target)<.5 and abs(ar-radius)<.5
-                  and np.linalg.norm(after-target)<np.linalg.norm(before-target))
+    # A gaze at its limit is kept if it removes most of the error: straight ahead would be further off.
+    off,start=np.linalg.norm(after-target),np.linalg.norm(before-target);near=off<.5 and abs(ar-radius)<.5 or off<.25*start and off<.35*radius and abs(ar-radius)<.2*radius
+    accepted=bool(fit.success and np.linalg.norm(fit.x[:2])<=limit+1e-9 and near and off<start)
     return dict(accepted=accepted,rotation=rotation.tolist(),scale=float(fit.x[2]),rotation_degrees=np.rad2deg(fit.x[:2]).tolist(),
         center_before_px=before.tolist(),center_after_px=after.tolist(),target_px=target.tolist(),
         center_error_before_px=float(np.linalg.norm(before-target)),center_error_after_px=float(np.linalg.norm(after-target)),

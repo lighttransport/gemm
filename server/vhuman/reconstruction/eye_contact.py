@@ -40,6 +40,25 @@ def contact_band(eye_mask, depth, focal_px, width_m, *, _return_scale_mask=False
     return (band, scale_mask) if _return_scale_mask else band
 
 
+def lid_shade(rgb, eye_mask, depth, focal_px, *, strength=.4, upper_m=.005, around_m=.002):
+    """Shade of the lids and lashes on the eye: the image times 1 - strength at the lid edge, fading out over around_m, and over upper_m
+    below the upper lid ("below" in the image, so a head that lies on its side is not covered). Skin and alpha stay as they are."""
+    from scipy.ndimage import distance_transform_edt
+    if not np.isfinite(strength) or not 0 <= strength <= 1 or not min(upper_m, around_m) > 0:
+        raise ValueError('lid shade needs a strength in [0,1] and positive widths')
+    eye, depth = np.clip(np.asarray(eye_mask, np.float32), 0, 1), np.asarray(depth, np.float32)
+    inside = (eye > .5) & (depth > 0)
+    if strength == 0 or not inside.any():
+        return rgb
+    pixels = float(focal_px)/np.maximum(depth, 1e-6); row = np.arange(eye.shape[0])[:, None]
+    edge = np.maximum.accumulate(np.where(inside, -10**6, row), axis=0)                         # the last row above that is not eye
+    free = 1.
+    for distance, width in ((np.maximum(distance_transform_edt(inside)-.5, 0), around_m), (np.maximum(row-edge-.5, 0), upper_m)):
+        t = np.clip(distance/(width*pixels), 0, 1); free = free*t*t*(3-2*t)
+    out = np.array(rgb, np.float32, copy=True); out[..., :3] *= (1-strength*eye*(1-free))[..., None]
+    return out
+
+
 def _thin_aperture_band(band, eye_mask, depth, focal_px, width_m):
     """Experimental coverage fallback for thin, fragmented eye apertures.
 

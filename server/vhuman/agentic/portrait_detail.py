@@ -219,11 +219,13 @@ def assemble(candidate, root, out, *, photo=None, light=None):
     (eyes_dir/'eyes.json').write_text(json.dumps(params, indent=2))
     if photo is not None:
         import cv2
-        from . import iris_colour, iris_plate, pupil
+        from . import iris_colour, iris_plate, pupil, white_colour
         head = json.loads((root/'geometry/fit.json').read_text()); picture = np.asarray(Image.open(photo).convert('RGB')); iris_plate.apply(eyes_dir)
+        white_colour.apply(eyes_dir, head['eye_params'])
+        seen_light = cv2.imread(str(light), -1)[..., ::-1] if light else None
         try:
             pupil.apply(eyes_dir, picture, head['eyes'], head['eye_params'])
-            iris_colour.apply(eyes_dir, picture, head['eyes'], head['eye_params'], cv2.imread(str(light), -1)[..., ::-1] if light else None)
+            iris_colour.apply(eyes_dir, picture, head['eyes'], head['eye_params'], seen_light)
         except ValueError as error:                                    # the eyes keep the first estimate
             print(f'Pupil and iris colour not measured: {error}', flush=True)
     return completion
