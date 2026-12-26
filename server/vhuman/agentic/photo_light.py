@@ -37,7 +37,8 @@ def eye_options(root):
 def render(root, light, photo, out, *, device='cpu', preview=False, budget_gib=7.2):
     """The head from the photo's camera in the light of the folder `light`: a beauty render and photo_comparison.png."""
     from ..reconstruction import offline_render
-    root = Path(root); candidate = root/'assets/candidate'; c = json.loads((candidate/'observations.json').read_text())['views'][0]['camera']; side = 512 if preview else 1024
+    from ..reconstruction.reference import photo_camera
+    root = Path(root); candidate = root/'assets/candidate'; c = photo_camera(candidate); side = 512 if preview else 1024
     if abs(c['cx']-c['cy']) > 1e-3:
         raise ValueError('the photo camera must look through the middle of a square image')
     camera = dict(origin=c['origin'], rotation=c['rotation'], focal_px=c['focal']*side/(2*c['cx']), size=[side, side])

@@ -110,8 +110,9 @@ def run(root, photo, out, *, truth=None, candidate=None, light=None, original=No
     from PIL import Image, ImageDraw, ImageFont
     from ..metahuman.images import read_exr
     from ..reconstruction import offline_render
+    from ..reconstruction.reference import photo_camera
     from .photo_light import eye_options
-    root, out = Path(root), Path(out); candidate = Path(candidate or root/'assets/candidate'); camera = json.loads((candidate/'observations.json').read_text())['views'][0]['camera']
+    root, out = Path(root), Path(out); candidate = Path(candidate or root/'assets/candidate'); camera = photo_camera(candidate)
     rgb = np.asarray(Image.open(photo).convert('RGB')); full = np.asarray(Image.open(original).convert('RGB')) if original else rgb; rings = rings_of(rgb); k = 2*camera['cx']/rgb.shape[1]; rings = {s: r*k for s, r in rings.items()}
     close = closeup(camera, np.concatenate(list(rings.values()))); options = dict(eye_options(root), **render); hdri = Path(light or root/'light_v1/light.hdr')
     done = (out/'render/truth.exr').is_file() and (out/'render/beauty.exr').is_file()                     # measure again without rendering again

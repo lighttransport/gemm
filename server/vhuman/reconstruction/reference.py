@@ -67,6 +67,14 @@ class Camera:
         return c
 
 
+def photo_camera(folder):
+    """Camera (as a dict) of the front photo of a baked head: the fitted one. observations.json only holds the camera that the fit started from."""
+    import json
+    from pathlib import Path
+    manifest = Path(folder)/'manifest.json'; geometry = json.loads(manifest.read_text()).get('geometry') or {} if manifest.is_file() else {}
+    return geometry['fitted_cameras'][0] if geometry.get('fitted_cameras') else json.loads((Path(folder)/'observations.json').read_text())['views'][0]['camera']
+
+
 def pixal_camera(subject):
     from ..head.camera import PixalCamera
     fov = subject.fit.get('camera', {}).get('fov_deg', 20)

@@ -5,6 +5,7 @@ used; the original only serves the eyes, whose lamps need every pixel. Writes li
 import argparse, json
 from pathlib import Path
 import cv2, numpy as np
+from ..reconstruction.reference import photo_camera
 from . import envmap, eyes, fit, shadows
 
 AWAY = 20.              # degrees between the fitted eyes' axis and the camera: beyond it the person looks elsewhere
@@ -61,7 +62,7 @@ def lamps_in_eyes(bake, camera, photo, to_photo, opening=None):
 def estimate(bake, photo, original=None):
     """(light of fit.light, lamps of the eyes, report)."""
     bake = Path(bake); view = read(photo); lin = linear(view); albedo = linear(read(bake/'learned_colour_0.png')); normal = np.load(bake/'learned_normals_0.npz')['normals'].astype(np.float32)
-    camera = json.loads((bake/'observations.json').read_text())['views'][0]['camera']; normal = normal@np.asarray(camera['rotation'], np.float32); masks = read(bake/'learned_hair_0.png'); out = plane(bake/'learned_exclusion_0.png')
+    camera = photo_camera(bake); normal = normal@np.asarray(camera['rotation'], np.float32); masks = read(bake/'learned_hair_0.png'); out = plane(bake/'learned_exclusion_0.png')
     if not lin.shape == albedo.shape == normal.shape == masks.shape:
         raise ValueError('photo and bake differ in size: use the view the bake was made from')
     bare = (masks[..., 2] > .9) & (masks[..., 0] < .08) & (masks[..., 1] < .08) & (lin.max(-1) < .95)

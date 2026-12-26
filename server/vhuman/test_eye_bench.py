@@ -54,6 +54,15 @@ class EyeBenchTest(unittest.TestCase):
         """A head without an opening scores zero instead of failing."""
         r = eb.compare(eb.fill(almond(512, 512, 400, 160)), eb.opening(np.ones((1024, 1024)), almond(512, 512, 400, 160)), 400.); self.assertEqual(r['overlap'], 0); self.assertNotIn('upper', r)
 
+    def test_photo_camera_is_the_fitted_one(self):
+        """The camera that the head fit started from counts only when there is no fitted one."""
+        import json, tempfile
+        from pathlib import Path
+        from server.vhuman.reconstruction.reference import photo_camera
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d); (d/'observations.json').write_text(json.dumps(dict(views=[dict(camera=dict(focal=1.))]))); self.assertEqual(photo_camera(d), dict(focal=1.))
+            (d/'manifest.json').write_text(json.dumps(dict(geometry=dict(fitted_cameras=[dict(focal=2.)])))); self.assertEqual(photo_camera(d), dict(focal=2.))
+
 
 if __name__ == '__main__':
     unittest.main()
