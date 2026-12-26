@@ -4,5 +4,14 @@ CC = gcc
 CFLAGS = -O3 -Wall -I.. -march=native -D_GNU_SOURCE -fPIC -shared -fopenmp -include omp.h \
          -Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration -w
 all: libhip_qimg_vae.so
-libhip_qimg_vae.so: qimg_vae_enc.c hip_qimg_runner.c libhip_qimg_impl.c qimg_gguf_dequant.inc
+# The kernel sources are embedded as generated .inc files, which a fresh clone does not have.
+QIMG_INC = qimg_gemm_wmma.inc qimg_fa16.inc qimg_gguf_dequant.inc
+LLM_INC = $(addprefix ../llm/,qwen35_matvec_q2k.inc qwen35_matvec_iq.inc qwen35_attention_q8.inc qwen35_dflash2.inc)
+libhip_qimg_vae.so: qimg_vae_enc.c hip_qimg_runner.c libhip_qimg_impl.c $(QIMG_INC) $(LLM_INC)
 	$(CC) $(CFLAGS) -o $@ libhip_qimg_impl.c qimg_vae_enc.c ../llm/hip_llm_runner.c ../rocew.c -ldl -lm -lpthread
+
+%.inc: %.hip
+	python3 -c 'import json,pathlib; print("static const char $*_source[] = " + json.dumps(pathlib.Path("$<").read_text()) + ";")' > $@
+
+$(LLM_INC):
+	$(MAKE) -C ../llm $(@F)
