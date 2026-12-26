@@ -181,7 +181,7 @@ def sides(candidate, detail, out):
 
 
 def assemble(candidate, root, out, *, photo=None, light=None):
-    """Build a separate, provenance-checked candidate and shared optical plate. photo: the front portrait, for the colour of the iris; light: its HDR light map."""
+    """Build a separate, provenance-checked candidate and shared optical plate. photo: the front portrait, for the pupils and the colour of the iris; light: its HDR light map."""
     import shutil
     from ..reconstruction.observations import sha256
     from ..reconstruction.provenance import validate_candidate
@@ -219,12 +219,13 @@ def assemble(candidate, root, out, *, photo=None, light=None):
     (eyes_dir/'eyes.json').write_text(json.dumps(params, indent=2))
     if photo is not None:
         import cv2
-        from . import iris_colour
-        head = json.loads((root/'geometry/fit.json').read_text())
+        from . import iris_colour, iris_plate, pupil
+        head = json.loads((root/'geometry/fit.json').read_text()); picture = np.asarray(Image.open(photo).convert('RGB')); iris_plate.apply(eyes_dir)
         try:
-            iris_colour.apply(eyes_dir, np.asarray(Image.open(photo).convert('RGB')), head['eyes'], head['eye_params'], cv2.imread(str(light), -1)[..., ::-1] if light else None)
-        except ValueError as error:                                    # the eyes keep the colour of the first estimate
-            print(f'Iris colour not measured: {error}', flush=True)
+            pupil.apply(eyes_dir, picture, head['eyes'], head['eye_params'])
+            iris_colour.apply(eyes_dir, picture, head['eyes'], head['eye_params'], cv2.imread(str(light), -1)[..., ::-1] if light else None)
+        except ValueError as error:                                    # the eyes keep the first estimate
+            print(f'Pupil and iris colour not measured: {error}', flush=True)
     return completion
 
 
