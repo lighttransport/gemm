@@ -14,6 +14,7 @@ from PIL import Image
 from ..eye.glb import GLB
 from ..rig.gltf import RigGLB
 from ..service import ROOT
+from . import assemble
 from .assemble import _joint_entry, _similarity, is_greyscale, without_colour
 from .garments import _drop_colour
 from . import job
@@ -288,6 +289,59 @@ class PhotoInputTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "existing local image"):
             job.body_job(None, {}, None, None, body_image=self.out / "none.png")
         self.assertNotIn('request.get("body_image"', Path(job.__file__).read_text())
+
+
+class NeckJoinTest(unittest.TestCase):
+    """A head template whose neck ends above the usual cut: two open tubes, the head's narrower."""
+
+    @staticmethod
+    def tube(radius, bottom, top, around=48, rows=12):
+        angle, y = np.meshgrid(np.linspace(0, 2 * np.pi, around, endpoint=False), np.linspace(bottom, top, rows))
+        v = np.stack([radius * np.cos(angle), y, radius * np.sin(angle)], -1).reshape(-1, 3)
+        i = np.arange(rows * around).reshape(rows, around)
+        a, b, c, d = i[:-1], np.roll(i, -1, 1)[:-1], i[1:], np.roll(i, -1, 1)[1:]
+        return v, np.concatenate([np.stack([a, c, b], -1), np.stack([b, c, d], -1)]).reshape(-1, 3)
+
+    def setUp(self):
+        self.head, self.tris = self.tube(.049, 1.46, 1.56)
+        self.body, _ = self.tube(.05, 1.30, 1.55, rows=60)
+        self.normals = self.body * [1, 0, 1] / .05
+        self.neck_y = 1.44          # the body is cut at neck_y + .025
+
+    def test_the_opening_is_the_lower_edge(self):
+        loop = assemble._neck_opening(self.head, self.tris)
+        self.assertEqual(len(loop), 48)
+        np.testing.assert_allclose(loop[:, 1], 1.46)
+
+    def test_rim_lies_just_outside_the_body_that_remains(self):
+        loop = assemble._neck_opening(self.head, self.tris)
+        out = assemble._over_the_neck(self.head, self.body, self.neck_y, loop, self.normals)
+        rim = self.head[:, 1] < 1.4601
+        np.testing.assert_allclose(np.hypot(out[rim, 0], out[rim, 2]), .0515, atol=2e-4)
+        self.assertTrue((out[rim, 1] <= self.neck_y + .0251).all())
+        np.testing.assert_array_equal(out[self.head[:, 1] > 1.49], self.head[self.head[:, 1] > 1.49])
+
+    def test_rim_moves_with_the_body_and_the_head_takes_over(self):
+        loop = assemble._neck_opening(self.head, self.tris)
+        head_joints, head_weights = np.full((len(self.head), 4), 2, np.uint16), np.tile([1., 0, 0, 0], (len(self.head), 1))
+        body_joints, body_weights = np.full((len(self.body), 4), 1, np.uint16), np.tile([1., 0, 0, 0], (len(self.body), 1))
+        joints, weights = assemble._follow_the_neck(self.head, head_joints, head_weights.astype(np.float32),
+                                                    self.body, loop, body_joints, body_weights)
+        np.testing.assert_allclose(weights.sum(1), 1, atol=1e-6)
+        share = np.where(joints == 1, weights, 0).sum(1)
+        np.testing.assert_allclose(share[self.head[:, 1] < 1.4601], 1)
+        np.testing.assert_allclose(share[self.head[:, 1] > 1.4901], 0)
+
+    def test_head_is_fitted_by_its_surface(self):
+        rng = np.random.default_rng(1)
+        points = rng.normal(size=(4000, 3))
+        points = points / np.linalg.norm(points, axis=1, keepdims=True) * [.08, .11, .09]
+        truth = np.eye(4)
+        truth[:3, :3], truth[:3, 3] = 1.1 * np.eye(3), [0, 1.6, .01]
+        start = np.eye(4)
+        start[:3, 3] = [0, 1.605, .0]
+        out = assemble._fit_head(points, start, points @ truth[:3, :3].T + truth[:3, 3])
+        np.testing.assert_allclose(out, truth, atol=4e-3)
 
 
 if __name__ == "__main__":

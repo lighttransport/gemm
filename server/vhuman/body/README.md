@@ -230,6 +230,12 @@ An upright chest and neck are an assumption: one front view cannot confirm them,
 average amount is straightened too. On five photos the outline overlap fell by up to 0.03. `body-motion` clips are not
 corrected.
 
+### Neck join
+
+A head on the GNM Head topology is joined to the GNM body at its mesh seam. Any other face rig is cut at the neck:
+with `--body-model gnm` it is first fitted to the body's own head by its surface, the body ends at the face rig's neck
+opening, and the rim moves with the body. The skin colour can step at that line.
+
 ### Height (`--body-height`) and outline (`--fit-outline`)
 
 One picture does not show how tall somebody is, and SAM 3D Body's estimates stay close to 1.75 m. `--body-height 1.83`

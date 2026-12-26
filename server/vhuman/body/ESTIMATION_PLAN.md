@@ -81,5 +81,8 @@ Run: `python -m server.vhuman.body.estimation_eval make|render|score DIR` (SAM 3
   0.98, and the chest and hips also grew in side view, which nothing confirms.
 - Not checked: photos with much hair (it widens the head's outline), and any real person with measured shape.
 
-Found on the way, not fixed: with `--body-model gnm` and a face rig that is not on the GNM Head topology (neck
-cut), the head can float a few centimetres above the body (3.5 cm with head 291dfa911553 on body 650ac67354cd).
+Neck gap with `--body-model gnm` and a face rig not on the GNM Head topology: fixed. The five face landmarks mean
+different points on the GNM body, so the head came out a tenth too small, and GNM's low neck joint put the cut below
+where a template neck ends. The head is now fitted to the body's head by its surface, the body is cut at the neck
+opening, and the opening's rim follows the body's skin weights. Checked on one pair (head 291dfa911553, body
+650ac67354cd). A skin colour step remains, and a nod or a backward tilt of about 20 degrees shows a thin sliver.

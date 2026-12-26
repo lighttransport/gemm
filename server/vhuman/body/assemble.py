@@ -97,6 +97,111 @@ def _face_alignment(face_dir: Path, vertices: np.ndarray, state: np.ndarray,
     return _similarity(src, dst)
 
 
+def _head_skin(face_dir: Path) -> tuple[np.ndarray, np.ndarray]:
+    """(positions, triangles) of the face rig's skin, in the face rig's own space."""
+    g = GLB.load(face_dir / "rig.glb")
+    prims = [p for m in g.doc["meshes"] if m["name"] == "head_skin" for p in m["primitives"]]
+    if not prims:
+        raise ValueError("face rig has no head_skin mesh")
+    positions, triangles, count = [], [], 0
+    for p in prims:
+        positions.append(g.accessor(p["attributes"]["POSITION"]).astype(np.float64))
+        triangles.append(g.accessor(p["indices"]).reshape(-1, 3).astype(np.int64) + count)
+        count += len(positions[-1])
+    return np.concatenate(positions), np.concatenate(triangles)
+
+
+def _fit_head(positions: np.ndarray, alignment: np.ndarray, target: np.ndarray, rounds: int = 60) -> np.ndarray:
+    """Similarity that lays a face template onto the body's own head, starting from the landmark ``alignment``.
+
+    The five landmarks mean different points on a GNM body and on a face template, which makes the
+    head about a tenth too small, so the two surfaces are matched instead.
+    """
+    from scipy.spatial import cKDTree
+    eyes_up = positions[:, 1] > -.09          # face and cranium; templates differ most in the neck
+    use = positions[eyes_up][::max(1, int(eyes_up.sum()) // 5000)]
+    tree = cKDTree(target)
+    out = alignment
+    for _ in range(rounds):
+        distance, near = tree.query(use @ out[:3, :3].T + out[:3, 3], workers=-1)
+        keep = distance <= max(np.quantile(distance, .8), .002)     # ears, lips and hairline differ
+        out, _error = _similarity(use[keep], target[near[keep]])
+    return out
+
+
+def _over_the_neck(positions: np.ndarray, body: np.ndarray, neck_y: float, loop: np.ndarray,
+                   normals: np.ndarray) -> np.ndarray:
+    """Lay the rim of the neck opening ``loop`` on the body below the cut, and keep the head outside it there.
+
+    ``normals`` are the body's vertex normals.
+    """
+    from scipy.spatial import cKDTree
+    cut = neck_y + .025
+    shown = (body[:, 1] <= cut) & (body[:, 1] > neck_y - .06)       # the body that remains
+    target, outward = body[shown], normals[shown]
+    out = positions.copy()
+    near_cut = out[:, 1] < cut + .015
+    if not len(target) or not near_cut.any():
+        return out
+    tree = cKDTree(target)
+    rim = cKDTree(loop).query(out, workers=-1)[0]
+    pulled = rim < .02
+    if pulled.any():
+        _, near = tree.query(out[pulled], workers=-1)
+        weight = (1 - rim[pulled] / .02)[:, None]
+        out[pulled] = (target[near] + .0015 * outward[near]) * weight + out[pulled] * (1 - weight)
+    _, near = tree.query(out[near_cut], workers=-1)
+    height = ((out[near_cut] - target[near]) * outward[near]).sum(1)
+    fade = np.clip((cut + .015 - out[near_cut, 1]) / .015, 0, 1)
+    out[near_cut] += (np.maximum(.0015 - height, 0) * fade)[:, None] * outward[near]
+    return out
+
+
+def _follow_the_neck(positions: np.ndarray, joints: np.ndarray, weights: np.ndarray, body: np.ndarray,
+                     loop: np.ndarray, body_joints: np.ndarray, body_weights: np.ndarray):
+    """Skin weights [V,4] that move the rim of the neck opening with the body under it.
+
+    The head's own weights take over within 3 cm, so that turning or nodding does not open the join.
+    """
+    from scipy.spatial import cKDTree
+    share = np.clip(1 - cKDTree(loop).query(positions, workers=-1)[0] / .03, 0, 1)
+    ids = np.flatnonzero(share > 0)
+    joints, weights = joints.copy(), weights.copy()
+    if not len(ids):
+        return joints, weights
+    near = cKDTree(body).query(positions[ids], workers=-1)[1]
+    mixed = np.zeros((len(ids), max(4, int(max(joints.max(), body_joints.max())) + 1)))
+    rows = np.arange(len(ids))[:, None]
+    np.add.at(mixed, (rows, joints[ids]), weights[ids] * (1 - share[ids, None]))
+    np.add.at(mixed, (rows, body_joints[near]), body_weights[near] * share[ids, None])
+    top = np.argsort(-mixed, axis=1)[:, :4]
+    value = np.take_along_axis(mixed, top, 1)
+    joints[ids] = top
+    weights[ids] = value / value.sum(1, keepdims=True)
+    return joints, weights
+
+
+def _neck_opening(positions: np.ndarray, triangles: np.ndarray) -> np.ndarray:
+    """Vertex positions [N,3] of the lowest open edge of a mesh: the face template's neck opening."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    _, weld = np.unique(np.round(positions, 5), axis=0, return_inverse=True)
+    weld = weld.ravel()
+    edges, uses = np.unique(np.sort(weld[triangles][:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), 1), axis=0,
+                            return_counts=True)
+    edges = edges[uses == 1]
+    if not len(edges):
+        raise ValueError("face rig skin has no neck opening")
+    count = int(weld.max()) + 1
+    _, label = connected_components(coo_matrix((np.ones(len(edges)), (edges[:, 0], edges[:, 1])), (count, count)),
+                                    directed=False)
+    welded = np.zeros((count, 3))
+    welded[weld] = positions
+    loops = [welded[np.unique(edges[label[edges[:, 0]] == c])] for c in np.unique(label[edges[:, 0]])]
+    loops = [p for p in loops if len(p) > 8] or loops
+    return min(loops, key=lambda p: p[:, 1].mean())
+
+
 def _png_material(image: np.ndarray, name: str) -> dict:
     return {"gltf": {"name": name, "pbrMetallicRoughness":
                      {"baseColorTexture": {"index": 0}, "metallicFactor": 0.0,
@@ -337,8 +442,12 @@ def _atlas_body(vertices: np.ndarray, faces: np.ndarray, joints: np.ndarray, wei
 
 
 def _face_parts(face_dir: Path, alignment: np.ndarray, joints_offset: int,
-                body_vertices: np.ndarray, neck_y: float, link=None):
-    """``link``: (HeadLink, merged body vertices, body faces, joints4, weights4, face joints) for a real mesh seam."""
+                body_vertices: np.ndarray, neck_y: float, link=None, opening: tuple | None = None):
+    """``link``: (HeadLink, merged body vertices, body faces, joints4, weights4, face joints) for a real mesh seam.
+
+    ``opening``: (neck opening, body vertex normals, body joints [V,4], body weights [V,4]) for a head that
+    ends above ``neck_y + .02``; see _over_the_neck and _follow_the_neck. No triangles are dropped then. Otherwise the face template's wide lower collar is
+    pulled onto the body by height and trimmed at the cut."""
     from scipy.spatial import cKDTree
     g = GLB.load(face_dir / "rig.glb")
     rot = alignment[:3, :3]
@@ -388,6 +497,10 @@ def _face_parts(face_dir: Path, alignment: np.ndarray, joints_offset: int,
                 static = [joints_offset + face_names.index(n) for n in ("root", "neck", "head")]
                 joints, weights, _ = seam.skin(joints, weights, body_j, body_w, static=static,
                                                body_head=head_index, face_head=static[2])
+            elif mesh["name"] == "head_skin" and opening is not None:
+                loop, body_normals, body_j, body_w = opening
+                pos = _over_the_neck(pos, body_vertices, neck_y, loop, body_normals)
+                joints, weights = _follow_the_neck(pos, joints, weights, body_vertices, loop, body_j, body_w)
             elif mesh["name"] == "head_skin" and tree is not None:
                 # Morphs at this band are effectively zero. Make its lower
                 # neck coincide with MHR before the body-head cut.
@@ -697,6 +810,7 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     mapping = bm.landmark_mapping(head_assets)
     alignment, landmark_error = _face_alignment(face_dir, vertices, state, mapping, bm.unit_to_m)
     link, head_connection = None, {"mode": "neck_cut"}
+    opening = None
     if bm.name == "gnm":
         from . import gnm_head_link
         if gnm_head_link.uses_gnm_head(face_dir):
@@ -716,6 +830,21 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
         head_connection = {"mode": "gnm_seam", "ring_vertices": len(seam.ring), "face_fit_error_m": round(landmark_error, 5),
                            "reconstruction_error_m": parameters["error"]}
         vertices = merged
+    elif bm.name == "gnm":
+        skin, skin_triangles = _head_skin(face_dir)
+        from .gnm_body import GNMBody
+        body = GNMBody()
+        head = body.group("skin_exterior") & (vertices[:, 1] > neck_y + .04)
+        alignment = _fit_head(skin, alignment, vertices[head])
+        # GNM's neck joint is low and a face template's neck is short: cut the body where the head
+        # ends, not at a fixed height above the joint.
+        # The chin can be as low as that, so the body ends just above the neck opening.
+        loop = _neck_opening(skin @ alignment[:3, :3].T + alignment[:3, 3], skin_triangles)
+        edge = float(loop[:, 1].max())
+        if edge - .02 > neck_y:
+            neck_y, opening = edge - .02, (loop, vertex_normals(vertices, faces), joints4, weights4)
+        head_connection.update(head_edge_y=round(edge, 4), body_cut_y=round(neck_y + .025, 4),
+                               head_scale=round(float(np.cbrt(np.linalg.det(alignment[:3, :3]))), 4))
     if landmark_error > .035:
         raise ValueError(f"face/body landmark registration error {landmark_error:.3f} m")
     definition, face_joints = _face_rig(face_dir, alignment, bind[head_index], names[head_index])
@@ -755,7 +884,7 @@ def assemble(head_dir: Path, out: Path, model_path: Path | None = None,
     face_parts, face_mats = _face_parts(
         face_dir, alignment, len(body_joints), vertices, neck_y,
         None if link is None else (link[0], vertices, faces, joints4, weights4,
-                                   [j["name"] for j in face_joints], head_index))
+                                   [j["name"] for j in face_joints], head_index), opening=opening)
     face_report = _clean_face(face_dir, face_mats)
     materials = {"body": _png_material(tex, "body")} | face_mats
     parts = [body_part] + face_parts
