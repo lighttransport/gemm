@@ -437,3 +437,32 @@ and updo.
 - Hairs now take colours sampled from the photo's own hair pixels (`face._palette`): hadfield 0.46 → 0.43 (photo 0.32), and light hairs still hardly show. Colour alone does not close the gap.
 - `AMOUNT` lowered to 0.55 with photo colours: hadfield 0.33 against 0.32 in the photo (painted 0.35). Fitted to this one photo; the full beard is not checked.
 - Principled Hair BSDF (Cycles, `COLOR` parametrization, default roughness) on the same moustache at amount 0.8, stored colour x1 / x0.6 / x0.35: darkening 0.20 / 0.27 / 0.33 (photo 0.32), but the zone turns warmer than bare skin (red/green against the skin around: photo 0.91, bare 0.95, opaque 0.55: 0.94, hair BSDF 0.96-0.97) and looks no fuller. Not adopted; the opaque shader stays.
+
+## Scalp hair baseline (2026-12-26)
+
+- MetaHuman scalp grooms sit on the GNM head through the same registration as the face hair: median root distance under
+  0.25 mm on the 36 of 38 installed styles that load. The other two were not loaded (no binding names their head mesh).
+- The face pipeline's placeholder strands, given the true groom's own front-view hair mask (better than a photo parser),
+  overlap the true hair by 0.22 from the front, 0.13 at 45 degrees, 0.09 from the side and 0.03 from behind (mean over
+  36 styles; overlap of the pixels with hair, 1 is exact). Straight strands of at most 32 mm rooted only where the front
+  view sees hair cannot give the volume, the length or the back.
+- Not included in that test: the opaque undercoat the renderer paints on the scalp for short hair, so short styles look
+  better in a real render than these numbers say. The body avatars' hair shell was not measured.
+- Internal use only: the pictures and per-style numbers stay outside the repository.
+
+### Strands grown inside the true outer shape (2026-12-26)
+
+A ceiling test, not a method on photos: the solid the true groom occupies (3 mm voxels) and its root region are given;
+strands are grown through it. Mean overlap over 36 styles at 0 / 45 / 90 / 180 degrees, and the error of line direction.
+
+| Given besides shape and roots | Overlap | Direction error |
+|---|---|---|
+| nothing (our rule: away from the crown, then down) | .49 / .51 / .57 / .63 | 38 deg |
+| the true hair length (90th percentile) | .62 / .61 / .63 / .67 | 38 deg |
+| the true directions | .72 / .71 / .71 / .72 | 20 deg |
+
+- 8 cm and longer (15 styles), rule only: .69 / .72 / .77 / .83, 30 deg. Straight long hair and bobs look right.
+- Under 2 cm (9 styles): the shape says nothing about length; the rule grows hair about 20 times too long and it trails
+  down the neck. With the true length the overlap is still only .34-.45.
+- Curls, braids and updos fail with the rule: gravity pulls the hair to the bottom of an afro. No curl is modelled.
+- The overlap is flattered, as the shape comes from the answer. Whether Pixal3D gives such a shape is not tested.
