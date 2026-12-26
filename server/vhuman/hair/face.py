@@ -57,13 +57,33 @@ def _brows(candidate, z, full, skin, exterior):
     return made, report
 
 
-def _beard(candidate, z, full, exterior):
+def _palette(candidate, full, skin):
+    """(moustache, chin) colours (K, 3) of hair pixels around the mouth in the photo, its light taken out; None where there are too few."""
+    from ..reconstruction import facial_hair as fh
+    from ..reconstruction.reference import Camera, srgb_to_linear
+    if not all((candidate/f).is_file() for f in ('view_0.png', 'learned_colour_0.png', 'learned_hair_0.png')):
+        return None, None
+    camera = Camera.from_dict(json.loads((candidate/'manifest.json').read_text())['geometry']['fitted_cameras'][0])
+    read = lambda f: np.asarray(Image.open(candidate/f).convert('RGB'), np.float32)/255
+    photo, bare = srgb_to_linear(read('view_0.png')), srgb_to_linear(read('learned_colour_0.png'))
+    facial, scalp, head = np.moveaxis(read('learned_hair_0.png'), -1, 0); seen = fh.face_seen(facial, scalp, head); _, alpha = fh.matte(photo, bare, facial, seen)
+    light, _ = fh.shading(np.float64(photo), np.float64(bare), np.clip(fh.blur(facial, 2.), 0, 1), sigma=max(facial.shape)*.012, skin_seen=seen)
+    lips = beard.lip_groups(); seam, _ = beard.mouth(full, lips); is_lip = np.zeros(len(full)); is_lip[np.concatenate(lips)] = 1
+    try:
+        p = patch(camera, full, skin, full[np.concatenate(lips)].mean(0), (.06, .05), up=1.)
+    except ValueError:
+        return None, None
+    hair = (p.cut(alpha) > .5) & ((is_lip[p.corners]*p.weights).sum(-1) < .01) & p.skin; flat = np.clip(p.cut(np.float32(photo/np.exp(light))), 0, 1)
+    return tuple(flat[hair & part] if (hair & part).sum() >= 200 else None for part in (p.point[..., 1] > seam, p.point[..., 1] <= seam))
+
+
+def _beard(candidate, z, full, skin, exterior):
     """(Strands or None, weight per head vertex of the layer they replace, report) from the facial hair layer."""
     from ..reconstruction import facial_hair as fh
     if not (candidate/fh.NAME).is_file():
         return None, None, dict(status='no facial hair layer in the candidate')
     layer = np.array(Image.open(candidate/fh.NAME).convert('RGBA')); triangles = z['full_triangles']; use = exterior[triangles].all(1)
-    return beard.grow(layer, full, triangles[use], z['full_triangle_uvs'][use], beard.lip_groups())
+    return beard.grow(layer, full, triangles[use], z['full_triangle_uvs'][use], beard.lip_groups(), palette=_palette(candidate, full, skin))
 
 
 def _fade(candidate, out, z, exterior, grown, replaced=None):
@@ -117,7 +137,7 @@ def build(candidate, out, *, motion=None, frame=1):
     for label, (points, item) in list(grown.items())+[('lash', (q, s))]:
         name = label if label == 'lash' else 'brow_'+label
         arrays.update(_arrays(name, points, item))
-    bristles, replaced, chin = _beard(candidate, z, full, exterior)
+    bristles, replaced, chin = _beard(candidate, z, full, skin, exterior)
     for k, part in enumerate(beard.tones(bristles) if bristles is not None else ()):
         arrays.update(_arrays(f'beard_{k}', strands.pose(part, head), part))
     np.savez_compressed(out/NAME, **arrays)

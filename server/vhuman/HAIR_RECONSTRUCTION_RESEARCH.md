@@ -433,3 +433,6 @@ and updo.
 - Fault found in renders: `grow.clear` looked only at skin within 6 cm of the middle of the roots, which threw far beard hairs into long spikes. It now takes a `reach`.
 - Not checked: motion with an opening jaw, side and profile views, and how dark the strands are against the photo.
 - Curl, locks and uneven length (`beard.curl`, fixed guesses): the outline of the full beard is more ragged; the 8 mm moustache looks almost the same.
+- Darkness at the fitted camera (`beauty.exr`, against the bare render), moustache of one photo (hadfield): photo 0.32, painted 0.35, strands at amount 0.4 / 0.8 / 1.6: 0.27 / 0.46 / 0.55. So 0.8 is about 1.4 times too dark; about 0.5 would match by interpolation, but looks thinner than the photo. `AMOUNT` not changed. Painted stubble (varas): 0.13 against 0.16 over the lip, 0.13 against 0.19 on the chin (weak: the skin around reads 0.13 off).
+- Hairs now take colours sampled from the photo's own hair pixels (`face._palette`): hadfield 0.46 → 0.43 (photo 0.32), and light hairs still hardly show. Colour alone does not close the gap.
+- `AMOUNT` lowered to 0.55 with photo colours: hadfield 0.33 against 0.32 in the photo (painted 0.35). Fitted to this one photo; the full beard is not checked.

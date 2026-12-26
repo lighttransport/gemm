@@ -1,7 +1,7 @@
 """Moustache and beard strands from the facial hair layer of a reconstruction.
 
 The layer (reconstruction/facial_hair.py) says where the hair is and what colour it has, on the head's own UV layout, with the unseen
-side already mirrored. Where it covers enough of the skin, strands are grown; stubble stays in the texture. Stubble is told apart from a
+side already mirrored. Each hair takes the colour of a hair pixel of the photo, where the photo has enough of them. Where it covers enough of the skin, strands are grown; stubble stays in the texture. Stubble is told apart from a
 grown beard by how little of its area is dense, moustache and the rest each on their own (the limit is set on three faces). Length, lift and
 direction come from general anatomy (our own round numbers): one photo shows none of them well.
 """
@@ -15,14 +15,14 @@ POINTS = 12
 WIDTH = 9e-5            # of a beard hair near its root
 DENSE = (.2, .45)       # mean coverage within 3 mm: under the first it stays texture, over the second it is all strands
 STUBBLE = (.5, .25)     # a part stays texture if under this share of its hairy area (mean coverage over .2) is denser than this coverage
-AMOUNT = .8             # share of the layer's coverage made from hair
+AMOUNT = .55            # share of the layer's coverage made from hair; set on the darkening of one photo's moustache (the renderer casts shadows again)
 LONG = dict(moustache=8e-3, beard=6e-3)
 UNEVEN = .35            # spread of length from hair to hair (of its logarithm)
 LOCK = 2.5e-3           # neighbouring hairs within about this distance bend together
 CURL = dict(moustache=2.5e-4, beard=5e-4)           # how far the wave of a hair takes it off its line, at the tip
 WAVE = 4.5e-3           # length of one wave
 MOST = 30000
-TONES = 4               # hairs of a greying beard differ; one material each
+TONES = 6               # hairs of a greying beard differ; one material each
 
 
 def mouth(vertices, lips):
@@ -61,11 +61,13 @@ def curl(points, length, size, rng):
     return out+.6*away[:, None]*(t**2)[None, :, None]
 
 
-def grow(layer, vertices, triangles, uvs, lips, *, top=None, seed=0, amount=AMOUNT, many=250000):
+def grow(layer, vertices, triangles, uvs, lips, *, top=None, seed=0, amount=AMOUNT, many=250000, palette=(None, None)):
     """(strands or None, weight per vertex of the layer the strands replace, report).
 
     layer: (H, W, 4) uint8 sRGB facial hair layer; triangles, uvs (T, 3, 2): face skin; vertices: the head as the photo shows it;
-    top: nothing grows above this height (default: a little under the nose)."""
+    top: nothing grows above this height (default: a little under the nose).
+    palette: (moustache, rest), each (K, 3) linear colours of hair pixels in the photo, or None for the layer's one smooth colour. A hair
+    takes one of them, so that grey and ginger hairs among the dark ones show as they do in the photo."""
     from ..reconstruction.reference import srgb_to_linear
     rng = np.random.default_rng(seed); seam, half = mouth(vertices, lips); top = seam+.028 if top is None else top
     use = vertices[triangles][..., 1].max(1) < top; tri, uv = triangles[use], uvs[use]; h, w = layer.shape[:2]
@@ -110,6 +112,9 @@ def grow(layer, vertices, triangles, uvs, lips, *, top=None, seed=0, amount=AMOU
     points, corners, bary, texel, upper, n = points[sound], corners[sound], bary[sound], texel[sound], upper[sound], int(sound.sum())
     width = np.repeat((WIDTH*np.interp(t, [0, .5, 1], [1, .9, .25]))[None], n, 0)
     colour = srgb_to_linear(texel[:, :3])
+    for part, pool in zip((upper, ~upper), palette):
+        if pool is not None:
+            colour[part] = pool[rng.integers(len(pool), size=int(part.sum()))]
     s = strands.attach(points, vertices, corners, bary, width=width, colour=colour, observed=True, kind='beard')
     return s, weight, dict(status='grown', hairs=n, moustache=int(upper.sum()), pushed_out=deep, shape='guessed from anatomy, not observed')
 

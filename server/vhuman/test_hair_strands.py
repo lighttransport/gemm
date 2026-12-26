@@ -152,14 +152,14 @@ class GrowTest(unittest.TestCase):
 
 
 class BeardTest(unittest.TestCase):
-    def grow(self, alpha):
+    def grow(self, alpha, **more):
         # a flat face in the x-y plane facing +z, mouth at y = 0, the layer spread over it
         n = 21; x, y = np.meshgrid(np.linspace(-.05, .05, n), np.linspace(-.05, .03, n)); v = np.stack([x, y, 0*x], -1).reshape(-1, 3)
         i = np.arange(n*n).reshape(n, n); a, b, c, d = i[:-1, :-1].ravel(), i[:-1, 1:].ravel(), i[1:, 1:].ravel(), i[1:, :-1].ravel()
         tri = np.concatenate([np.stack([a, b, c], 1), np.stack([a, c, d], 1)]); uv = ((v[:, :2]+.05)/.1)[tri]
         lips = (np.flatnonzero((np.abs(v[:, 0]) < .02) & (np.abs(v[:, 1]-.005) < .003)), np.flatnonzero((np.abs(v[:, 0]) < .02) & (np.abs(v[:, 1]+.005) < .003)))
         layer = np.zeros((64, 64, 4), np.uint8); layer[..., :3] = 90; layer[..., 3] = alpha
-        return v, beard.grow(layer, v, tri, uv, lips, many=40000)
+        return v, beard.grow(layer, v, tri, uv, lips, many=40000, **more)
 
     def test_dense_hair_grows_down_and_stays_on_the_skin(self):
         v, (s, weight, report) = self.grow(200); p = strands.pose(s, v)
@@ -169,6 +169,10 @@ class BeardTest(unittest.TestCase):
     def test_hairs_differ_in_length_and_are_not_straight(self):
         v, (s, _, _) = self.grow(200); p = strands.pose(s, v); run = strands.lengths(p); chord = np.linalg.norm(p[:, -1]-p[:, 0], axis=1)
         self.assertGreater(np.std(run)/run.mean(), .2); self.assertGreater(np.median(run/chord), 1.02); self.assertLess(np.median(run/chord), 1.5)
+
+    def test_hairs_take_the_colours_of_the_photo(self):
+        pool = np.array([[.02, .01, .01], [.5, .5, .5]]); _, (s, _, _) = self.grow(200, palette=(None, pool))
+        light = np.isclose(s.colour[:, 0], .5); self.assertGreater(light.mean(), .2); self.assertLess(light.mean(), .6)
 
     def test_thin_stubble_stays_in_the_texture(self):
         _, (s, weight, _) = self.grow(30)
