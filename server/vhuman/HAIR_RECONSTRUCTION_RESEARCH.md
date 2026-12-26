@@ -516,3 +516,11 @@ lower than seen hair), which barely moved the bob scores. New styles picked by n
 - The method holds up outside the two bobs, somewhat weaker. Layered has a bald patch at the back of the crown although
   the mesh there is mostly labelled hair, so the fault is in the radial fill or root choice, not the labelling (not diagnosed).
 - The grown hair is smooth and sheet-like; layers, flyaways and curl are missing.
+
+#### Bald patch at the crown (2026-12-26)
+
+Cause, measured on two subjects: the Pixal3D surface at the back of the crown is about 5 mm inside the true skull, so scalp
+points there got no roots. Fix: where the mesh shows hair in a direction, keep a layer up to 8 mm over the skin (mesh no more
+than 15 mm below). Both numbers were chosen from those two subjects. Pixal3D-shape IoU at 180 deg, before -> after:
+curly bob .85 -> .84, straight bob .77 -> .85, layered .62 -> .82, side-swept fringe .79 -> .82. Other views moved by .08 or
+less. The back views of the straight bob and layered style are covered now; layered still has a thin spot at the parting.
