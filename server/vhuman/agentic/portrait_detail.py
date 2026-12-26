@@ -180,8 +180,8 @@ def sides(candidate, detail, out):
                 ear_texels=int(ears.sum()), observed_ear_texels=int((observed[valid] & ears).sum()))
 
 
-def assemble(candidate, root, out):
-    """Build a separate, provenance-checked candidate and shared optical plate."""
+def assemble(candidate, root, out, *, photo=None, light=None):
+    """Build a separate, provenance-checked candidate and shared optical plate. photo: the front portrait, for the colour of the iris; light: its HDR light map."""
     import shutil
     from ..reconstruction.observations import sha256
     from ..reconstruction.provenance import validate_candidate
@@ -217,6 +217,14 @@ def assemble(candidate, root, out):
         params.update(plate='iris_plate.npz', status='refracted shared iris', optical_source=source.name)
         params['eye_param_overrides'].setdefault('iris', {})['photo_mix'] = 1.
     (eyes_dir/'eyes.json').write_text(json.dumps(params, indent=2))
+    if photo is not None:
+        import cv2
+        from . import iris_colour
+        head = json.loads((root/'geometry/fit.json').read_text())
+        try:
+            iris_colour.apply(eyes_dir, np.asarray(Image.open(photo).convert('RGB')), head['eyes'], head['eye_params'], cv2.imread(str(light), -1)[..., ::-1] if light else None)
+        except ValueError as error:                                    # the eyes keep the colour of the first estimate
+            print(f'Iris colour not measured: {error}', flush=True)
     return completion
 
 

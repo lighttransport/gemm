@@ -236,15 +236,15 @@ def execute(a, root, config):
         stage("sides", lambda out: sides(candidate, root/"skin", out))
     if a.stage == "scene":
         from .portrait_detail import assemble, scene_assets
-        stage("assets", lambda out: assemble(candidate, root, out))
-        stage('scene', lambda out: scene_assets(root, out))
-        from .portrait_detail import eye_depth
-        stage('placement', lambda out: eye_depth(root, out))
-        stage('review', lambda out: review(root, candidate, out))
         from . import photo_light
         light = stage('light_v1', lambda out: photo_light.build(candidate, a.front, a.front_full, out))
         if not light['light']:
             print(f"No light from the photo: {light['reason']}", flush=True)
+        stage("assets", lambda out: assemble(candidate, root, out, photo=a.front, light=root/'light_v1/light.hdr' if light['light'] else None))
+        stage('scene', lambda out: scene_assets(root, out))
+        from .portrait_detail import eye_depth
+        stage('placement', lambda out: eye_depth(root, out))
+        stage('review', lambda out: review(root, candidate, out))
         if a.ear_detail:
             from .auricle import build
             stage('auricle', lambda out: build(root, out))

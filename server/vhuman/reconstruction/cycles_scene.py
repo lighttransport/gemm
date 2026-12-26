@@ -954,7 +954,8 @@ def run(request):
         ('tongue',(.4,.09,.08),.4),('cavity',(.33,.09,.09),.45),('sclera',(.7,.65,.6),.25),
         ('iris',(.12,.065,.035),.55),('frame',(.12,.045,.025),.25),('pupil',(.001,.001,.001),1),('lash',(.025,.018,.012),.45)]:
         materials[name],principled=material(name,color,float(eye_mo.get(f'{name}_roughness',roughness)) if name in ('sclera','iris') else roughness)
-        if name=='iris' and 'iris_specular' in eye_mo:principled.inputs['Specular IOR Level'].default_value=float(eye_mo['iris_specular'])
+        # the iris lies in fluid of nearly its own refractive index: no shine of its own (skin-like shine turned dark irises grey)
+        if name=='iris':principled.inputs['Specular IOR Level'].default_value=float(eye_mo.get('iris_specular',0.))
         if name=='iris' and 'iris_normal_strength' in eye_mo:
             normal_path=out/'iris_normal.png'
             if not normal_path.is_file():raise RuntimeError('iris_normal_strength requires staged iris_normal.png')
