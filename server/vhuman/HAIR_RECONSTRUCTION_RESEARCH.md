@@ -524,3 +524,18 @@ points there got no roots. Fix: where the mesh shows hair in a direction, keep a
 than 15 mm below). Both numbers were chosen from those two subjects. Pixal3D-shape IoU at 180 deg, before -> after:
 curly bob .85 -> .84, straight bob .77 -> .85, layered .62 -> .82, side-swept fringe .79 -> .82. Other views moved by .08 or
 less. The back views of the straight bob and layered style are covered now; layered still has a thin spot at the parting.
+
+#### First real photo (2026-12-26)
+
+The same method on one real portrait with short hair (scratch `realgrow.py`). No true hair exists; the numbers compare the
+drawn strands with the pipeline's predicted hair mask from the same photo, so they are not accuracy.
+
+| Strand length | Mask overlap (IoU) | Mask covered | Drawn outside the mask |
+|---|---|---|---|
+| As grown (median 14.9 cm) | 0.45 | 0.75 | 0.47 |
+| Capped at 3 cm, chosen by eye | 0.51 | 0.58 | 0.19 |
+
+- Pixal3D's mesh is placed with 1.9 mm median face depth error and its hair shape looks plausible.
+- Without a length estimate the hair trails down the neck. Length is the first thing needed for short hair.
+- With the cap the hair still hangs straight down (the photo's is swept up and to the side), misses a band at the outer
+  edge of the hair, and ends in a blunt line at the nape.
