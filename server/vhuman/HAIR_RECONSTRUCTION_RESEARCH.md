@@ -502,3 +502,17 @@ Overlap (IoU) of drawn hair with the true groom at 0 / 90 / 180 deg:
   against triangles, not sample points; before the fix the back was bald, IoU .42-.52). Expect new faces to do worse.
 - Still wrong: a thin patch at the crown, some shirt and neck taken as hair with stray strands there, no curl.
 - The true shape arm is given the true root area; the Pixal3D arm is given nothing from the true hair.
+
+#### Check on two new styles (2026-12-26)
+
+Settings frozen after two more changes made on the bobs (pool the narrow direction bins near the crown; hidden hair hangs no
+lower than seen hair), which barely moved the bob scores. New styles picked by name before any result; three-quarter portraits.
+
+| Style | Inside the true shape, 0 / 90 / 180 deg | Inside the Pixal3D shape | Direction error, true / Pixal3D |
+|---|---|---|---|
+| layered | .78 / .86 / .87 | .68 / .67 / .62 | 21 / 25 deg |
+| side-swept fringe | .74 / .77 / .85 | .66 / .73 / .79 | 28 / 31 deg |
+
+- The method holds up outside the two bobs, somewhat weaker. Layered has a bald patch at the back of the crown although
+  the mesh there is mostly labelled hair, so the fault is in the radial fill or root choice, not the labelling (not diagnosed).
+- The grown hair is smooth and sheet-like; layers, flyaways and curl are missing.
