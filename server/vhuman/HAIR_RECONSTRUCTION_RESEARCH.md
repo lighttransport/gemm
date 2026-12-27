@@ -576,3 +576,15 @@ length and the rule for direction, and returns strands bound to the GNM skin.
   cut-out (BiRefNet) are made beforehand. It is not part of the pipeline or the offline render.
 - Check against the scratch run: Hadfield 5.6 cm and mask overlap 0.58 in both; on the four synthetic portraits every
   view's overlap agrees within 0.01.
+
+## Scalp strands in the offline render (2026-12-27)
+
+`offline_render --scalp-hair strands.npz` (from `hair.scalp grow` on the same candidate) replaces the placeholder scalp
+hair. `hair/face.py` draws 8 hairs per grown strand within 3 mm of its root (both chosen by eye) and takes one colour,
+the median of the photo's scalp hair pixels with the photo's light left in. The painted short-hair undercoat stays at
+half strength (guessed). `cycles_validate.py` checks the strand coordinates in place of the placeholder's.
+
+Hadfield, preview renders at 512 px, yaw 0/40/90, judged by eye, no score: a full head of hair with volume where the
+placeholder was a flat painted cap with a bald back. Still wrong: it hangs forward and down where the photo's hair is
+short and swept up and to the side, so it looks longer than in the photo; it is paler and greyer than the placeholder;
+the painted undercoat shows as a hard-edged patch at the hairline and sideburn; the nape ends bluntly.

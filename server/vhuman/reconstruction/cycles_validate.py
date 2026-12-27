@@ -19,9 +19,12 @@ def validate(out):
         if error>1e-8:raise ValueError(f'{name}: signed physical map changed by {error} m')
         checks.append(dict(name=name,max_error_m=error,minimum_m=float(actual.min())))
     assets=np.load(out/'scene_assets.npz',allow_pickle=False)
-    expected_hair=assets['hair_curves'].reshape(-1,3)
+    expected_hair=assets['hair_curves'].reshape(-1,3);name='hair'
+    if (out/'face_hair.npz').is_file():
+        with np.load(out/'face_hair.npz',allow_pickle=False) as grown:      # scalp strands replace the placeholder
+            if 'scalp_points' in grown.files:expected_hair,name=grown['scalp_points'].reshape(-1,3),'scalp'
     if len(expected_hair):
-        hair=bpy.data.objects['hair'].data
+        hair=bpy.data.objects[name].data
         positions=np.empty(len(expected_hair)*3,np.float32)
         hair.attributes['position'].data.foreach_get('vector',positions)
         if np.max(abs(positions.reshape(-1,3)-expected_hair))>1e-7:

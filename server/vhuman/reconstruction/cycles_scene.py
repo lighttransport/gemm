@@ -1359,7 +1359,12 @@ def run(request):
         hair_base.inputs['Base Color'].default_value=(*config['hair']['color_linear'],1)
         hair_base.inputs['Roughness'].default_value=.85;hair_base.inputs['IOR'].default_value=1.2
         mix=nodes.new('ShaderNodeMixShader')
-        links.new(combine.outputs[0],mix.inputs[0]);links.new(node.outputs[0],mix.inputs[1])
+        share=combine.outputs[0]
+        if face_hair is not None and 'scalp_points' in face_hair.files:
+            # scalp strands lie over the painted undercoat: it is drawn at half strength (guessed)
+            half=nodes.new('ShaderNodeMath');half.operation='MULTIPLY';half.inputs[1].default_value=.5
+            links.new(share,half.inputs[0]);share=half.outputs[0]
+        links.new(share,mix.inputs[0]);links.new(node.outputs[0],mix.inputs[1])
         links.new(hair_base.outputs[0],mix.inputs[2]);links.new(mix.outputs[0],nodes.get('Material Output').inputs['Surface'])
     objects={}
     for part in config['parts']:
@@ -1462,7 +1467,8 @@ def run(request):
     shader.inputs['Color'].default_value=(*config['hair']['color_linear'],1)
     shader.inputs['Roughness'].default_value=.6 if config['hair']['short_hair'] else .35
     hair.node_tree.links.new(shader.outputs[0],nodes.get('Material Output').inputs[0])
-    hair_object=curve_object('hair',data['hair_curves'],hair,.000035)
+    grown=face_hair is not None and 'scalp_points' in face_hair.files      # they replace the placeholder
+    hair_object=None if grown else curve_object('hair',data['hair_curves'],hair,.000035)
     if hair_object:objects['hair']=hair_object
     if face_hair is not None:
         add_face_hair(face_hair,objects)

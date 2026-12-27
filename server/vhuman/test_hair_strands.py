@@ -89,6 +89,21 @@ class FaceTest(unittest.TestCase):
         got, t = face.rigid(p, p@R.T+[.01, -.02, .03]); np.testing.assert_allclose(got, R, atol=1e-9); np.testing.assert_allclose(t, [.01, -.02, .03], atol=1e-9)
 
 
+class ThickenTest(unittest.TestCase):
+    def test_neighbours_keep_the_shape_and_stay_near_the_root(self):
+        v, triangles = dome()
+        root = v[triangles[100]].mean(0)
+        points = root+np.linspace(0, .03, 5)[None, :, None]*np.array([0, 0, 1.])
+        s = strands.bind(points, v, triangles, kind='scalp')
+        many = face.thicken(s, children=8, spread=.003)
+        made = strands.pose(many, v)
+        self.assertEqual(made.shape, (8, 5, 3))
+        np.testing.assert_allclose(made[0], points[0], atol=1e-9)               # the grown strand itself stays
+        self.assertLessEqual(np.linalg.norm(made[:, 0]-points[0, 0], axis=1).max(), .003+1e-9)
+        ratio = strands.lengths(made)/strands.lengths(points)[0]
+        self.assertTrue(((ratio > .84) & (ratio < 1.06)).all())
+
+
 class GroomAssetTest(unittest.TestCase):
     points = [[0, 0, 0], [0, 0, 1], [0, 0, 2], [5, 0, 0], [5, 3, 0]]
 

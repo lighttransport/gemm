@@ -1,6 +1,7 @@
 """Brow and lash strands of a finished reconstruction, written for the Cycles scene (reconstruction/offline_render).
 
     face_hair.npz           {brow_left, brow_right, lash, beard_N}_points (S, P, 3) metres, _width (S, P), _colour (3,) linear
+                            and, when a scalp strand file is given, scalp_points, _width, _colour
     face_facial_hair.png    the facial hair layer without the parts that are now strands, so no hair is drawn twice
 
 Brows come from the photo (only when the candidate has the learned hair coverage), moustache and beard from the facial hair layer
@@ -16,6 +17,7 @@ from . import beard, lash, strands
 from .grow import PHOTO_AMOUNT, brow, brow_only, patch
 
 NAME, LAYER = 'face_hair.npz', 'face_facial_hair.png'
+CHILDREN, SPREAD = 8, .003      # scalp hairs drawn per grown strand and how far around its root (m); chosen by eye
 
 
 def rigid(source, target):
@@ -109,9 +111,30 @@ def _arrays(name, points, item):
     return {name+'_points': points.astype(np.float32), name+'_width': item.width.astype(np.float32), name+'_colour': np.median(item.colour, 0).astype(np.float32)}
 
 
-def build(candidate, out, *, motion=None, frame=1):
+def thicken(s, children=CHILDREN, spread=SPREAD):
+    """The strands with neighbours beside each: the same shape moved along the skin, a little shorter or longer."""
+    rng = np.random.default_rng(11); pick = np.repeat(np.arange(len(s)), children); n = len(pick)
+    radius, turn = spread*np.sqrt(rng.random(n)), 2*np.pi*rng.random(n); scale = rng.uniform(.85, 1.05, n)
+    radius[::children], scale[::children] = 0, 1                           # one of each stays as grown
+    local = s.local[pick]; local = local[:, :1]+(local-local[:, :1])*scale[:, None, None]
+    local[:, :, :2] += np.c_[radius*np.cos(turn), radius*np.sin(turn)][:, None]
+    return strands.Strands(s.corners[pick], s.weights[pick], local, s.width[pick], s.colour[pick], s.observed[pick], s.kind, s.source)
+
+
+def _scalp_colour(candidate):
+    """Median linear colour of the photo's scalp hair pixels, its light left in."""
+    from ..reconstruction.reference import srgb_to_linear
+    read = lambda f: np.asarray(Image.open(candidate/f).convert('RGB'), np.float32)/255
+    hair = read('learned_hair_0.png')[..., 1] > .5
+    if not hair.any():
+        raise ValueError('the photo shows no scalp hair to take a colour from')
+    return np.median(srgb_to_linear(read('view_0.png')[hair]), axis=0)
+
+
+def build(candidate, out, *, motion=None, frame=1, scalp=None):
     """Writes the files above into `out` (a prepared scene) and returns what was made. motion: a native GNM motion directory; the hair is
-    then made for its `frame`, in the scene's rest space, so the scene's own rigid head motion places it."""
+    then made for its `frame`, in the scene's rest space, so the scene's own rigid head motion places it.
+    scalp: a strand file from `scalp grow` for this candidate."""
     from ..rig.gnm_model import GNMModel, rotation_matrices
     candidate, out = Path(candidate), Path(out); exterior = GNMModel().group('skin_exterior')
     with np.load(candidate/'geometry.npz', allow_pickle=False) as data:
@@ -137,10 +160,18 @@ def build(candidate, out, *, motion=None, frame=1):
     for label, (points, item) in list(grown.items())+[('lash', (q, s))]:
         name = label if label == 'lash' else 'brow_'+label
         arrays.update(_arrays(name, points, item))
+    lashes = len(s)
     bristles, replaced, chin = _beard(candidate, z, full, skin, exterior)
     for k, part in enumerate(beard.tones(bristles) if bristles is not None else ()):
         arrays.update(_arrays(f'beard_{k}', strands.pose(part, head), part))
+    on_scalp = 0
+    if scalp:
+        s = strands.load(scalp)
+        if s.kind != 'scalp':
+            raise ValueError(f'{scalp} holds {s.kind} strands, not scalp strands')
+        s = thicken(s); arrays.update(_arrays('scalp', strands.pose(s, head), s)); arrays['scalp_colour'] = np.float32(_scalp_colour(candidate))
+        on_scalp = len(s)
     np.savez_compressed(out/NAME, **arrays)
     if made or bristles is not None:
         _fade(candidate, out, z, exterior, made, replaced)
-    return dict(beard=chin, brows=report, brow_strands={k: len(v) for k, v in made.items()}, lash_strands=len(s), lash_shape='guessed from anatomy, not observed')
+    return dict(beard=chin, brows=report, brow_strands={k: len(v) for k, v in made.items()}, lash_strands=lashes, scalp_strands=on_scalp, lash_shape='guessed from anatomy, not observed')
