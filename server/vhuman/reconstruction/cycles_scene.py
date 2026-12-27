@@ -14,7 +14,51 @@ import numpy as np
 from mathutils import Matrix,Vector
 
 
-def soft_limbus(materials,cornea,width,wet,out,crisp=0.,request=None):
+def lamp_occlusion(objects,materials,direction,name,radius=0.,view=None):
+    """Per-vertex 1 where the eye surface sees a lamp direction, 0 where the lids shadow it.
+
+    The sharp lamp reflections of soft_limbus are camera-ray emission, so Cycles
+    never traces a shadow ray for them. One ray per eye vertex against the lid skin
+    gives those reflections the same lid shadow as the rest of the light. When the
+    estimated lamp's reflection falls entirely behind the upper lid, tilt the crisp
+    direction down just enough to land in the opening. Returns the direction used.
+    """
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    bpy.context.view_layer.update()
+    occluders=[]
+    for obj in objects.values():
+        if obj.type!='MESH' or obj.hide_render:continue
+        if obj.name!='skin' and '_lid_margin' not in obj.name and '_tearline' not in obj.name:continue
+        verts=[obj.matrix_world@v.co for v in obj.data.vertices]
+        occluders.append(BVHTree.FromPolygons(verts,[p.vertices[:] for p in obj.data.polygons]))
+    if not occluders:return Vector(direction).normalized()
+    def clear(p,d):
+        return not any(t.ray_cast(p+d*1e-4,d,.3)[0] is not None for t in occluders)
+    eye=[o for o in objects.values() if o.type=='MESH' and any(m in (materials['sclera'],materials['cornea']) for m in o.data.materials)]
+    d=Vector(direction).normalized()
+    view=Vector(view if view is not None else (0,0,1)).normalized()
+    def core_visible(alt):
+        count=0
+        for obj in eye:
+            if 'cornea' not in obj.name:continue
+            for v in obj.data.vertices:
+                p=obj.matrix_world@v.co;n=(obj.matrix_world.to_3x3()@v.normal).normalized()
+                r=2*n*n.dot(view)-view
+                if r.normalized().dot(alt)>math.cos(radius) and clear(p,alt):count+=1
+        return count
+    if radius>0 and core_visible(d)<3:
+        for drop in np.arange(.04,.41,.04):
+            alt=Vector((d.x,d.y-drop,d.z)).normalized()
+            if core_visible(alt)>=3:d=alt;break
+    for obj in eye:
+        visible=np.array([1. if clear(obj.matrix_world@v.co,d) else 0. for v in obj.data.vertices],np.float32)
+        attr=obj.data.attributes.get(name) or obj.data.attributes.new(name,'FLOAT','POINT')
+        attr.data.foreach_set('value',visible)
+    return d
+
+
+def soft_limbus(materials,cornea,width,wet,out,crisp=0.,request=None,objects=None,view=None):
     """The eye white reaches `width` (share of the iris radius) over the cornea as a film that goes from clear to opaque, so that the iris fades
     into the white as in a real eye; the cornea alone is glass up to a sharp line. wet: weight of a smooth tear film over the white.
     crisp: strength of the lamps of a light estimated from a photo (light.json beside the map) as small sharp reflections. In the map they are
@@ -41,6 +85,13 @@ def soft_limbus(materials,cornea,width,wet,out,crisp=0.,request=None):
     mix=nt.nodes.new('ShaderNodeMixShader');nt.links.new(bend.outputs[0],mix.inputs[0]);nt.links.new(cornea.outputs['BSDF'],mix.inputs[1]);nt.links.new(film.outputs['BSDF'],mix.inputs[2]);nt.links.new(mix.outputs[0],nt.nodes.get('Material Output').inputs['Surface'])
     path=Path(request['hdri']['path']).with_name('light.json') if crisp and request.get('lighting')=='hdri' else None
     lamps=[v for v in json.loads(path.read_text())['lamps'] if v['width_degrees']>3.] if path and path.is_file() else []
+    lamp_dirs=[];attr_names=[]
+    for i,v in enumerate(lamps):
+        radius=np.radians(np.clip(.35*v['width_degrees'],2.,5.))
+        attr=f'crisp_lamp_occlusion_{i}'
+        direction=Vector(v['direction']).normalized()
+        if objects is not None:direction=lamp_occlusion(objects,materials,direction,attr,radius,view)
+        lamp_dirs.append((radius,direction));attr_names.append(attr)
     for key in ('sclera','cornea') if lamps else ():
         materials[key].cycles.emission_sampling='NONE'                 # not a lamp: it would take light samples from the real ones, and the skin turns grainy
         nt=materials[key].node_tree;n=nt.nodes;l=nt.links;target=n.get('Material Output').inputs['Surface'];surface=target.links[0].from_socket
@@ -51,10 +102,15 @@ def soft_limbus(materials,cornea,width,wet,out,crisp=0.,request=None):
                 else:l.new(v,m.inputs[i])
             return m.outputs[0]
         mirror=n.new('ShaderNodeTexCoord').outputs['Reflection'];fresnel=n.new('ShaderNodeFresnel');fresnel.inputs['IOR'].default_value=1.376;eye=n.new('ShaderNodeLightPath').outputs['Is Camera Ray']
-        for v in lamps:
-            radius=np.radians(np.clip(.35*v['width_degrees'],2.,5.));dot=n.new('ShaderNodeVectorMath');dot.operation='DOT_PRODUCT';l.new(mirror,dot.inputs[0]);dot.inputs[1].default_value=v['direction']
+        for i,v in enumerate(lamps):
+            radius,direction=lamp_dirs[i]
+            dot=n.new('ShaderNodeVectorMath');dot.operation='DOT_PRODUCT';l.new(mirror,dot.inputs[0]);dot.inputs[1].default_value=direction
             edge=n.new('ShaderNodeMapRange');edge.interpolation_type='SMOOTHSTEP';edge.clamp=True;edge.inputs['From Min'].default_value=np.cos(radius*1.2);edge.inputs['From Max'].default_value=np.cos(radius*.8);l.new(dot.outputs['Value'],edge.inputs['Value'])
-            glow=n.new('ShaderNodeEmission');glow.inputs['Color'].default_value=(*v['energy'],1.);l.new(math('MULTIPLY',math('MULTIPLY',edge.outputs['Result'],fresnel.outputs['Fac']),math('MULTIPLY',eye,crisp/(np.pi*np.sin(radius)**2))),glow.inputs['Strength'])
+            strength=math('MULTIPLY',math('MULTIPLY',edge.outputs['Result'],fresnel.outputs['Fac']),math('MULTIPLY',eye,crisp/(np.pi*np.sin(radius)**2)))
+            if objects is not None:
+                shadow=n.new('ShaderNodeAttribute');shadow.attribute_name=attr_names[i]
+                strength=math('MULTIPLY',strength,shadow.outputs['Fac'])
+            glow=n.new('ShaderNodeEmission');glow.inputs['Color'].default_value=(*v['energy'],1.);l.new(strength,glow.inputs['Strength'])
             add=n.new('ShaderNodeAddShader');l.new(surface,add.inputs[0]);l.new(glow.outputs[0],add.inputs[1]);surface=add.outputs[0]
         l.new(surface,target)
 
@@ -1051,8 +1107,6 @@ def run(request):
     materials['cornea'],cornea=material('cornea',(1,1,1),float(eye_mo.get('cornea_roughness',.025)),1,
                                         float(eye_mo.get('cornea_ior',config['optical_eyes']['ior'])))
     if 'cornea_specular' in eye_mo:cornea.inputs['Specular IOR Level'].default_value=float(eye_mo['cornea_specular'])
-    if float(eye_mo.get('eye_limbus_width',0.))>0 and eye_mo.get('eye_unified',0.)<.5 and not eye_mo.get('eye_model_layered2') and (out/'eye_params.json').is_file():
-        soft_limbus(materials,cornea,float(eye_mo['eye_limbus_width']),float(eye_mo.get('eye_wet_coat',0.)),out,float(eye_mo.get('eye_crisp_lamps',0.)),request)
     if eye_mo.get('eye_unified',0.) >= .5:
         # UE's eye shading model shades a single opaque surface with a separate iris normal;
         # this diagnostic uses a unified albedo and a dielectric highlight, not a glass cap.
@@ -1422,6 +1476,8 @@ def run(request):
             for part in ('iris','pupil_cup'):
                 if objects.get(f'{side}_{part}'):objects[f'{side}_{part}'].hide_render=True
     if eye_mo.get('eye_model_layered2',0.) >= .5:eye2_layered(scene,objects,data,out,eye_mo)
+    if float(eye_mo.get('eye_limbus_width',0.))>0 and eye_mo.get('eye_unified',0.)<.5 and not eye_mo.get('eye_model_layered2') and (out/'eye_params.json').is_file():
+        soft_limbus(materials,cornea,float(eye_mo['eye_limbus_width']),float(eye_mo.get('eye_wet_coat',0.)),out,float(eye_mo.get('eye_crisp_lamps',0.)),request,objects,Vector(np.asarray(config['camera']['rotation'],float)[2]))
     if eye_mo.get('eye_only',0.) >= .5:
         # Isolate the optical meshes for diagnostics, including their shadows and indirect contribution.
         keep={f'{side}_{part}' for side in ('left','right') for part in ('cornea','sclera','iris','pupil_cup')}
