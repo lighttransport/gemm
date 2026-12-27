@@ -221,8 +221,13 @@ def assemble(candidate, root, out, *, photo=None, light=None):
         import cv2
         from . import iris_colour, iris_plate, pupil, white_colour
         head = json.loads((root/'geometry/fit.json').read_text()); picture = np.asarray(Image.open(photo).convert('RGB')); iris_plate.apply(eyes_dir)
-        white_colour.apply(eyes_dir, head['eye_params'])
-        seen_light = cv2.imread(str(light), -1)[..., ::-1] if light else None
+        seen_light = cv2.imread(str(light), -1)[..., ::-1] if light else None; white = white_colour.USUAL
+        if light:
+            try:
+                white = white_colour.estimate(picture, head['eyes'], seen_light)
+            except ValueError as error:
+                print(f'Hue of the eye white not measured: {error}', flush=True)
+        white_colour.apply(eyes_dir, head['eye_params'], white)
         try:
             pupil.apply(eyes_dir, picture, head['eyes'], head['eye_params'])
             iris_colour.apply(eyes_dir, picture, head['eyes'], head['eye_params'], seen_light)
