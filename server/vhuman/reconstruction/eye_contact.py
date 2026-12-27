@@ -40,21 +40,60 @@ def contact_band(eye_mask, depth, focal_px, width_m, *, _return_scale_mask=False
     return (band, scale_mask) if _return_scale_mask else band
 
 
-def lid_shade(rgb, eye_mask, depth, focal_px, *, strength=.4, upper_m=.005, around_m=.002):
-    """Shade of the lids and lashes on the eye: the image times 1 - strength at the lid edge, fading out over around_m, and over upper_m
-    below the upper lid ("below" in the image, so a head that lies on its side is not covered). Skin and alpha stay as they are."""
+def lid_falloff(eye_mask, depth, focal_px, *, upper_m=.005, around_m=.002):
+    """How much of the eye white escapes the shade of the lids (1 away from them, 0 at the lid edge).
+
+    Fades over around_m from any lid edge, and over upper_m below the upper lid
+    ("below" in the image, so a head that lies on its side is not covered).
+    Shared by the shade and by its photo-based fit, so both use one geometry.
+    """
     from scipy.ndimage import distance_transform_edt
-    if not np.isfinite(strength) or not 0 <= strength <= 1 or not min(upper_m, around_m) > 0:
-        raise ValueError('lid shade needs a strength in [0,1] and positive widths')
+    if not np.isfinite(focal_px) or focal_px <= 0 or not min(upper_m, around_m) > 0:
+        raise ValueError('lid falloff needs a positive focal length and widths')
     eye, depth = np.clip(np.asarray(eye_mask, np.float32), 0, 1), np.asarray(depth, np.float32)
     inside = (eye > .5) & (depth > 0)
-    if strength == 0 or not inside.any():
-        return rgb
+    if not inside.any():
+        return np.ones(eye.shape, np.float32)
     pixels = float(focal_px)/np.maximum(depth, 1e-6); row = np.arange(eye.shape[0])[:, None]
     edge = np.maximum.accumulate(np.where(inside, -10**6, row), axis=0)                         # the last row above that is not eye
     free = 1.
     for distance, width in ((np.maximum(distance_transform_edt(inside)-.5, 0), around_m), (np.maximum(row-edge-.5, 0), upper_m)):
         t = np.clip(distance/(width*pixels), 0, 1); free = free*t*t*(3-2*t)
+    return np.asarray(free, np.float32)
+
+
+def eye_side_masks(eye_mask, depth):
+    """Separate the two visible eye apertures into subject-left/right masks, or None.
+
+    Left is the eye at the larger image x in the frontal portrait view. A single
+    visible eye or an unseparated mask returns None so a scalar strength applies.
+    """
+    from scipy.ndimage import label
+    inside = (np.asarray(eye_mask, np.float32) > .5) & (np.asarray(depth, np.float32) > 0)
+    labels, count = label(inside, structure=np.ones((3, 3), bool))
+    if count < 2:
+        return None
+    sizes = np.bincount(labels.ravel()); sizes[0] = 0
+    order = np.argsort(sizes)[::-1][:2]
+    if sizes[order[1]] < .1*sizes[order[0]]:
+        return None
+    centres = []
+    for k in order:
+        ys, xs = np.nonzero(labels == k)
+        centres.append((float(xs.mean()), k))
+    centres.sort()
+    return {'right': labels == centres[0][1], 'left': labels == centres[1][1]}
+
+
+def lid_shade(rgb, eye_mask, depth, focal_px, *, strength=.4, upper_m=.005, around_m=.002):
+    """Shade of the lids and lashes on the eye: the image times 1 - strength at the lid edge, fading out over around_m, and over upper_m
+    below the upper lid ("below" in the image, so a head that lies on its side is not covered). Skin and alpha stay as they are."""
+    if not np.isfinite(strength) or not 0 <= strength <= 1 or not min(upper_m, around_m) > 0:
+        raise ValueError('lid shade needs a strength in [0,1] and positive widths')
+    eye = np.clip(np.asarray(eye_mask, np.float32), 0, 1)
+    if strength == 0 or not ((eye > .5) & (np.asarray(depth, np.float32) > 0)).any():
+        return rgb
+    free = lid_falloff(eye, depth, focal_px, upper_m=upper_m, around_m=around_m)
     out = np.array(rgb, np.float32, copy=True); out[..., :3] *= (1-strength*eye*(1-free))[..., None]
     return out
 

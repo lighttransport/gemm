@@ -13,7 +13,7 @@ import time
 import numpy as np
 from .skin_scatter import (scatter_lighting, recombine_skin, preserve_native_regions,
                            suppress_indirect_spikes, smooth_scatter_correction)
-from .eye_contact import lid_shade, soften_contact
+from .eye_contact import eye_side_masks, lid_shade, soften_contact
 
 
 def default_overrides(quality, ablate, overrides=None):
@@ -99,6 +99,11 @@ def preflight(request):
         if not np.isfinite(value) or not 0<=value<=most:raise ValueError(f'{key} must be in [0,{most:g}]')
     lid=float(mo.get('eye_lid_shade',0.))
     if not np.isfinite(lid) or not 0<=lid<=1:raise ValueError('eye_lid_shade must be in [0,1]')
+    for side in ('left','right'):
+        key='eye_lid_shade_'+side
+        if key in mo:
+            value=float(mo[key])
+            if not np.isfinite(value) or not 0<=value<=1:raise ValueError(f'{key} must be in [0,1]')
     contact=float(mo.get('eye_contact_blur',0.))
     if not np.isfinite(contact) or contact<0:raise ValueError('eye_contact_blur must be finite and nonnegative')
     thin_aperture=float(mo.get('eye_contact_thin_aperture',0.))
@@ -177,7 +182,14 @@ def compose(native, passes, metadata, overrides):
     skin_coverage=float(overrides.get('eye_contact_skin_coverage',0.))
     if not np.isfinite(skin_coverage) or skin_coverage not in (0.,1.):
         raise ValueError('eye_contact_skin_coverage must be 0 or 1')
-    result=lid_shade(result,eye,depth,focal,strength=float(overrides.get('eye_lid_shade',0.)))     # before the blur, which softens its edge too
+    sides=eye_side_masks(eye,depth) if ('eye_lid_shade_left' in overrides or 'eye_lid_shade_right' in overrides) else None   # before the blur, which softens its edge too
+    if sides:
+        for side in ('left','right'):
+            strength=float(overrides.get('eye_lid_shade_'+side,overrides.get('eye_lid_shade',0.)))
+            if strength and side in sides:
+                result=lid_shade(result,eye*sides[side],depth,focal,strength=strength)
+    else:
+        result=lid_shade(result,eye,depth,focal,strength=float(overrides.get('eye_lid_shade',0.)))
     if contact:
         result=soften_contact(result,eye,depth,focal,
             width_m=float(overrides.get('eye_contact_width_m',.0012)),

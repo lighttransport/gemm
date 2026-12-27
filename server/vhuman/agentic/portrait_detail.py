@@ -219,7 +219,7 @@ def assemble(candidate, root, out, *, photo=None, light=None):
     (eyes_dir/'eyes.json').write_text(json.dumps(params, indent=2))
     if photo is not None:
         import cv2
-        from . import iris_colour, iris_plate, pupil, white_colour
+        from . import iris_colour, iris_plate, lid_shade_fit, pupil, white_colour
         head = json.loads((root/'geometry/fit.json').read_text()); picture = np.asarray(Image.open(photo).convert('RGB')); iris_plate.apply(eyes_dir)
         seen_light = cv2.imread(str(light), -1)[..., ::-1] if light else None; white = white_colour.USUAL
         if light:
@@ -228,6 +228,14 @@ def assemble(candidate, root, out, *, photo=None, light=None):
             except ValueError as error:
                 print(f'Hue of the eye white not measured: {error}', flush=True)
         white_colour.apply(eyes_dir, head['eye_params'], white)
+        try:
+            report = json.loads((root/'eyes/report.json').read_text()) if (root/'eyes/report.json').is_file() else None
+            shades = lid_shade_fit.estimate(picture, head['eyes'], report)
+            document = json.loads((eyes_dir/'eyes.json').read_text())
+            document['lid_shade'] = shades
+            (eyes_dir/'eyes.json').write_text(json.dumps(document, indent=2))
+        except (ValueError, KeyError, OSError) as error:
+            print(f'Lid shade not measured: {error}', flush=True)
         try:
             pupil.apply(eyes_dir, picture, head['eyes'], head['eye_params'])
             iris_colour.apply(eyes_dir, picture, head['eyes'], head['eye_params'], seen_light)
@@ -303,4 +311,9 @@ def eye_depth(root, out):
         Image.fromarray(mask.astype(np.uint8)*255).save(out/f'{side}.png')
     if len(found) == 1:                                                    # the eye whose opening was not measured moves with the other
         overrides = {f'eye_offset_{side}_m': next(iter(overrides.values())) for side in ep.SIDES}
+    optical = root/'assets/optical/eyes.json'
+    if optical.is_file():
+        shades = json.loads(optical.read_text()).get('lid_shade') or {}
+        for side, strength in shades.items():
+            overrides[f'eye_lid_shade_{side}'] = float(strength)
     return dict(eyes=results, material_overrides=overrides, metric='approximate aperture IoU')
