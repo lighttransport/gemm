@@ -8,8 +8,8 @@ import numpy as np
 from . import strands
 
 #            hairs, length (mm) at inner corner / two thirds out / outer corner, angle (deg) at root and tip: up (+) or down from straight ahead
-LIDS = dict(upper=(120, (6., 10.5, 8.), (-2., 68.)), lower=(70, (4., 6.5, 5.), (-4., -40.)))
-WIDTH = 8e-5            # metres at the root
+LIDS = dict(upper=(120, (3.5, 6.2, 4.5), (-2., 60.)), lower=(70, (2., 3.4, 2.6), (-4., -34.)))
+WIDTH = 6e-5            # metres at the root
 POINTS = 10
 INNER = .08             # the inner corner has no lashes
 SWING = 1.7             # how much further an upper lash turns than its root
@@ -86,22 +86,25 @@ def lashes(vertices, triangles, *, eyes=(), colour=(.012, .008, .006), seed=0, l
     for (side, lid), path in rings.items():
         count, lengths, (a0, a1) = LIDS[lid]; n = int(round(count*amount))
         line = v[path]; step = np.linalg.norm(np.diff(line, axis=0), axis=1); run = np.r_[0, np.cumsum(step)]; total = run[-1]
-        s = np.clip(INNER+(1-INNER)*(np.arange(n)+rng.uniform(.1, .9, n))/n, 0, .995); k = np.clip(np.searchsorted(run, s*total, 'right')-1, 0, len(step)-1); u = (s*total-run[k])/step[k]
+        s = np.clip(INNER+(1-INNER)*(np.arange(n)+rng.uniform(-.3, 1.3, n))/n, 0, .995); k = np.clip(np.searchsorted(run, s*total, 'right')-1, 0, len(step)-1); u = (s*total-run[k])/step[k]
         at = line[k]*(1-u[:, None])+line[k+1]*u[:, None]
         centre = v[np.r_[rings[side, 'upper'], rings[side, 'lower']]].mean(0)
         t = line[k+1]-line[k]; t /= np.linalg.norm(t, axis=1, keepdims=True)
         away = at-centre; away -= (away*t).sum(1, keepdims=True)*t; away /= np.linalg.norm(away, axis=1, keepdims=True)         # from the opening, within the lid
-        # outer lashes swing towards the temple; lashes stand in little clumps whose tips meet
-        many = max(n//4, 1); clump = np.clip((s*many+rng.uniform(-.4, .4, n)).astype(int), 0, many-1); lean = np.radians(np.interp(s, [0, .5, 1], [-8, 4, 34])+rng.normal(0, 4, many)[clump])
+        # outer lashes swing towards the temple; lashes stand in uneven clumps whose tips meet
+        many = max(n//6, 1); clump = np.clip((s*many+rng.uniform(-.7, .7, n)).astype(int), 0, many-1); lean = np.radians(np.interp(s, [0, .5, 1], [-8, 4, 34])+rng.normal(0, 8, many)[clump])
         # ahead, up and out are the head's, level, not the lid's: taken from the sloping edge, lashes tip down and cross the eye towards the corners
         forward = np.column_stack([side*np.sin(lean), np.zeros(n), np.cos(lean)]); upward = np.array([0, 1., 0])
-        long = np.interp(s, [0, .66, 1], lengths)*1e-3*length*np.exp(rng.normal(0, .12, n))
+        long = np.interp(s, [0, .66, 1], lengths)*1e-3*length*np.exp(rng.normal(0, .22, n))*rng.uniform(.8, 1.2, many)[clump]
         root = at+[0, 0, 1.5e-4]+away*rng.uniform(0, 6e-4, (n, 1))                                                              # in a band, not one row
-        f = np.linspace(0, 1, POINTS-1); angle = np.radians(a0+(a1-a0)*f+rng.normal(0, 6, (n, 1)))
+        f = np.linspace(0, 1, POINTS-1); angle = np.radians(a0+(a1-a0)*f+rng.normal(0, 7, (n, 1))+rng.normal(0, 5, (many, 1))[clump])
+        if lid == 'lower':
+            angle = np.clip(angle, np.radians(-40.), np.radians(-2.))   # lower lashes stay down, never back up or into the face
         d = forward[:, None]*np.cos(angle)[..., None]+upward*np.sin(angle)[..., None]
         q = np.concatenate([root[:, None], root[:, None]+np.cumsum(d*(long/(POINTS-1))[:, None, None], axis=1)], axis=1)
         tip = np.stack([q[clump == c, -1].mean(0) if (clump == c).any() else np.zeros(3) for c in range(many)])
-        q += (tip[clump]-q[:, -1])[:, None]*(.55*np.linspace(0, 1, POINTS)**2)[None, :, None]
+        pull = rng.uniform(.2, .55, many)[clump, None]*np.linspace(0, 1, POINTS)**2
+        q += (tip[clump]-q[:, -1])[:, None]*pull[..., None]
         for c, r in eyes:       # further from the eyeball the further along the hair, so none lies on it; the sphere also falls short of the cornea
             d = q[:, 1:]-c; far = np.maximum(np.linalg.norm(d, axis=-1, keepdims=True), 1e-9); least = r+2e-4+8e-4*np.linspace(0, 1, POINTS)[1:, None]
             q[:, 1:] = np.where(far < least, c+d*least/far, q[:, 1:])
