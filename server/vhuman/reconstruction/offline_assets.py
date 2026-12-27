@@ -547,8 +547,8 @@ def prepare(candidate, out, *, accessories='keep', detail_preset='mature',head_f
             rings,segs=10,24;a_=np.linspace(0,np.pi,rings+1)[1:-1];f_=np.arange(segs)*(2*np.pi/segs)
             aa,ff=np.meshgrid(a_,f_,indexing='ij')
             unit=np.concatenate([[[0,0,1]],np.stack([np.sin(aa)*np.cos(ff),np.sin(aa)*np.sin(ff),np.cos(aa)],-1).reshape(-1,3),[[0,0,-1]]])
-            radii=np.array([.0011,.0007,.0005])
-            centre=corner+lateral*.0013-fwd*.0011   # recessed: only its crest shows in the corner
+            radii=np.array([.0011,.0006,.00045])*float(eye_mo.get('peri_caruncle_scale',1.55))
+            centre=corner+lateral*(.0013+float(eye_mo.get('peri_caruncle_lateral',0.)))-up*.00015-fwd*(.0012-float(eye_mo.get('peri_caruncle_forward',0.)))   # recessed: only its crest shows in the corner
             verts=centre+(unit*radii)@np.stack([lateral,up,fwd])
             tri=[]
             for j in range(segs):

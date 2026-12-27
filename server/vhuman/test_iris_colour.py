@@ -44,7 +44,20 @@ class IrisColourTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(eye_bench, 'rings_of', return_value=dict(left=ring)):
             f = Path(d)/'eyes.json'; f.write_text(json.dumps(dict(eye_param_overrides=dict(sclera=dict(vascularity_intensity=.4))))); ic.apply(d, photo, eyes, P.validate({})); got = json.loads(f.read_text())
             self.assertEqual(got['eye_param_overrides']['sclera'], dict(vascularity_intensity=.4)); self.assertIn('global_tint', got['eye_param_overrides']['iris']); np.testing.assert_allclose(got['iris_colour']['linear'], BROWN, rtol=.15)
+            self.assertEqual(got['cornea_shadow'], 0)
             before = f.read_text(); self.assertIsNone(ic.apply(d, np.zeros_like(photo), eyes, P.validate({}))); self.assertEqual(f.read_text(), before)
+
+    def test_eye_options_carries_the_fitted_cornea_model(self):
+        """A head fitted for a clear cornea renders with cornea_shadow=0; an explicit override still wins."""
+        from server.vhuman.agentic import photo_light
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root/'placement').mkdir(); (root/'assets/optical').mkdir(parents=True)
+            (root/'placement/report.json').write_text(json.dumps(dict(material_overrides=dict(eye_lid_shade=.4))))
+            (root/'assets/optical/eyes.json').write_text(json.dumps(dict(cornea_shadow=0.)))
+            self.assertEqual(photo_light.eye_options(root)['material_overrides']['cornea_shadow'], 0.)
+            (root/'placement/report.json').write_text(json.dumps(dict(material_overrides=dict(cornea_shadow=1.))))
+            self.assertEqual(photo_light.eye_options(root)['material_overrides']['cornea_shadow'], 1.)
 
 
 if __name__ == '__main__':

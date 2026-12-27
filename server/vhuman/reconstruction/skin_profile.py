@@ -30,6 +30,9 @@ def default_overrides(quality, ablate, overrides=None):
             result.setdefault('eye_wet_coat',1.)
             result.setdefault('eye_crisp_lamps',1.)
             result.setdefault('eye_contact_skin_width_m',.0012)
+            result.setdefault('peri_caruncle',1.)              # wet pink medial canthus, lower-lid waterline and upper meniscus
+            result.setdefault('peri_margin',1.)
+            result.setdefault('peri_meniscus',1.)
             result.setdefault('skin_normal_weighted_blend',1.)
             result.setdefault('skin_micro_isotropic',1.)
             result.setdefault('skin_pore_scale',.25)          # stronger generic pores look like orange peel and hide the wrinkles of the photo

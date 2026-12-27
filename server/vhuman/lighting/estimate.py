@@ -59,6 +59,40 @@ def lamps_in_eyes(bake, camera, photo, to_photo, opening=None):
     return found, notes
 
 
+def eye_reflections(geometry, camera, photo):
+    """Eye-measured lamps of the catchlights in `photo`, including off-axis gazes and lamps cut by a lid.
+
+    These are the small bright sources the eyes mirror; they drive camera-only crisp reflections, not the skin's light.
+    """
+    from ..rig.gnm_model import GNMModel
+    model = GNMModel(); points = np.load(Path(geometry)/'geometry.npz')['full_captured'][0]
+    origin = np.asarray(camera['origin'], float); turn = np.asarray(camera['rotation'], float)
+    centre = np.array([camera['cx'], camera['cy']]); per_eye = []
+    for side, out in (('left_eye', 1), ('right_eye', -1)):
+        ball = points[model.group(side)].mean(0); iris = points[model.group(side) & model.group('irises')].mean(0)
+        axis = eyes.looking_at(iris-origin, np.zeros(3), out)
+        q = turn@(iris-origin); guess = np.array([camera['cx']-camera['focal']*q[0]/q[2], camera['cy']+camera['focal']*q[1]/q[2]])
+        px = -camera['focal']*eyes.HUMAN[1]/q[2]
+        if px < 14 or not (px < guess[0] < photo.shape[1]-px and px < guess[1] < photo.shape[0]-px):
+            continue
+        xy, wide, edge = eyes.find_iris(photo, guess, px)
+        if edge < .3 or abs(np.log(wide/px)) > .075:
+            continue
+        mirror = eyes.cornea(xy, wide, axis, camera['focal'], centre, turn)
+        per_eye.append(eyes.catchlights(photo, mirror, xy, wide, camera['focal'], centre, turn, reach=1.02, least=.12))
+    out = []
+    for v in eyes.merge(per_eye, within=22.):
+        d = v['direction']
+        if d[2] < .2 or abs(d[1]) > .8 or v['pixels'] < 4:   # lid/tearline glints, not lamps in front of the face
+            continue
+        hu, hv = np.radians(v['half_u']), np.radians(v['half_v'])
+        solid = 4.*hu*hv                                 # solid angle of the soft-edged superellipse in cycles_scene.soft_limbus
+        out.append(dict(direction=[round(float(x), 4) for x in v['direction']], spread=round(v['spread'], 2),
+                        half_u=round(v['half_u'], 2), half_v=round(v['half_v'], 2), angle=round(v['angle'], 1),
+                        energy=[float(x*solid) for x in v['radiance']], pixels=v['pixels'], eyes=v['eyes']))
+    return out
+
+
 def estimate(bake, photo, original=None):
     """(light of fit.light, lamps of the eyes, report)."""
     bake = Path(bake); view = read(photo); lin = linear(view); albedo = linear(read(bake/'learned_colour_0.png')); normal = np.load(bake/'learned_normals_0.npz')['normals'].astype(np.float32)
@@ -75,7 +109,8 @@ def estimate(bake, photo, original=None):
             full, m = lin, np.float64([[1, 0, 0], [0, 1, 0]])
     per_eye, notes = lamps_in_eyes(bake, camera, full, m, plane(bake/'openings_0.png')); lamps = eyes.merge(per_eye); g = np.load(bake/'geometry.npz'); skin, faces = g['captured'][0], g['triangles']
     s, n, at, w = shadows.patches(lin, albedo, normal, shadows.positions(skin, faces, camera, lin.shape), bare); seen = shadows.watcher(skin, faces, at, n)
-    light = fit.light(s, n, w, lamps, seen=seen); grey = s.mean(1); image = envmap.build(light, height=64); d, area = envmap.directions(24)             # judged by the map itself, with shadows
+    light = fit.light(s, n, w, lamps, seen=seen); light['eye_lamps'] = eye_reflections(bake, camera, lin)
+    grey = s.mean(1); image = envmap.build(light, height=64); d, area = envmap.directions(24)             # judged by the map itself, with shadows
     small = cv2.resize(image, (48, 24), interpolation=cv2.INTER_AREA).reshape(-1, 3)*area.reshape(-1, 1); d = d.reshape(-1, 3); hit = small.sum(1) > 0; again = (np.clip(n@d[hit].T, 0, None)*seen(d[hit]))@small[hit]/np.pi
     return light, lamps, dict(eyes=notes, skin_error=float(np.median(abs(again.mean(1)/grey-1))), even_light_error=float(np.median(abs(np.median(grey)/grey-1))))
 

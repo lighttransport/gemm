@@ -31,7 +31,13 @@ def compare(photo, beauty, path, *, side=640):
 
 def eye_options(root):
     """What the other renders of a reconstruction use for its eyes: the photo's iris and eye white, the fitted gaze, and the depth of the eyeballs."""
-    root = Path(root); return dict(eyes=root/'assets/optical', fit_eyes=True, material_overrides=json.loads((root/'placement/report.json').read_text())['material_overrides'])
+    root = Path(root); overrides = json.loads((root/'placement/report.json').read_text())['material_overrides']
+    optical = root/'assets/optical/eyes.json'
+    if optical.is_file():
+        cornea = json.loads(optical.read_text()).get('cornea_shadow')
+        if cornea is not None:
+            overrides.setdefault('cornea_shadow', float(cornea))   # match the cornea shadow the iris colour was fitted for
+    return dict(eyes=root/'assets/optical', fit_eyes=True, material_overrides=overrides)
 
 
 def render(root, light, photo, out, *, device='cpu', preview=False, budget_gib=7.2):

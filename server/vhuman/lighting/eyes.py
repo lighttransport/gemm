@@ -93,16 +93,27 @@ def catchlights(image, ball, iris_xy, iris_px, focal, centre, rotation, *, eye=H
         if total <= 0 or seen < .6 or level[m].max() < 2*np.median(level[ring & inside]):       # cut off by a lid or the edge of the iris: no whole lamp
             continue
         d = (out[near]*e[:, None]).sum(0)/total; d /= np.linalg.norm(d); turn = np.arccos(np.clip(out[near]@d, -1, 1))
+        u = np.cross([0, 1, 0], d)
+        if np.linalg.norm(u) < 1e-6: u = np.cross([1, 0, 0], d)
+        u /= np.linalg.norm(u); v = np.cross(d, u)
+        a = np.nan_to_num((out[m]-d)@u); b = np.nan_to_num((out[m]-d)@v); wt = np.clip(np.nan_to_num(over[m]), 0, 3)
+        cov = np.array([[(wt*a*a).sum(), (wt*a*b).sum()], [(wt*a*b).sum(), (wt*b*b).sum()]])/max(wt.sum(), 1e-9)
+        eig, axes = np.linalg.eigh(np.maximum(cov, 0))
+        # half-extents of a soft-edged superellipse covering the catchlight (1.3 rms keeps it from growing past a clipped crescent)
+        half_u, half_v = np.clip(np.degrees(np.sqrt(np.maximum(np.nan_to_num(eig), 0)))*1.3, 1.5, 24.)
+        angle = float(np.degrees(np.arctan2(axes[1, 1], axes[0, 1])))
         found.append(dict(direction=d, spread=float(np.degrees(np.sqrt((e*turn**2).sum()/total))), solid_angle=float(area[m].sum()),
                           radiance=(light[near]*area[near][:, None]).sum(0)/area[m].sum(), flux=float(total), pixels=int(m.sum()),
-                          clipped=float(e[(rgb[near].max(-1) >= clip)].sum()/total)))
+                          clipped=float(e[(rgb[near].max(-1) >= clip)].sum()/total),
+                          half_u=float(max(half_u, half_v)), half_v=float(min(half_u, half_v)), angle=angle))
     whole = []                                          # lashes cut a window into pieces: small ones beside a large one belong to it
     for v in sorted(found, key=lambda v: -v['flux']):
         o = next((o for o in whole if v['flux'] < .15*o['flux'] and v['direction']@o['direction'] > np.cos(np.radians(25))), None)
         if o is None:
             whole.append(v); continue
         d = o['direction']*o['flux']+v['direction']*v['flux']; sr = o['solid_angle']+v['solid_angle']
-        o.update(direction=d/np.linalg.norm(d), radiance=(o['radiance']*o['solid_angle']+v['radiance']*v['solid_angle'])/sr, solid_angle=sr, flux=o['flux']+v['flux'], pixels=o['pixels']+v['pixels'])
+        o.update(direction=d/np.linalg.norm(d), radiance=(o['radiance']*o['solid_angle']+v['radiance']*v['solid_angle'])/sr, solid_angle=sr, flux=o['flux']+v['flux'],
+                 pixels=o['pixels']+v['pixels'], half_u=max(o['half_u'], v['half_u']), half_v=max(o['half_v'], v['half_v']), angle=o['angle'])
     return whole
 
 
@@ -114,7 +125,8 @@ def merge(per_eye, *, within=14.):
             turn = [np.degrees(np.arccos(np.clip(o['direction']@lamp['direction'], -1, 1))) for o in out]
             if turn and min(turn) < within and out[int(np.argmin(turn))]['eyes'] == 1:
                 o = out[int(np.argmin(turn))]; d = o['direction']+lamp['direction']; o.update(direction=d/np.linalg.norm(d), eyes=2, flux=(o['flux']+lamp['flux'])/2,
-                    radiance=(o['radiance']+lamp['radiance'])/2, solid_angle=(o['solid_angle']+lamp['solid_angle'])/2, spread=max(o['spread'], lamp['spread']), clipped=max(o['clipped'], lamp['clipped']))
+                    radiance=(o['radiance']+lamp['radiance'])/2, solid_angle=(o['solid_angle']+lamp['solid_angle'])/2, spread=max(o['spread'], lamp['spread']), clipped=max(o['clipped'], lamp['clipped']),
+                    half_u=max(o.get('half_u', 0.), lamp.get('half_u', 0.)), half_v=max(o.get('half_v', 0.), lamp.get('half_v', 0.)), angle=o.get('angle', 0.))
             else:
                 out.append(dict(lamp, eyes=1))
     return sorted(out, key=lambda v: -v['flux'])

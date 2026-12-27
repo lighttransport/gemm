@@ -18,6 +18,8 @@ class SkinProfileTests(unittest.TestCase):
         self.assertEqual([defaults[k] for k in ('eye_limbus_width','eye_wet_coat','eye_crisp_lamps')],[.16,1,1])
         self.assertEqual(defaults['eye_contact_skin_width_m'],.0012)
         self.assertEqual(defaults['eye_contact_strength'],.8472126447375768)
+        self.assertEqual([defaults[k] for k in ('peri_caruncle','peri_margin','peri_meniscus')],[1,1,1])
+        self.assertEqual(default_overrides('full', (),{'peri_caruncle':0})['peri_caruncle'],0)
         self.assertNotIn('skin_indirect_firefly_guard',defaults)
         self.assertNotIn('skin_scatter_correction_sigma_m',defaults)
         self.assertNotIn('skin_scatter_denoise',defaults)

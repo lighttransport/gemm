@@ -36,5 +36,6 @@ def save(folder, image, light, *, report=None):
         raise OSError(f'cannot write {folder}/light.hdr')
     lamps = [dict(direction=[round(float(x), 4) for x in v['direction']], energy=[float(x) for x in v['energy']], share=round(v['share'], 3), width_degrees=round(float(v['width']), 1), source=v['source']) for v in light['lamps']]
     (folder/'light.json').write_text(json.dumps(dict(schema='vhuman.photo_light.v1', up='y', units='radiance; photo (linear) = skin colour * irradiance / pi', lamps=lamps,
-        main=[round(float(x), 4) for x in light['main']], main_share=round(light['main_share'], 3), limits='one photo: only light that reaches the visible face; brightness relative to the estimated skin colour', report=report or {}), indent=2))
+        eye_lamps=light.get('eye_lamps', []), main=[round(float(x), 4) for x in light['main']], main_share=round(light['main_share'], 3),
+        limits='one photo: only light that reaches the visible face; brightness relative to the estimated skin colour', report=report or {}), indent=2))
     return folder/'light.hdr'

@@ -23,6 +23,7 @@ class LightingTest(unittest.TestCase):
         found = eyes.catchlights(image, ball, xy, 30., self.focal, self.centre, self.rotation)
         self.assertEqual(len(found), 1); self.assertLess(turn(found[0]['direction'], lamp), 3); self.assertGreater(found[0]['clipped'], .9)
         np.testing.assert_allclose(found[0]['radiance'], 40, rtol=.25)
+        self.assertGreaterEqual(found[0]['half_u'], found[0]['half_v']); self.assertGreater(found[0]['half_u'], 2)
 
     def test_no_lamp_in_a_plain_iris(self):
         image, ball, xy = self.eye(np.array([0, 0, -1.])); self.assertEqual(eyes.catchlights(image, ball, xy, 30., self.focal, self.centre, self.rotation), [])
@@ -100,7 +101,9 @@ class LightingTest(unittest.TestCase):
         from pathlib import Path
         n = fit.sphere(500); n = n[n[:, 2] > .1]; r = fit.light((np.maximum(n[:, 2], 0)+.2)[:, None]*np.ones(3), n, np.ones(len(n))); image = envmap.build(r, height=32)
         with tempfile.TemporaryDirectory() as d:
-            f = envmap.save(d, image, r, report=dict(eyes=[])); np.testing.assert_allclose(cv2.imread(str(f), cv2.IMREAD_UNCHANGED)[..., ::-1], image, atol=.02*image.max()); self.assertEqual(json.loads((Path(d)/'light.json').read_text())['up'], 'y')
+            r['eye_lamps'] = [dict(direction=[0., 0., 1.], half_u=10., half_v=5., angle=20., energy=[2., 1., 1.])]
+            f = envmap.save(d, image, r, report=dict(eyes=[])); np.testing.assert_allclose(cv2.imread(str(f), cv2.IMREAD_UNCHANGED)[..., ::-1], image, atol=.02*image.max())
+            saved = json.loads((Path(d)/'light.json').read_text()); self.assertEqual(saved['up'], 'y'); self.assertEqual(saved['eye_lamps'], r['eye_lamps'])
 
     def test_light_stage_tells_why_there_is_none(self):
         """The reconstruction goes on without a light: no learned skin colour, or too little bare skin."""

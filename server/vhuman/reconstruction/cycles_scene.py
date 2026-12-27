@@ -84,10 +84,12 @@ def soft_limbus(materials,cornea,width,wet,out,crisp=0.,request=None,objects=Non
     bend=nt.nodes.new('ShaderNodeMath');bend.operation='POWER';bend.inputs[1].default_value=2.;nt.links.new(fade.outputs['Result'],bend.inputs[0])     # most of the change close to the rim: the iris keeps its size
     mix=nt.nodes.new('ShaderNodeMixShader');nt.links.new(bend.outputs[0],mix.inputs[0]);nt.links.new(cornea.outputs['BSDF'],mix.inputs[1]);nt.links.new(film.outputs['BSDF'],mix.inputs[2]);nt.links.new(mix.outputs[0],nt.nodes.get('Material Output').inputs['Surface'])
     path=Path(request['hdri']['path']).with_name('light.json') if crisp and request.get('lighting')=='hdri' else None
-    lamps=[v for v in json.loads(path.read_text())['lamps'] if v['width_degrees']>3.] if path and path.is_file() else []
+    doc=json.loads(path.read_text()) if path and path.is_file() else {}
+    lamps=doc.get('eye_lamps') or [v for v in doc.get('lamps',[]) if v['width_degrees']>3.]   # eye-measured lamp shapes beat the skin's blurred fit
+    eye_shapes=bool(doc.get('eye_lamps'))
     lamp_dirs=[];attr_names=[]
     for i,v in enumerate(lamps):
-        radius=np.radians(np.clip(.35*v['width_degrees'],2.,5.))
+        radius=np.radians(max(v['half_u'],v['half_v'])) if eye_shapes else np.radians(np.clip(.35*v['width_degrees'],2.,5.))
         attr=f'crisp_lamp_occlusion_{i}'
         direction=Vector(v['direction']).normalized()
         if objects is not None:direction=lamp_occlusion(objects,materials,direction,attr,radius,view)
@@ -104,13 +106,34 @@ def soft_limbus(materials,cornea,width,wet,out,crisp=0.,request=None,objects=Non
         mirror=n.new('ShaderNodeTexCoord').outputs['Reflection'];fresnel=n.new('ShaderNodeFresnel');fresnel.inputs['IOR'].default_value=1.376;eye=n.new('ShaderNodeLightPath').outputs['Is Camera Ray']
         for i,v in enumerate(lamps):
             radius,direction=lamp_dirs[i]
-            dot=n.new('ShaderNodeVectorMath');dot.operation='DOT_PRODUCT';l.new(mirror,dot.inputs[0]);dot.inputs[1].default_value=direction
-            edge=n.new('ShaderNodeMapRange');edge.interpolation_type='SMOOTHSTEP';edge.clamp=True;edge.inputs['From Min'].default_value=np.cos(radius*1.2);edge.inputs['From Max'].default_value=np.cos(radius*.8);l.new(dot.outputs['Value'],edge.inputs['Value'])
-            strength=math('MULTIPLY',math('MULTIPLY',edge.outputs['Result'],fresnel.outputs['Fac']),math('MULTIPLY',eye,crisp/(np.pi*np.sin(radius)**2)))
+            if eye_shapes:
+                # soft-edged tilted superellipse: small lamps look round, a window is a rounded rectangle
+                d=direction
+                u=Vector((0,1,0)).cross(d)
+                if u.length<1e-6:u=Vector((1,0,0)).cross(d)
+                u.normalize();w=d.cross(u);ang=np.radians(v['angle'])
+                ux=u*np.cos(ang)+w*np.sin(ang);wy=-u*np.sin(ang)+w*np.cos(ang)
+                hu,hv=np.radians(v['half_u']),np.radians(v['half_v']);solid=4.*hu*hv
+                power=2. if v['half_u']<8. else 4.      # small lamps are round dots; a wide window is a rounded rectangle
+                def axis_term(axis,half):
+                    dot=n.new('ShaderNodeVectorMath');dot.operation='DOT_PRODUCT';l.new(mirror,dot.inputs[0]);dot.inputs[1].default_value=axis
+                    ab=n.new('ShaderNodeMath');ab.operation='ABSOLUTE';l.new(dot.outputs['Value'],ab.inputs[0])
+                    div=n.new('ShaderNodeMath');div.operation='DIVIDE';l.new(ab.outputs['Value'],div.inputs[0]);div.inputs[1].default_value=half
+                    return math('POWER',div.outputs['Value'],power)
+                edge=n.new('ShaderNodeMapRange');edge.interpolation_type='SMOOTHSTEP';edge.clamp=True
+                edge.inputs['From Min'].default_value=.85**power;edge.inputs['From Max'].default_value=1.15**power
+                edge.inputs['To Min'].default_value=1.;edge.inputs['To Max'].default_value=0.
+                l.new(math('ADD',axis_term(ux,hu),axis_term(wy,hv)),edge.inputs['Value'])
+                edge_val=edge.outputs['Result'];energy=v['energy']
+            else:
+                dot=n.new('ShaderNodeVectorMath');dot.operation='DOT_PRODUCT';l.new(mirror,dot.inputs[0]);dot.inputs[1].default_value=direction
+                edge=n.new('ShaderNodeMapRange');edge.interpolation_type='SMOOTHSTEP';edge.clamp=True;edge.inputs['From Min'].default_value=np.cos(radius*1.2);edge.inputs['From Max'].default_value=np.cos(radius*.8);l.new(dot.outputs['Value'],edge.inputs['Value'])
+                edge_val=edge.outputs['Result'];solid=np.pi*np.sin(radius)**2;energy=np.asarray(v['energy'],float)*4.*radius*radius/solid
+            strength=math('MULTIPLY',math('MULTIPLY',edge_val,fresnel.outputs['Fac']),math('MULTIPLY',eye,crisp/solid))
             if objects is not None:
                 shadow=n.new('ShaderNodeAttribute');shadow.attribute_name=attr_names[i]
                 strength=math('MULTIPLY',strength,shadow.outputs['Fac'])
-            glow=n.new('ShaderNodeEmission');glow.inputs['Color'].default_value=(*v['energy'],1.);l.new(strength,glow.inputs['Strength'])
+            glow=n.new('ShaderNodeEmission');glow.inputs['Color'].default_value=(*energy,1.);l.new(strength,glow.inputs['Strength'])
             add=n.new('ShaderNodeAddShader');l.new(surface,add.inputs[0]);l.new(glow.outputs[0],add.inputs[1]);surface=add.outputs[0]
         l.new(surface,target)
 
@@ -1338,10 +1361,10 @@ def run(request):
     materials['glass'],_=material('glass',(1,1,1),.025,1,1.5)
     materials['tear'],_=material('tear_film',(1,1,1),.02,1,1.336)
     # periocular study: caruncle / plica = wet pink mucosa (thin SSS + clear tear coat)
-    materials['caruncle'],cnode=material('caruncle',(.38,.14,.13),.45)
+    materials['caruncle'],cnode=material('caruncle',(.34,.17,.16),.35)
     cnode.subsurface_method='RANDOM_WALK';cnode.inputs['Subsurface Weight'].default_value=.6
     cnode.inputs['Subsurface Radius'].default_value=(1.,.35,.25);cnode.inputs['Subsurface Scale'].default_value=.0006
-    cnode.inputs['Coat Weight'].default_value=.5;cnode.inputs['Coat Roughness'].default_value=.12;cnode.inputs['Coat IOR'].default_value=1.336
+    cnode.inputs['Coat Weight'].default_value=.85;cnode.inputs['Coat Roughness'].default_value=.05;cnode.inputs['Coat IOR'].default_value=1.336
     materials['hat'],principled=material('hat',(.015,.018,.025),.7)
     hattex=image_node(materials['hat'].node_tree.nodes,out/'accessory_source.png')
     materials['hat'].node_tree.links.new(hattex.outputs['Color'],principled.inputs['Base Color'])

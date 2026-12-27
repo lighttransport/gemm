@@ -9,8 +9,8 @@ from . import eye_bench
 LUMA = np.array([.2126, .7152, .0722])
 WHITE = .28                                    # iris base colour = WHITE * iris / brightness of the eye white. The eye white of a photo is as bright as a surface of this
 #                                                base brightness in our renders (median of 12 portraits, .31 on 5 MetaHuman heads; lashes, lids and veins darken it)
-DEPTH, VEIL = .62, .006                        # what our rendered eye shows of an iris: DEPTH * base colour (it lies behind the cornea, under the lid) + VEIL (light
-#                                                on the cornea); fitted on the well-lit eyes of the portraits
+DEPTH, VEIL = .67, .010                        # what our rendered eye shows of an iris: DEPTH * base colour (it lies behind the cornea, under the lid) + VEIL (light
+#                                                on the cornea); fitted on the well-lit eyes of the portraits with a clear cornea (cornea_shadow=0)
 LOWEST, HIGHEST = .003, .3                     # base brightness of irises stays between these
 
 
@@ -88,4 +88,6 @@ def apply(optical, photo, eyes, eye_params, light=None):
     if document.get('plate'):
         with np.load(optical/document['plate'], allow_pickle=False) as z:
             masks = z['masks'].astype(np.float32); plate = iris_module.IrisTextures(len(masks), masks, iris_module.noise.normal_map(masks[..., 0]*.6, strength=len(masks)/64.), None, 0., z['photo'].astype(np.float32))
-    overrides.setdefault('iris', {}).update(controls(got['linear'], params, plate)); document['iris_colour'] = got; (optical/'eyes.json').write_text(json.dumps(document, indent=2)); return got
+    overrides.setdefault('iris', {}).update(controls(got['linear'], params, plate)); document['iris_colour'] = got
+    document['cornea_shadow'] = 0.             # DEPTH/VEIL are fitted for a clear cornea: renders of this head must use the same model
+    (optical/'eyes.json').write_text(json.dumps(document, indent=2)); return got
