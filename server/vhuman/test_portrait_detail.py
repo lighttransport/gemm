@@ -52,10 +52,19 @@ class PortraitTests(unittest.TestCase):
         target = np.indices((16, 16))[0] < 6
         skin = np.where(target, np.inf, .502)
         shell = np.full_like(skin, .5)
-        result = fit_depth(skin, shell, target)
+        result = fit_depth((skin, shell, target))
         self.assertEqual(result['after'], 1.)
         self.assertEqual(result['recession_mm'], 2.)
-        self.assertEqual(fit_depth(skin, shell, target & False)['recession_mm'], 0.)
+        self.assertEqual(fit_depth((skin, shell, target & False))['recession_mm'], 0.)
+        self.assertEqual(fit_depth()['recession_mm'], 0.)
+
+    def test_both_eyes_share_one_depth_that_must_pay(self):
+        from .agentic.portrait_detail import fit_depth
+        rows = np.indices((40, 40))[0]; shell = np.full((40, 40), .5)
+        eye = lambda shown, wanted: (np.where(rows < wanted, np.inf, np.where(rows < shown, .502, .4)), shell, rows < wanted)
+        self.assertEqual(fit_depth(eye(30, 20), eye(30, 20))['recession_mm'], 2.)
+        self.assertEqual(fit_depth(eye(21, 20), eye(21, 20))['recession_mm'], 0.)      # a sliver less is not worth deeper eyes
+        self.assertEqual(fit_depth(eye(20, 20), eye(22, 20))['recession_mm'], 0.)      # one eye alone does not push both
 
     def test_strict_mask(self):
         from pathlib import Path

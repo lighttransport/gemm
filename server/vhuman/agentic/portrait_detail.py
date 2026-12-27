@@ -243,15 +243,19 @@ def scene_assets(root, out):
     return scene['optical_eyes']['fitting']
 
 
-def fit_depth(skin_z, shell_z, target):
-    """Approximate small axial translations by shifting camera-space depth."""
+def fit_depth(*eyes, least=.05, cost=.01):
+    """How far the eyeballs move back so that the opening between the lids matches the photo. eyes: (skin_z, shell_z, target) each.
+
+    One depth for both eyes: hair over one eye or a wink would push that eye alone. Each mm costs `cost` of overlap, and below `least` of gain the
+    eyes stay where the head model has them: deeper eyes lie in the shadow of the brow, and the lids are fitted to the photo themselves."""
+    eyes = [e for e in eyes if e[2].sum() >= 25]
     def score(mm):
-        visible = np.isfinite(shell_z) & (shell_z + mm*.001 < skin_z)
-        return float((visible & target).sum()/max(1, (visible | target).sum()))
+        shown = [(np.isfinite(shell) & (shell + mm*.001 < skin), target) for skin, shell, target in eyes]
+        return float(np.mean([(v & t).sum()/max(1, (v | t).sum()) for v, t in shown])) if shown else 0.
 
     baseline = score(0)
-    best = max(np.arange(0, 4.01, .25), key=lambda d: score(d)-.005*d)
-    if score(best) < baseline + .02 or target.sum() < 25:
+    best = max(np.arange(0, 4.01, .25), key=lambda d: score(d)-cost*d) if eyes else 0.
+    if score(best) < baseline + least:
         best = 0.
     return dict(before=baseline, after=score(best), recession_mm=float(best))
 
@@ -263,6 +267,7 @@ def eye_depth(root, out):
     eyes_report = json.loads((root/'eyes/report.json').read_text())
     results = {}
     overrides = {}
+    found = {}
     with np.load(root/'scene/scene_assets.npz') as data:
         for side in ep.SIDES:
             row = eyes_report[side]
@@ -283,11 +288,14 @@ def eye_depth(root, out):
             yy, xx = np.indices((size, size))
             target = ((xx >= xs[0]) & (xx <= xs[-1]) &
                       (yy >= np.interp(xx, xs, top)) & (yy <= np.interp(xx, xs, bottom)))
-            fit = fit_depth(skin_z, shell_z, target)
             direction = local.rays(np.array([[xs.mean(), (top+bottom).mean()*.5]]))[0]
-            offsets = direction*fit['recession_mm']*.001
-            overrides[f'eye_offset_{side}_m'] = offsets.tolist()
-            results[side] = fit
-            mask = np.stack([target, shell_z < skin_z, shell_z+fit['recession_mm']*.001 < skin_z], -1)
-            Image.fromarray(mask.astype(np.uint8)*255).save(out/f'{side}.png')
+            found[side] = skin_z, shell_z, target, direction
+    fit = fit_depth(*(v[:3] for v in found.values())); mm = fit['recession_mm']
+    for side, (skin_z, shell_z, target, direction) in found.items():
+        overrides[f'eye_offset_{side}_m'] = (direction*mm*.001).tolist()
+        results[side] = dict(fit)
+        mask = np.stack([target, shell_z < skin_z, shell_z+mm*.001 < skin_z], -1)
+        Image.fromarray(mask.astype(np.uint8)*255).save(out/f'{side}.png')
+    if len(found) == 1:                                                    # the eye whose opening was not measured moves with the other
+        overrides = {f'eye_offset_{side}_m': next(iter(overrides.values())) for side in ep.SIDES}
     return dict(eyes=results, material_overrides=overrides, metric='approximate aperture IoU')
