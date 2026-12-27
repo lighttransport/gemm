@@ -1,0 +1,72 @@
+"""Scalp strands on a made-up spherical head; nothing comes from a MetaHuman asset."""
+import unittest
+
+import numpy as np
+
+from server.vhuman.hair import scalp, strands
+
+R = .09
+
+
+def sphere(radius=R, rows=60, columns=80):
+    el = np.linspace(-np.pi/2, np.pi/2, rows); az = np.linspace(-np.pi, np.pi, columns, endpoint=False)
+    e, a = np.meshgrid(el, az, indexing='ij')
+    v = radius*np.stack([np.cos(e)*np.sin(a), np.sin(e), np.cos(e)*np.cos(a)], -1).reshape(-1, 3)
+    i = (np.arange(rows-1)[:, None]*columns+np.arange(columns)).ravel(); j = (np.arange(rows-1)[:, None]*columns+(np.arange(columns)+1) % columns).ravel()
+    t = np.concatenate([np.stack([i, j, j+columns], 1), np.stack([i, j+columns, i+columns], 1)])
+    area = np.linalg.norm(np.cross(v[t[:, 1]]-v[t[:, 0]], v[t[:, 2]]-v[t[:, 0]]), axis=1)
+    return v, t[area > 1e-12]
+
+
+def cap(thick=.02):
+    """Outer surface of a hair cap over the upper part of the sphere."""
+    v, t = sphere(R+thick); p = scalp.surface_samples(v, t, 60000)[0]
+    return p[(p[:, 1] > -.02) & ~((p[:, 2] > .05) & (p[:, 1] < .05))]
+
+
+class Frame:
+    centre = np.zeros(3); ears = np.zeros(3); level = np.eye(3)
+
+
+class ScalpTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.v, cls.t = sphere()
+        cls.made, cls.report = scalp.from_shape(cls.v, cls.t, Frame(), cap(), length=.05, count=300)
+
+    def test_strands_stay_outside_the_skin_and_inside_the_shape(self):
+        radius = np.linalg.norm(self.made, axis=-1)
+        self.assertGreater(radius.min(), R-.003)
+        self.assertLess(radius[:, 1:].max(), R+.035)
+
+    def test_length_limits_the_strands(self):
+        length = strands.lengths(self.made)
+        self.assertLessEqual(length.max(), .05+1e-6)
+        self.assertGreater(np.median(length), .025)
+        self.assertEqual(self.made.shape, (300, scalp.POINTS, 3))
+        self.assertFalse(self.report['length_estimated'])
+
+    def test_hidden_back_of_the_head_gets_hair(self):
+        self.assertGreater((self.made[:, 0, 2] < -.04).sum(), 30)
+
+    def test_strands_bind_to_the_head_and_follow_it(self):
+        bound = strands.bind(self.made, self.v, self.t, kind='scalp')
+        np.testing.assert_allclose(strands.pose(bound, self.v+[.1, 0, 0]), self.made+[.1, 0, 0], atol=1e-6)
+
+    def test_length_model_recovers_a_known_law(self):
+        rng = np.random.default_rng(0)
+        rows = [dict(h50=a, h90=b, drop=c, length=2*a**.2*b**.3*c**.5) for a, b, c in rng.uniform(.01, .2, (12, 3))]
+        model = scalp.fit_length(rows)
+        self.assertAlmostEqual(scalp.estimate_length(rows[0], model), float(np.clip(rows[0]['length'], *scalp.LENGTH_RANGE)), places=6)
+        with self.assertRaises(ValueError):
+            scalp.estimate_length(rows[0], dict(model, features=['h50']))
+        with self.assertRaises(ValueError):
+            scalp.fit_length(rows[:3])
+
+    def test_a_length_or_a_model_is_needed(self):
+        with self.assertRaises(ValueError):
+            scalp.from_shape(self.v, self.t, Frame(), cap(), count=10)
+
+
+if __name__ == '__main__':
+    unittest.main()

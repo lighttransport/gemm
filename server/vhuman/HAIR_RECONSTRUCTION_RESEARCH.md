@@ -564,3 +564,15 @@ Four synthetic portraits (own style left out of the length fit), means:
   and 0.51 with the photo direction. The neck trails are gone.
 - **Verdict:** use the estimated length. Leave the photo direction off: it does not reduce the error and lowers overlap,
   although the fringe of one bob looks more like the true one. Taking the sign from the rule cannot recover swept-up hair.
+
+#### Scalp module (2026-12-27)
+
+The method is now `server/vhuman/hair/scalp.py` (tests: `test_hair_scalp.py`, made-up head only). It uses the estimated
+length and the rule for direction, and returns strands bound to the GNM skin.
+
+- `python -m server.vhuman.hair.scalp fit` writes the length model next to the other local MetaHuman-derived files
+  (`binding_v1/hair_length.json`, not in the repository).
+- `python -m server.vhuman.hair.scalp grow CANDIDATE MESH.glb CUTOUT.png -o strands.npz`; the mesh (Pixal3D) and the
+  cut-out (BiRefNet) are made beforehand. It is not part of the pipeline or the offline render.
+- Check against the scratch run: Hadfield 5.6 cm and mask overlap 0.58 in both; on the four synthetic portraits every
+  view's overlap agrees within 0.01.

@@ -1,0 +1,309 @@
+"""Scalp strands from one portrait: grown from the fitted head's skin inside the hair shape of a mesh of the same photo.
+
+Inputs come from elsewhere: the pipeline's fitted GNM head and camera, its learnt hair layer, a cut-out of the person and
+Pixal3D's mesh of that cut-out. Steps: place the mesh by the depth of the bare face; decide which of its surface is hair;
+fill that shape inwards towards the skin; estimate the hair length from it; grow strands away from the crown and down.
+
+Loose hair only. Updos, ponytails, braids and curls are not modelled, and the direction is a rule, not read from the photo.
+
+    python -m server.vhuman.hair.scalp fit                      # length model from the installed MetaHuman grooms (local)
+    python -m server.vhuman.hair.scalp grow CANDIDATE MESH.glb CUTOUT.png -o strands.npz
+"""
+import argparse
+import io
+import json
+from pathlib import Path
+
+import numpy as np
+from scipy import ndimage as nd
+from scipy.spatial import cKDTree
+
+from ..body import hair_shell as hs
+from ..metahuman.register import OUT_DIR, load_gnm
+from ..reconstruction.reference import Camera
+from . import strands
+
+V = .003                # voxel size, metres
+STEP = .004             # growth step
+THICK = .04             # how far the hair shape is filled inwards from its surface
+POINTS = 24             # per strand
+LENGTH_RANGE = (.01, .40)
+FEATURES = ('h50', 'h90', 'drop')
+# Fitted on MetaHuman grooms, so it stays with the other local model files and out of the repository.
+LENGTH_MODEL = OUT_DIR/'hair_length.json'
+
+unit = lambda a: a/np.maximum(np.linalg.norm(a, axis=-1, keepdims=True), 1e-9)
+
+
+def surface_samples(vertices, triangles, many=300000):
+    """(points, normals) spread evenly over a mesh."""
+    t = vertices[triangles]; n = np.cross(t[:, 1]-t[:, 0], t[:, 2]-t[:, 0]); area = np.linalg.norm(n, axis=1); n = unit(n)
+    rng = np.random.default_rng(1); i = rng.choice(len(triangles), many, p=area/area.sum()); b = rng.random((many, 2)); f = b.sum(1) > 1; b[f] = 1-b[f]
+    return (t[i]*np.c_[1-b.sum(1), b][..., None]).sum(1), n[i]
+
+
+class Head:
+    """Voxels around a head: distance to the skin, which are inside it, and the nearest skin normal."""
+
+    def __init__(self, vertices, triangles, low, high):
+        self.low, self.shape = low, np.ceil((high-low)/V).astype(int)+1
+        self.q, self.n = surface_samples(vertices, triangles); tree = cKDTree(self.q)
+        centres = self.centres(); d, i = tree.query(centres, workers=2); inside = ((centres-self.q[i])*self.n[i]).sum(1) < 0
+        self.out = d.reshape(self.shape); self.inside = (inside & (d < .05)).reshape(self.shape); self.normal = self.n[i].reshape(*self.shape, 3)
+
+    def centres(self):
+        return self.low+np.indices(self.shape).reshape(3, -1).T*V
+
+    def at(self, p):
+        return tuple(np.clip(np.rint((p-self.low)/V).astype(int), 0, self.shape-1).T)
+
+
+def _radial(p, centre):
+    """Direction bin and distance: rays from the skull centre above it, level rays from the upright axis below it."""
+    u = p-centre; below = u[..., 1] < 0; y = u[..., 1].copy(); u = u.copy(); u[..., 1] = np.where(below, 0, u[..., 1])
+    r = np.linalg.norm(u, axis=-1)
+    azimuth = np.arctan2(u[..., 0], u[..., 2]); elevation = np.where(below, y/.1, np.arcsin(np.clip(u[..., 1]/np.maximum(r, 1e-9), -1, 1)))
+    a = ((azimuth+np.pi)/(2*np.pi)*100).astype(int) % 100; e = np.clip(((elevation+3.)/.06).astype(int), 0, 79)
+    return a, e, r
+
+
+def filled(head, surface, centre):
+    """The voxels of the hair: from the outer surface points inwards, without the head itself."""
+    a, e, r = _radial(surface, centre); order = np.argsort(r); outer = np.zeros((80, 100)); outer[e[order], a[order]] = r[order]
+    count = np.zeros((80, 100)); np.add.at(count, (e, a), 1)
+    # Towards the crown the direction bins get narrow and nearly empty: pool them around the axis.
+    for row in range(80):
+        elevation = (row+.5)*.06-3.
+        k = int(min(99, round(1/max(np.cos(min(max(elevation, 0), np.pi/2)), .01))))
+        if k > 1:
+            outer[row] = nd.maximum_filter1d(outer[row], k, mode='wrap'); count[row] = nd.uniform_filter1d(count[row], k, mode='wrap')*k
+    outer[count < 4] = 0
+    closed = nd.grey_closing(np.pad(outer, 2, mode='wrap'), size=(3, 3))[2:-2, 2:-2]
+    a, e, r = _radial(head.centres(), centre); o = closed[e, a]
+    # A mesh's surface can lie a few mm inside the skull: where it shows hair, keep a thin layer over the skin.
+    layer = (head.out.reshape(-1) <= .008) & (r <= o+.015)
+    volume = (((r <= o+V) | layer) & (r >= o-THICK) & (o > 0)).reshape(head.shape)
+    return volume & ~head.inside
+
+
+def grow(head, volume, roots, normals, crown, length, rng):
+    """(S, POINTS, 3): all strands step together, away from the crown and down, each keeping its own depth in the hair shape.
+
+    A strand ends at `length` metres or where it leaves the shape."""
+    far = nd.distance_transform_edt(volume | head.inside)*V          # to the outer boundary
+    pull = np.stack(np.gradient(nd.gaussian_filter(volume.astype(float), 1.5), V), -1)
+    depth = rng.uniform(.05, 1., len(roots)); p = roots.copy(); d = normals.copy(); alive = np.ones(len(p), bool); out = [p.copy()]
+    for k in range(int(.45/STEP)):
+        at = head.at(p); n = head.normal[at]
+        away = p-crown; flow = unit(away-n*(away*n).sum(1, keepdims=True))+np.array([0, -1.2, 0])
+        flow = unit(flow-n*np.minimum((flow*n).sum(1, keepdims=True), 0)*(head.out[at] < .012)[:, None])
+        near = head.out[at]; relative = near/np.maximum(near+far[at], V)
+        steer = n*(np.clip(depth-relative, -1, 1)*1.2)[:, None]
+        d = unit(.45*d+.55*unit(flow+steer)); q = p+d*STEP
+        at = head.at(q); lost = ~volume[at]
+        q[lost] += unit(pull[at][lost])*STEP*.8
+        at = head.at(q); low = head.inside[at] | (head.out[at] < .0015)
+        q[low] += head.normal[at][low]*np.maximum(.0015-np.where(head.inside[at], -head.out[at], head.out[at])[low], 0)[:, None]
+        step = q-p; q = p+unit(step)*STEP; d = unit(step)
+        alive &= volume[head.at(q)] | (head.out[head.at(q)] < .006)
+        alive &= (k+1)*STEP <= length
+        p = np.where(alive[:, None], q, p); out.append(p.copy())
+        if not alive.any():
+            break
+    path = np.stack(out, 1); count = path.shape[1]
+    return strands.resample(path.reshape(-1, 3), np.arange(len(path))*count, np.full(len(path), count), POINTS)
+
+
+def features(head, surface):
+    """What the outer shape says about length: its height above the skin and how far below the top of the head it hangs."""
+    h = head.out[head.at(surface)]
+    return dict(h50=float(np.percentile(h, 50)), h90=float(np.percentile(h, 90)),
+                drop=float(max(0, head.q[:, 1].max()-np.percentile(surface[:, 1], 2))))
+
+
+def _row(f):
+    return [1.]+[float(np.log(max(f[k], .002))) for k in FEATURES]
+
+
+def fit_length(rows):
+    """Coefficients of log length on the log features; rows: dicts with the features and `length` in metres."""
+    if len(rows) <= len(FEATURES):
+        raise ValueError('too few styles to fit the length')
+    c = np.linalg.lstsq(np.array([_row(r) for r in rows]), np.log([r['length'] for r in rows]), rcond=None)[0]
+    return dict(features=list(FEATURES), coefficients=c.tolist(), styles=len(rows))
+
+
+def estimate_length(f, model):
+    if model['features'] != list(FEATURES):
+        raise ValueError('the length model was fitted on other features; run `fit` again')
+    return float(np.clip(np.exp(np.dot(model['coefficients'], _row(f))), *LENGTH_RANGE))
+
+
+def hair_points(placed, faces, points, colours, camera, hair_mask, person_mask):
+    """Which surface points of the mesh are hair: seen ones take the photo's mask, hidden ones follow colour and neighbours."""
+    size = np.array(hair_mask.shape[::-1])
+    xy, z = camera.project(points); ij = np.clip(np.rint(xy).astype(int), 0, size-1)
+    mxy, mz = camera.project(placed); front = hs.depth_layers(np.column_stack([mxy, mz]), faces, hair_mask.shape)[0]
+    seen = z < np.nan_to_num(front, nan=np.inf)[ij[:, 1], ij[:, 0]]+.006
+    label = hair_mask[ij[:, 1], ij[:, 0]]; use = seen & person_mask[ij[:, 1], ij[:, 0]]
+    if not (use & label).any():
+        raise ValueError('the photo shows no hair on the mesh')
+    import cv2
+    lab = cv2.cvtColor(colours[None].astype(np.uint8), cv2.COLOR_RGB2LAB)[0].astype(float)
+    feat = np.c_[lab*[.6, 1., 1.], points*80.]            # colour, and a little position
+    train = np.flatnonzero(use); train = np.random.default_rng(4).choice(train, min(len(train), 60000), replace=False)
+    _, nn = cKDTree(feat[train]).query(feat, k=15, workers=4)
+    hair = label[train][nn].mean(1) > .5; hair[use] = label[use]
+    # Hidden hair does not hang lower than the hair in the photo (true for loose hair seen from the front).
+    return hair & (use | (points[:, 1] > np.percentile(points[use & label, 1], 1)-.02))
+
+
+def head_frame(vertices):
+    """Ears-and-eyes axes of a head in GNM vertex order."""
+    g = load_gnm()['groups']; finite = np.isfinite(vertices).all(1); ear = g['ears'] & finite; middle = np.median(vertices[ear, 0])
+    near = (g['left_orbital_region'] | g['right_orbital_region']) & finite
+    return hs.Frame.from_landmarks(vertices[ear & (vertices[:, 0] > middle)].mean(0), vertices[ear & (vertices[:, 0] <= middle)].mean(0), vertices[near].mean(0))
+
+
+def _visible(vertices, triangles, camera, points, shape):
+    xy, z = camera.project(vertices); head = np.column_stack([xy, z]); head[~np.isfinite(head)] = 0
+    front = hs.depth_layers(head, triangles, shape)[0]
+    at, depth = camera.project(points); ij = np.clip(np.rint(at).astype(int), 0, np.array(shape[::-1])-1)
+    return depth < np.nan_to_num(front, nan=np.inf)[ij[:, 1], ij[:, 0]]+.002
+
+
+def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, count=6000):
+    """Strands inside the shape whose outer hair surface points are `surface`. Give `length` in metres or a length `model`.
+
+    vertices: (N, 3), NaN where not skin. Returns (strands (count, POINTS, 3), report)."""
+    if length is None and model is None:
+        raise ValueError('give a hair length or a length model')
+    skin = vertices[np.unique(triangles)]; centre = skin.mean(0)
+    low = np.minimum(surface.min(0), centre-.14)-.02; high = np.maximum(surface.max(0), centre+.14)+.02
+    head = Head(vertices, triangles, low, high)
+    surface = surface[head.out[head.at(surface)] < .08]                  # stray surface far from the head
+    volume = filled(head, surface, frame.centre)
+    estimated = length is None
+    if estimated:
+        length = estimate_length(features(head, surface[::max(1, len(surface)//40000)]), model)
+    crown = np.array([centre[0], head.q[:, 1].max(), centre[2]-.03])
+    prior = hs.usual_hair((head.q-frame.ears)@frame.level.T) > .5
+    under = np.flatnonzero(prior & volume[head.at(head.q+head.n*.006)])
+    if not len(under):
+        raise ValueError('no scalp lies under the hair shape')
+    pick = np.random.default_rng(3).choice(under, count)
+    made = grow(head, volume, head.q[pick], head.n[pick], crown, length, np.random.default_rng(5))
+    return made, dict(length_m=round(float(length), 4), length_estimated=estimated, strands=count)
+
+
+def mesh_points(glb, placed, faces, many=600000):
+    """Surface samples of the placed mesh and their base colour from its GLB."""
+    from PIL import Image
+    from ..body.garments import _source_parts
+    parts = list(_source_parts(Path(glb))); offsets = np.cumsum([0]+[len(p[0]) for p in parts])
+    ends = np.cumsum([0]+[len(p[3]) for p in parts]); rng = np.random.default_rng(2)
+    areas = [np.linalg.norm(np.cross(t[:, 1]-t[:, 0], t[:, 2]-t[:, 0]), axis=1) for t in (placed[faces[a:b]] for a, b in zip(ends, ends[1:]))]
+    total = sum(a.sum() for a in areas); points, colours = [], []
+    for (_, _, uv, f, material, images), offset, area in zip(parts, offsets, areas):
+        texture = np.asarray(Image.open(io.BytesIO(images[material['pbrMetallicRoughness']['baseColorTexture']['index']])).convert('RGB'))
+        n = int(many*area.sum()/total); i = rng.choice(len(f), n, p=area/area.sum()); b = rng.random((n, 2)); flip = b.sum(1) > 1; b[flip] = 1-b[flip]
+        w = np.c_[1-b.sum(1), b][..., None]; points.append((placed[f[i]+offset]*w).sum(1)); t = (uv[f[i]]*w).sum(1)
+        x = np.clip((t[:, 0] % 1*texture.shape[1]).astype(int), 0, texture.shape[1]-1); y = np.clip((t[:, 1] % 1*texture.shape[0]).astype(int), 0, texture.shape[0]-1)
+        colours.append(texture[y, x])
+    return np.concatenate(points), np.concatenate(colours)
+
+
+def from_photo(vertices, triangles, camera, glb, cutout, hair_mask, face_mask, **kw):
+    """Scalp strands bound to the head (`strands.Strands`) and a report.
+
+    cutout: (H, W, 4) uint8 photo with the person in alpha; hair_mask, face_mask: (H, W) bool of the same photo."""
+    from ..body.garment_fit import in_picture
+    from ..body.garments import _source_parts
+    parts = list(_source_parts(Path(glb))); start = np.cumsum([0]+[len(p[0]) for p in parts])
+    own = in_picture(np.concatenate([p[0] for p in parts]), cutout); faces = np.concatenate([p[3]+o for p, o in zip(parts, start)])
+    xy, z = camera.project(vertices); head = np.column_stack([xy, z]); head[~np.isfinite(head)] = 0
+    face = face_mask & np.isfinite(hs.depth_layers(head, triangles, hair_mask.shape)[0])
+    rows = np.flatnonzero(face.any(1))
+    if not len(rows):
+        raise ValueError('no bare face to place the mesh on')
+    face[int(rows[0]+.6*(rows[-1]-rows[0])):] = False                    # the upper face moves least
+
+    def unproject(at, depth):
+        q = np.column_stack([(at[:, 0]-camera.cx)/camera.focal*depth, -(at[:, 1]-camera.cy)/camera.focal*depth, -depth])
+        return q@camera.rotation+camera.origin
+    unproject.focal = camera.focal
+    placed, fit = hs.place(own, faces, head, triangles, face, unproject)
+    points, colours = mesh_points(glb, placed, faces)
+    hair = hair_points(placed, faces, points, colours, camera, hair_mask, cutout[..., 3] > 127)
+    made, report = from_shape(vertices, triangles, head_frame(vertices), points[hair], **kw)
+    bound = strands.bind(made, np.nan_to_num(vertices), triangles, kind='scalp',
+                         observed=_visible(vertices, triangles, camera, made[:, 0], hair_mask.shape))
+    return bound, dict(report, face_depth_error_m=fit['face_depth_error_m'], hair_share_of_mesh=round(float(hair.mean()), 3))
+
+
+def load_candidate(folder):
+    """(vertices with NaN off the skin, skin triangles, camera, hair mask, face mask) of a reconstruction's candidate folder."""
+    from PIL import Image
+    folder = Path(folder); z = np.load(folder/'geometry.npz'); v = z['full_captured'][0].astype(float)
+    names = [str(x) for x in z['component_names']]; triangles = z['full_triangles'][z['full_component_ids'] == names.index('skin')]
+    used = np.zeros(len(v), bool); used[triangles] = True; v = np.where(used[:, None], v, np.nan)
+    cam = json.loads((folder/'manifest.json').read_text())['geometry']['fitted_cameras'][0]
+    camera = Camera(cam['focal'], cam['cx'], cam['cy'], np.array(cam['origin']), np.array(cam['rotation']))
+    layer = np.asarray(Image.open(folder/'learned_hair_0.png').convert('RGB'))/255.
+    silhouette = np.asarray(Image.open(folder/'parsing_0_silhouette.png').convert('L'))/255.
+    # The layer's green is scalp hair and its red facial hair.
+    return v, triangles, camera, layer[..., 1] > .5, (silhouette > .9) & (layer[..., 0] < .1) & (layer[..., 1] < .1)
+
+
+def groom_row(style, most=6000):
+    """Length-model row of one installed MetaHuman style: the features of the shape its strands fill."""
+    from . import groom_asset, transfer
+    g = groom_asset.load(style); rows = np.flatnonzero(~g.guide & (g.count > 1))
+    if len(rows) > most:
+        rows = np.sort(np.random.default_rng(0).choice(rows, most, replace=False))
+    g = g.subset(rows); v, triangles = transfer.gnm_on(g.head); p = strands.resample(g.points, g.start, g.count, 48)
+    triangles = triangles[np.isfinite(v[triangles]).all((1, 2))]; centre = v[np.unique(triangles)].mean(0)
+    low = np.minimum(p.reshape(-1, 3).min(0), centre-.14)-.02; high = np.maximum(p.reshape(-1, 3).max(0), centre+.14)+.02
+    head = Head(v, triangles, low, high)
+    fine = strands.resample(p.reshape(-1, 3), np.arange(len(p))*48, np.full(len(p), 48), 96)
+    volume = np.zeros(head.shape, bool); volume[head.at(fine.reshape(-1, 3))] = True
+    volume = nd.binary_closing(np.pad(volume, 4), iterations=3)[4:-4, 4:-4, 4:-4]
+    volume = nd.binary_fill_holes(volume | head.inside) & ~head.inside
+    edge = volume & ~nd.binary_erosion(volume) & (head.out > .001)
+    return dict(features(head, head.low+np.argwhere(edge)*V), length=float(np.median(strands.lengths(p))))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='command', required=True)
+    fit = sub.add_parser('fit'); fit.add_argument('-o', '--out', type=Path, default=LENGTH_MODEL)
+    run = sub.add_parser('grow'); run.add_argument('candidate', type=Path); run.add_argument('mesh', type=Path); run.add_argument('cutout', type=Path)
+    run.add_argument('-o', '--out', type=Path, required=True); run.add_argument('--length', type=float, help='metres; otherwise estimated')
+    run.add_argument('--model', type=Path, default=LENGTH_MODEL)
+    args = ap.parse_args(argv)
+    if args.command == 'fit':
+        from . import groom_asset
+        rows = []
+        for style in groom_asset.styles('Hair'):
+            try:
+                rows.append(groom_row(style))
+            except Exception as error:     # some installed styles cannot be read
+                print(f'skipped {style}: {type(error).__name__}: {error}', flush=True)
+                continue
+            print(style, flush=True)
+        args.out.write_text(json.dumps(fit_length(rows), indent=1))
+        print(f'{args.out}: {len(rows)} styles')
+        return
+    from PIL import Image
+    v, triangles, camera, hair_mask, face_mask = load_candidate(args.candidate)
+    cutout = np.asarray(Image.open(args.cutout).convert('RGBA'))
+    if args.length is None and not args.model.is_file():
+        raise SystemExit(f'{args.model} is missing: run `python -m server.vhuman.hair.scalp fit`, or give --length')
+    model = None if args.length else json.loads(args.model.read_text())
+    bound, report = from_photo(v, triangles, camera, args.mesh, cutout, hair_mask, face_mask, model=model, length=args.length)
+    bound.save(args.out)
+    print(json.dumps(report))
+
+
+if __name__ == '__main__':
+    main()
