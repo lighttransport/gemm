@@ -860,6 +860,12 @@ def add_face_hair(data,objects):
         mat,principled=material('face_'+name,tuple(float(c) for c in data[name+'_colour']),.55)
         obj=curve_object(name,data[name+'_points'],mat,.00004)
         obj.data.attributes['radius'].data.foreach_set('value',(data[name+'_width']/2).astype(np.float32).ravel())
+        if name+'_colours' in data.files:                   # one colour per strand, and less sheen over the whole head
+            values=np.c_[data[name+'_colours'],np.ones(len(data[name+'_colours']))].astype(np.float32)
+            obj.data.attributes.new('strand_colour','FLOAT_COLOR','CURVE').data.foreach_set('color',values.ravel())
+            source=mat.node_tree.nodes.new('ShaderNodeAttribute');source.attribute_name='strand_colour'
+            mat.node_tree.links.new(source.outputs['Color'],principled.inputs['Base Color'])
+            principled.inputs['Specular IOR Level'].default_value=.2
         objects[name]=obj
 
 

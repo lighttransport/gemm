@@ -86,6 +86,7 @@ def filled(head, surface, centre):
     return volume & ~head.inside
 
 
+TOP_REACH = .022                # how far above the skin the top of combed hair may reach (m); chosen by eye
 PART_AT = .03                   # the parting: metres from the middle of the head to the parted side
 PARTS = dict(left=1., right=-1.)    # the person's own left and right; the head faces +z, so their left is +x
 
@@ -115,8 +116,10 @@ def grow(head, volume, roots, normals, crown, length, rng, *, part=None):
     # an uneven parting: strands of both sides cross the line and cover it
     ragged = np.random.default_rng(6).normal(0, .003, len(roots)) if part else 0.
     depth = rng.uniform(.05, .6 if part else 1., len(roots)); p = roots.copy()
+    lift = on_top(normals) if part else 0.                       # combed hair stands higher on top
+    depth = depth+.4*lift
     # combed hair leaves the skin lying nearly flat; hanging hair leaves it along the normal
-    d = unit(.25*normals+.75*combed(roots, normals, PARTS[part], middle, ragged)) if part else normals.copy(); alive = np.ones(len(p), bool); out = [p.copy()]
+    d = unit((.25+.25*np.reshape(lift, (-1, 1)))*normals+.75*combed(roots, normals, PARTS[part], middle, ragged)) if part else normals.copy(); alive = np.ones(len(p), bool); out = [p.copy()]
     for k in range(int(.45/STEP)):
         at = head.at(p); n = head.normal[at]
         away = p-crown; flow = combed(p, n, PARTS[part], middle, ragged) if part else unit(away-n*(away*n).sum(1, keepdims=True))+np.array([0, -1.2, 0])
@@ -240,6 +243,9 @@ def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, 
         g = load_gnm()['groups']['ears']; ears = vertices[g & np.isfinite(vertices).all(1)]
         seen = mirrored((head.q-frame.ears)@frame.level.T, *photo(head.q, head.n))
         volume, allowed = root_area(head, volume, prior, *seen, ears)
+        if part:    # the mesh can end below the photo's hair outline: over the top, the shape may reach up to it
+            above = np.flatnonzero((head.out.reshape(-1) <= TOP_REACH) & ~head.inside.reshape(-1) & (head.normal.reshape(-1, 3)[:, 1] > .6))
+            volume.reshape(-1)[above[photo(head.centres()[above], head.normal.reshape(-1, 3)[above])[1]]] = True
     under = np.flatnonzero(allowed)
     if not len(under):
         raise ValueError('no scalp lies under the hair shape')

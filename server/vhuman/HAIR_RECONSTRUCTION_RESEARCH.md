@@ -621,3 +621,15 @@ combed hair, side-facing skin by the ears gets 2.5 times the roots, and the pain
 three quarters strength (both chosen by eye). Hadfield, by eye: both sideburns are fuller and the bright parting line
 is mostly gone. A short pale notch remains at the front of the parting; the top is flat, the nape blunt and the colour
 pale. Mirroring and uneven parting alone had changed the parting very little. One person only.
+
+## Flat top and colour (2026-12-28)
+
+For combed hair the shape over the top may reach up to the photo's hair outline (at most 22 mm above the skin) and top
+strands leave the skin more steeply and ride higher. Hadfield: the gap between the photo's outline and the strands over
+the top went from 7 to 15 mm to within 4 mm. This is fitted to the same photo, so it is not accuracy.
+
+Measured against skin, the old render's top hair was not lighter than the photo's; it read as pale because every hair
+had one colour under a sheen. Each strand now takes the photo's colour near it, with less sheen and a small random
+brightness change (guessed). Sampling up to the outline gave white patches from the suit behind, so it keeps off the
+edge and to the middle brightness (15th to 65th percentile). By eye: brown with some grey. The photo's light is still
+in the colour, hidden strands copy seen ones, and one person only was rendered. Parting notch and blunt nape remain.

@@ -139,6 +139,31 @@ def undercoat(skin_points, roots, near=.002, far=.006):
     return t*t*(3-2*t)
 
 
+def _scalp_colours(candidate, s, full):
+    """(S, 3) linear colour per scalp strand: the photo's hair colour near the strand, hidden strands taking that of the nearest
+    seen one (mirrored side to side), each a little lighter or darker than its neighbours (guessed)."""
+    from ..reconstruction.reference import Camera, srgb_to_linear
+    read = lambda f: np.asarray(Image.open(candidate/f).convert('RGB'), np.float32)/255
+    hair = read('learned_hair_0.png')[..., 1] > .5; photo = srgb_to_linear(read('view_0.png'))
+    camera = Camera.from_dict(json.loads((candidate/'manifest.json').read_text())['geometry']['fitted_cameras'][0])
+    import cv2
+    inner = cv2.erode(np.uint8(hair), np.ones((5, 5), np.uint8), iterations=max(1, hair.shape[1]//512)) > 0
+    if inner.sum() < 100:
+        inner = hair
+    y, x = np.nonzero(inner); points = strands.pose(s, full); middle = points[:, points.shape[1]//2]
+    d, near = cKDTree(np.c_[x, y]).query(camera.project(middle)[0], k=40)
+    # pixels at the outline take in the background, and highlights are light, not hair: keep to the middle brightness
+    low, high = np.percentile(photo[y, x].mean(1), [15, 65])
+    colour = np.median(photo[y, x][near], axis=1); grey = np.maximum(colour.mean(1, keepdims=True), 1e-6); colour = colour*np.clip(grey, low, high)/grey
+    seen = s.observed & (d[:, 0] < 4)
+    if not seen.any():
+        return np.tile(np.median(photo[hair], axis=0), (len(s), 1))
+    mid = np.median(full[np.isfinite(full).all(1), 0]); folded = lambda p: np.c_[np.abs(p[:, 0]-mid), p[:, 1:]]
+    roots = points[:, 0]; _, i = cKDTree(folded(roots[seen])).query(folded(roots[~seen]))
+    colour[~seen] = colour[seen][i]
+    return colour*np.exp(np.random.default_rng(12).normal(0, .15, len(s)))[:, None]
+
+
 def build(candidate, out, *, motion=None, frame=1, scalp=None):
     """Writes the files above into `out` (a prepared scene) and returns what was made. motion: a native GNM motion directory; the hair is
     then made for its `frame`, in the scene's rest space, so the scene's own rigid head motion places it.
@@ -177,7 +202,8 @@ def build(candidate, out, *, motion=None, frame=1, scalp=None):
         s = strands.load(scalp)
         if s.kind != 'scalp':
             raise ValueError(f'{scalp} holds {s.kind} strands, not scalp strands')
-        s = thicken(s); arrays.update(_arrays('scalp', strands.pose(s, head), s)); arrays['scalp_colour'] = np.float32(_scalp_colour(candidate))
+        colours = _scalp_colours(candidate, s, full); s = thicken(s); arrays['scalp_colours'] = np.repeat(colours, CHILDREN, 0).astype(np.float32)
+        arrays.update(_arrays('scalp', strands.pose(s, head), s)); arrays['scalp_colour'] = np.float32(_scalp_colour(candidate))
         on_scalp = len(s)
         with np.load(out/'scene_assets.npz', allow_pickle=False) as scene:
             arrays['scalp_under'] = undercoat(scene['skin_positions'].reshape(-1, 3), arrays['scalp_points'][:, 0]).astype(np.float32)
