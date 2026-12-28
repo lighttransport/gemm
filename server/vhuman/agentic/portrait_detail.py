@@ -1,6 +1,7 @@
 """CPU detail passes for GNM portraits. Distinguish fitted observations from priors."""
 from dataclasses import replace
 import json
+import os
 
 import numpy as np
 from PIL import Image
@@ -113,10 +114,21 @@ def skin(candidate, out):
     protected = nd.binary_dilation(protected, iterations=max(1, len(score)//1024))
     score[protected] = 0
     height = -score * np.minimum(width*5e-5, 1.5e-4)
+    fold_path = candidate/'skin_fold_height.npy'
+    fold = None
+    if os.environ.get('VHUMAN_FOLD_HEIGHT', '0') == '1' and fold_path.is_file():
+        fold = np.load(fold_path, allow_pickle=False)
+        if fold.shape != height.shape:
+            raise ValueError('fold height resolution mismatch')
+        height = height + fold
     data['height_m'] = height.astype(np.float32)
     data['dynamic_height_m'] = (-data['region_masks'] * score * 5e-5).astype(np.float32)
     np.savez_compressed(path, **data)
     manifest['provenance']['crease_pattern'] = 'directional Hessian ridges, bounded authored depth'
+    if fold is not None:
+        manifest['provenance']['fold_height'] = 'photographed tangent slopes integrated over 8-40 mm; mouth corners and neck only, capped at 1.2 mm'
+    elif os.environ.get('VHUMAN_FOLD_HEIGHT', '0') == '1':
+        manifest['provenance']['fold_height'] = 'not available: no photographed fold height baked for this candidate'
     (out/'skin_detail.json').write_text(json.dumps(manifest, indent=2))
     wrinkle_library.augment(path, protect=~protected)
     Image.fromarray((score*255).astype(np.uint8)).save(out/'ridge_confidence.png')

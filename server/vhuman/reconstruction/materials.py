@@ -1232,6 +1232,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
     guide_gains, guide_cap = [], None   # per-view texel gain of the relight shadow guide (flat_guide), 1 = unguided
     relight_ref = None                  # (delit relight albedo, valid) of the first relit view, for fix_observed_lf
     detail_views = []
+    fold_report = None
     hair_texels = None                  # facial hair of the first view that brings a mask (facial_hair.py)
     near_foreign = np.zeros(len(p), bool); have_foreign = False
     lips = np.zeros(len(p), bool)       # texels where a view shows the lips (pipeline.background_exclusions)
@@ -1387,9 +1388,30 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
                 def fold_texels():
                     folds = detail_normal.fold_vertices()
                     return (folds[triangles[t]]*b).sum(1) > .5 if len(folds) == len(neutral) else None
-                detail_views.append(detail_normal.relief(surface, triangles, triangle_uvs, t, b, yy, xx, res, cam, net_n, conf, keep=lips,
-                                                         folds=fold_texels(),
-                                                         hidden=(agree < .25) | (valid & (abs(depth[dy,dx]-z) >= .002))))
+                xy, w, rrep = detail_normal.relief(surface, triangles, triangle_uvs, t, b, yy, xx, res, cam, net_n, conf, keep=lips,
+                                                   folds=fold_texels(),
+                                                   hidden=(agree < .25) | (valid & (abs(depth[dy,dx]-z) >= .002)))
+                detail_views.append((xy, w, rrep))
+                # Opt-in: integrate broad photographed slopes into a metric fold height for the shader displacement.
+                if _os.environ.get('VHUMAN_FOLD_HEIGHT', '0') == '1' and vi == 0:
+                    from ..rig.gnm_model import GNMModel
+                    model = GNMModel(); ext = model.group('skin_exterior')
+                    if len(vertices) == int(ext.sum()):
+                        vtx = lambda name: np.asarray(model.group(name)[ext], bool)
+                        at = lambda mask: (mask[triangles[t]]*b).sum(1) > .5
+                        protect = detail_normal._on_grid(at(vtx('upper_lip') | vtx('lower_lip') | vtx('nose_region')), yy, xx, res)
+                        _, ok = detail_normal.sample(net_n, pixels)
+                        conf_g = detail_normal._on_grid(np.where(ok & (z > 0), conf, 0.).astype(np.float32), yy, xx, res)
+                        obs_path = _os.path.join(out, 'observations.json')
+                        anchors = {}
+                        if _os.path.isfile(obs_path):
+                            with open(obs_path) as f:
+                                anchors = json.load(f)['views'][0].get('anchors', {})
+                        chin = float(vertices[np.flatnonzero(vtx('chin_region')), 1].min())
+                        fold_h, fold_report = detail_normal.fold_height(xy, conf_g, pixels, p, yy, xx, res, rrep['texel_mm'],
+                                                                       anchors=anchors, chin_y=chin, protect=protect)
+                        if fold_report['status'] == 'applied':
+                            np.save(_os.path.join(out, 'skin_fold_height.npy'), fold_h)
             else:
                 detail_views.append(detail_normal.detail(surface, triangles, triangle_uvs, t, b, yy, xx, res, cam, net_n, conf,
                                                          sigma_mm=detail_sigma_mm))
@@ -1829,7 +1851,7 @@ def bake_portrait(vertices, triangles, triangle_uvs, views, cameras, out, res=51
         normal = np.uint8(np.clip(np.rint((n3*.5+.5)*255), 0, 255))
         normal_report = dict(normal_report, detail=dict(source=('skin_estimator' if learned else 'Sapiens normal 1B (CC BY-NC 4.0)')+' portrait normals'+('' if detail_mode == 'swap' else ', high-passed'),
                              gain=float(detail_normal_gain), mode=detail_mode, **({} if detail_mode == 'swap' else dict(sigma_mm=float(detail_sigma_mm))), views=[d[2] for d in detail_views],
-                             texels=int((dw > .5).sum())))
+                             texels=int((dw > .5).sum()), **({'fold_height': fold_report} if fold_report else {})))
     spec = np.full((res,res),round(f0/.04*255),np.uint8)
     cavity_report = None
     if skin_prior is not None:

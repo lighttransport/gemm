@@ -18,6 +18,10 @@ from .offline_assets import prepare
 DEFAULT_BLENDER = Path(os.environ.get('VHUMAN_BLENDER', str(Path.home()/'local/blender-5.2.2-linux-x64/blender')))
 
 
+# Opt-in photographed fold height (VHUMAN_FOLD_HEIGHT) is stored in metric units in skin_detail.npz;
+# this render gain matches the shader displacement amplitude validated against 8-16 mm fold contrast.
+FOLD_DISPLACEMENT_SCALE = 3.
+
 PRESETS = {'draft': (512, 32), 'final': (1024, 256), 'hero': (2048, 1024), 'crop': (1024, 1024)}
 LIGHTING = ('studio', 'left', 'right', 'rim', 'hdri')
 DEFAULT_HDRI = Path(__file__).resolve().parents[3] / 'ref/pixal3d/upstream/assets/hdri/interior.exr'   # CC0, Poly Haven hotel_room 1K
@@ -94,6 +98,8 @@ def render(candidate, out, *, device='hip', preset='draft', accessories='keep',
     out.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(out).free < 4 * 1024**3:
         raise RuntimeError('offline rendering requires 4 GiB free disk headroom')
+    if displacement_scale == 1. and os.environ.get('VHUMAN_FOLD_HEIGHT', '0') == '1':
+        displacement_scale = FOLD_DISPLACEMENT_SCALE
     eyes_dir=None if (eyes is None or '2d' in ablate or quality!='full') else Path(eyes).resolve()
     prepare(candidate, out, accessories=accessories, detail_preset=detail_preset,head_fit=head_fit,
             parsing_model=parsing_model,include_hair=include_hair,fit_eyes=fit_eyes,eyes=eyes_dir,

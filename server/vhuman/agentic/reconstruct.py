@@ -179,6 +179,7 @@ def main(argv=None):
                   **({'skin_estimator': str(a.skin_estimator)} if a.skin_estimator else {}),
                   **({'skin_prior': [str(Path(a.skin_prior).resolve()), observations.sha256(a.skin_prior)]} if a.skin_prior else {}),
                   **({'lid_fit': True} if os.environ.get('VHUMAN_LID_FIT', '0') == '1' else {}),
+                  **({'fold_height': True} if os.environ.get('VHUMAN_FOLD_HEIGHT', '0') == '1' else {}),
                   inputs=[(str(Path(f).resolve()), observations.sha256(f))
                           for f in [a.front, *a.view, *a.eye_closeup]], views=len(a.view),
                   weights=dict(gnm=[GNM_REVISION, GNM_SHA256, 'Apache-2.0'],

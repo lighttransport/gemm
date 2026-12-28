@@ -1,8 +1,14 @@
+import json
+import os
+import tempfile
 import unittest
-from unittest.mock import Mock
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import numpy as np
+from PIL import Image
 
+from .agentic import portrait_detail
 from .agentic.portrait_detail import grooves, lid_curves, refracted_plate
 from .agentic.vram import guarded_worker
 from .eye.extract import Plate, Circle
@@ -34,6 +40,33 @@ class PortraitTests(unittest.TestCase):
         self.assertFalse(grooves(rgb, weight*0)[0].any())
         rgb[:, 24] = [.5, .1, .5]
         self.assertFalse(grooves(rgb, weight)[0][:, 24].any())
+
+    def test_skin_adds_fold_height_only_when_opted_in(self):
+        from .reconstruction import skin_detail
+        with tempfile.TemporaryDirectory() as d:
+            cand, out = Path(d)/'candidate', Path(d)/'skin'
+            cand.mkdir(); out.mkdir()
+            Image.fromarray(np.full((16, 16, 3), 128, np.uint8)).save(cand/'skin_basecolor.png')
+            Image.fromarray(np.full((16, 16), 255, np.uint8)).save(cand/'skin_confidence.png')
+            fold = np.zeros((16, 16), np.float32); fold[4, 4] = -1.2e-3
+            np.save(cand/'skin_fold_height.npy', fold)
+            masks = np.ones((len(skin_detail.REGIONS), 16, 16), np.float32)
+            def fake_build(candidate, out, preset='source'):
+                np.savez_compressed(Path(out)/'skin_detail.npz', height_m=np.zeros((16, 16), np.float32),
+                                    dynamic_height_m=np.zeros_like(masks), region_masks=masks)
+                return dict(provenance={})
+            with patch.object(skin_detail, 'build', fake_build), \
+                 patch.object(portrait_detail.wrinkle_library, 'augment'):
+                with patch.dict(os.environ, {'VHUMAN_FOLD_HEIGHT': '0'}):
+                    portrait_detail.skin(cand, out)
+                with np.load(out/'skin_detail.npz') as z:
+                    np.testing.assert_allclose(z['height_m'], 0.)
+                self.assertNotIn('fold_height', json.loads((out/'skin_detail.json').read_text())['provenance'])
+                with patch.dict(os.environ, {'VHUMAN_FOLD_HEIGHT': '1'}):
+                    portrait_detail.skin(cand, out)
+                with np.load(out/'skin_detail.npz') as z:
+                    np.testing.assert_allclose(z['height_m'], fold)
+                self.assertIn('fold_height', json.loads((out/'skin_detail.json').read_text())['provenance'])
 
     def test_vram(self):
         proc = Mock()

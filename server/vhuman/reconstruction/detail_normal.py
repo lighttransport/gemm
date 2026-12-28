@@ -172,6 +172,79 @@ def swap(prior_xy, xy, weight, texel_mm, *, band_mm=8., feather_mm=1.1, gain=1.)
     return unit(prior_xy+w*(gain*fine-average))
 
 
+def fold_height(xy, weight, pixels, p, yy, xx, res, texel_mm, *, anchors, chin_y, protect=None,
+                sigma_fine_mm=4., sigma_broad_mm=20., corner_mm=28., neck_mm=5., peak_mm=1.2, grid=256):
+    """Metric height (res,res) in metres of broad mouth-corner and neck folds from photographed tangent slopes.
+
+    `xy`, `weight` are the raw (unswapped) tangent slopes and trust of one view's `relief`, `pixels` and `p` the photo
+    pixel and 3D position of each bake texel, `anchors` the photo's mouth-left/mouth-right xy, `chin_y` the lowest chin
+    vertex in metres, and `protect` an optional atlas mask (lips, nose, eye contacts) kept free of grooves. Only the
+    band between sigma_fine_mm and sigma_broad_mm is integrated: the mesh owns broader shape and `swap` owns finer
+    relief. The amplitude never amplifies a smooth head (gain <= 1) and is capped at `peak_mm` (99.5th percentile).
+    """
+    from scipy.ndimage import binary_dilation, gaussian_filter
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import spsolve
+    from PIL import Image
+
+    grid_fn = lambda v: _on_grid(v, yy, xx, res)
+    seen = weight > .02
+    if not seen.any() or texel_mm <= 0:
+        return np.zeros((res, res), np.float32), dict(status='empty', peak_mm=0., roi_texels=0)
+    texels = lambda mm: max(mm/texel_mm, 1.)
+    s = masked_blur(xy, seen, texels(sigma_fine_mm)) - masked_blur(xy, seen, texels(sigma_broad_mm))
+    s = np.where(seen[..., None], s, 0.).astype(np.float32)
+
+    # Mouth corners around the photo's anchors, plus the neck below the chin; lips, nose and eye contacts stay untouched.
+    centres = []
+    for key in ('mouth_left', 'mouth_right'):
+        point = anchors.get(key)
+        if point is None or point.get('xy') is None:
+            continue
+        target = np.asarray(point['xy'], float)
+        d = np.where(seen[yy, xx], np.linalg.norm(pixels-target, axis=1), 1e9)
+        centres.append(p[np.argmin(d)])
+    mouth = grid_fn((np.linalg.norm(p[:, None, :]-np.asarray(centres)[None, :, :], axis=-1) < corner_mm*.001).any(1)) if centres else np.zeros((res, res), bool)
+    neck = grid_fn(p[:, 1] < chin_y-neck_mm*.001)
+    guard = binary_dilation(protect, iterations=int(round(texels(2.)))) if protect is not None else False
+    roi = (mouth | neck) & ~guard
+    if not roi.any():
+        return np.zeros((res, res), np.float32), dict(status='empty', peak_mm=0., roi_texels=0)
+    roi = gaussian_filter(roi.astype(np.float32), texels(3.))
+    roi = np.clip(roi/max(roi.max(), 1e-6), 0, 1)
+    s *= roi[..., None]
+
+    # Dirichlet Poisson solve on the fold band, restricted to the ROI (no global DC leakage).
+    n = min(grid, res); k = res//n
+    sb = s.reshape(n, k, n, k, 2).mean((1, 3))
+    div = np.zeros((n, n), np.float32)
+    div[:, 1:-1] -= (sb[:, 2:, 0]-sb[:, :-2, 0])/2
+    div[1:-1, :] -= (sb[2:, :, 1]-sb[:-2, :, 1])/2
+    roi_b = roi.reshape(n, k, n, k).mean((1, 3)) > .05
+    div = (gaussian_filter(div, 1.)-gaussian_filter(div, 6.))*roi_b
+    r_idx, c_idx = np.nonzero(roi_b)
+    index = -np.ones((n, n), np.int32); index[r_idx, c_idx] = np.arange(len(r_idx))
+    rows, cols, vals = [], [], []
+    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        r2, c2 = r_idx+dr, c_idx+dc
+        ok = (r2 >= 0) & (r2 < n) & (c2 >= 0) & (c2 < n)
+        ok[ok] &= index[r2[ok], c2[ok]] >= 0
+        rows.append(np.arange(len(r_idx))[ok]); cols.append(index[r2[ok], c2[ok]]); vals.append(-np.ones(ok.sum()))
+    rows.append(np.arange(len(r_idx))); cols.append(np.arange(len(r_idx))); vals.append(np.full(len(r_idx), 4.))
+    matrix = coo_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+                        shape=(len(r_idx), len(r_idx))).tocsr()
+    h = np.zeros((n, n), np.float32)
+    h[r_idx, c_idx] = spsolve(matrix, div[r_idx, c_idx].astype(np.float64))
+    H = np.asarray(Image.fromarray(h.astype(np.float32)).resize((res, res), Image.BILINEAR))
+    H = gaussian_filter(H, 1.)*roi
+    H_m = H*(texel_mm*k*1e-3)
+    raw = float(np.percentile(np.abs(H_m[seen]), 99.5))
+    gain = min(1., peak_mm*1e-3/max(raw, 1e-9))
+    H_m = np.clip(H_m*gain, -.002, .002).astype(np.float32)
+    return H_m, dict(status='applied', raw_peak_mm=round(raw*1e3, 3), peak_mm=round(float(np.percentile(np.abs(H_m[seen]), 99.5))*1e3, 3),
+                     gain=round(gain, 3), roi_texels=int((roi > .5).sum()), band_mm=[sigma_fine_mm*2, sigma_broad_mm*2])
+
+
 def _on_grid(v, yy, xx, res):
     out = np.zeros((res, res)+v.shape[1:], v.dtype); out[yy, xx] = v
     return out

@@ -102,6 +102,30 @@ class CalibratedArgsTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'resume configuration or input mismatch'):
                     run(*args, lid=lid)
 
+    def test_resume_records_fold_height(self):
+        import json, os, tempfile
+        from pathlib import Path
+        from unittest import mock
+        from server.vhuman.agentic import reconstruct
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(reconstruct, 'geometry', return_value={'views': [], 'candidate': 'c'}), \
+                mock.patch('server.vhuman.reconstruction.framing.prepare', return_value={'front': 'x.png', 'full': 'x.png'}), \
+                mock.patch.object(reconstruct.observations, 'sha256', return_value='0'):
+            def run(out, *extra, fold=None):
+                with mock.patch.dict(os.environ, {} if fold is None else {'VHUMAN_FOLD_HEIGHT': fold}):
+                    if fold is None:
+                        os.environ.pop('VHUMAN_FOLD_HEIGHT', None)
+                    reconstruct.main(['--front', 'x.png', '--out', out, '--no-ear-prior', '--stage', 'geometry', *extra])
+                return json.loads((Path(out)/'config.json').read_text())
+            plain, folded = d+'/plain', d+'/folded'
+            self.assertNotIn('fold_height', run(plain))
+            self.assertNotIn('fold_height', run(plain, '--resume'))
+            self.assertIs(run(folded, fold='1').get('fold_height'), True)
+            self.assertIs(run(folded, '--resume', fold='1').get('fold_height'), True)
+            for args, fold in (((folded, '--resume'), '0'), ((plain, '--resume'), '1')):
+                with self.assertRaisesRegex(ValueError, 'resume configuration or input mismatch'):
+                    run(*args, fold=fold)
+
 
 class EarMasksTest(unittest.TestCase):
     def test_sam3_cache_cleanup_and_pick(self):

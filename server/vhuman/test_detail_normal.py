@@ -134,6 +134,49 @@ class SwapTest(unittest.TestCase):
         self.assertGreater(w[60:200, 60:200].min(), .99)
 
 
+class FoldHeightTest(unittest.TestCase):
+    """Broad fold height integrated from photographed tangent slopes (detail_normal.fold_height)."""
+    def setUp(self):
+        self.res = 64
+        yy, xx = np.mgrid[:self.res, :self.res]
+        self.yy, self.xx = yy.ravel(), xx.ravel()
+        self.pixels = np.stack([self.xx, self.yy], 1).astype(float)
+        self.p = np.stack([self.xx*1e-3, self.yy*1e-3, np.zeros_like(self.xx)], 1)
+        self.anchors = {'mouth_left': {'xy': [32., 32.]}, 'mouth_right': {'xy': [32., 32.]}}
+        self.protect = np.zeros((self.res, self.res), bool)
+        self.protect[32, 24:41] = True                  # lips inside the mouth-corner sphere
+
+    def fold(self, xy, weight=None, **k):
+        weight = np.ones((self.res, self.res), np.float32) if weight is None else weight
+        return dn.fold_height(np.asarray(xy, np.float32), weight, self.pixels, self.p, self.yy, self.xx,
+                              self.res, 1., anchors=self.anchors, chin_y=0., protect=self.protect, grid=64, **k)
+
+    def test_flat_slopes_give_no_height(self):
+        h, rep = self.fold(np.zeros((self.res, self.res, 2)))
+        self.assertAlmostEqual(float(np.abs(h).max()), 0., places=7)
+        self.assertEqual(rep['raw_peak_mm'], 0.)
+
+    def test_broad_fold_is_bounded_and_protected_texels_stay_flat(self):
+        y, x = np.mgrid[:self.res, :self.res]
+        xy = np.zeros((self.res, self.res, 2), np.float32)
+        xy[..., 0] = .25*np.sin(2*np.pi*x/16.)*np.exp(-((y-32)/8.)**2)
+        h, rep = self.fold(xy)
+        self.assertEqual(rep['status'], 'applied')
+        peak = float(np.abs(h).max())
+        self.assertLessEqual(peak, .002+1e-9)
+        self.assertLess(abs(float(h[32, 32])), .3*abs(float(h[32, 16])))  # feathered guard, no crease on the lips
+        self.assertGreater(float(np.abs(h[28:37, 10:22]).max()), 1e-4)
+        self.assertAlmostEqual(float(np.abs(h[5, 5])), 0., places=6)
+
+    def test_smooth_head_is_not_amplified(self):
+        y, x = np.mgrid[:self.res, :self.res]
+        xy = np.zeros((self.res, self.res, 2), np.float32)
+        xy[..., 0] = .0005*np.sin(2*np.pi*x/16.)
+        h, rep = self.fold(xy)
+        self.assertEqual(rep['gain'], 1.)
+        self.assertLess(float(np.abs(h).max()), .0005)
+
+
 class PoreLayerTest(unittest.TestCase):
     """Synthetic MetaHuman pore layer (reconstruction/normal_prior.py fit_pores / PoreLayer)."""
     def test_fit_pores_keeps_band_and_spectrum(self):
