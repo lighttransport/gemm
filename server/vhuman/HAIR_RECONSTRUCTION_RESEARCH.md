@@ -633,3 +633,12 @@ had one colour under a sheen. Each strand now takes the photo's colour near it, 
 brightness change (guessed). Sampling up to the outline gave white patches from the suit behind, so it keeps off the
 edge and to the middle brightness (15th to 65th percentile). By eye: brown with some grey. The photo's light is still
 in the colour, hidden strands copy seen ones, and one person only was rendered. Parting notch and blunt nape remain.
+
+## Parting notch and blunt nape (2026-12-28)
+
+The notch was strands leaving the parting both ways; top hair within 25 mm of it now runs back. Hadfield: the worst dip
+of the outline below the photo's went from 15 to 6 mm (fitted to the same photo).
+
+The blunt nape was the mesh: its hidden hair stops about 3 cm above ear level, so every strand ended on one line. For
+short combed hair (`--part` with `--side-length`) the usual scalp area below it now gets hair that thins and shortens
+towards its lower edge. **This is a guess**: the photo shows nothing of the back. One person only; by eye.

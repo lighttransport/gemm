@@ -98,6 +98,20 @@ class CombedTest(unittest.TestCase):
         self.assertTrue(flow[2, 1] < 0 and flow[2, 2] < 0)  # the side is combed down and back
         np.testing.assert_allclose((flow*normals).sum(1), 0, atol=1e-9)
 
+    def test_top_hair_at_the_parting_runs_back(self):
+        points = np.array([[scalp.PART_AT, .1, 0.], [scalp.PART_AT+3*scalp.BRIDGE, .1, 0.]])
+        flow = scalp.combed(points, np.array([[0., 1., 0.]]*2), scalp.PARTS['left'], 0.)
+        self.assertLess(flow[0, 2], -.9)                   # at the parting it covers the gap going back
+        self.assertGreater(flow[1, 0], abs(flow[1, 2]))    # well beyond it, it still falls to the side
+
+
+class NapeTest(unittest.TestCase):
+    def test_hair_thins_and_shortens_towards_the_lower_edge(self):
+        share, length = scalp.nape_taper(np.array([scalp.NAPE, scalp.NAPE+.015, .05]))
+        self.assertTrue((np.diff(share) > 0).all() and (np.diff(length) > 0).all())
+        self.assertEqual((share[-1], length[-1]), (1., 1.))
+        self.assertGreater(share[0], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

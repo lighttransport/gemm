@@ -88,6 +88,8 @@ def filled(head, surface, centre):
 
 TOP_REACH = .022                # how far above the skin the top of combed hair may reach (m); chosen by eye
 PART_AT = .03                   # the parting: metres from the middle of the head to the parted side
+BRIDGE = .025                   # this close to the parting the top hair lifts and runs back, so no notch opens (m); by eye
+NAPE = -.028                    # lower end of the usual scalp area, metres above ear level (`hair_shell.usual_hair`)
 PARTS = dict(left=1., right=-1.)    # the person's own left and right; the head faces +z, so their left is +x
 
 
@@ -102,7 +104,14 @@ def combed(points, normals, side, middle, ragged=0.):
     top = on_top(normals)[:, None]; beyond = (side*(points[:, 0]-middle)+ragged > PART_AT)[:, None]
     over = np.where(beyond, [.6*side, -.7, -.4], [-side, 0., -.6])
     flow = unit(over)*top+unit(np.array([0., -.6, -.8]))*(1-top)
+    near = np.clip(1-np.abs(side*(points[:, 0]-middle)-PART_AT)/BRIDGE, 0, 1)[:, None]*top
+    flow = unit(flow*(1-near)+near*np.array([0., 1., -.8]))
     return unit(flow-normals*(flow*normals).sum(1, keepdims=True))
+
+
+def nape_taper(up):
+    """(share of roots, share of length) near the lower edge of the scalp; `up` in metres above ear level."""
+    return np.clip((up-NAPE)/.02, .08, 1.), np.clip((up-NAPE)/.035, .3, 1.)
 
 
 def grow(head, volume, roots, normals, crown, length, rng, *, part=None):
@@ -246,6 +255,15 @@ def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, 
         if part:    # the mesh can end below the photo's hair outline: over the top, the shape may reach up to it
             above = np.flatnonzero((head.out.reshape(-1) <= TOP_REACH) & ~head.inside.reshape(-1) & (head.normal.reshape(-1, 3)[:, 1] > .6))
             volume.reshape(-1)[above[photo(head.centres()[above], head.normal.reshape(-1, 3)[above])[1]]] = True
+    nape = np.zeros(len(head.q), bool)
+    if part and side_length is not None and photo is not None:
+        # Short hair: neither the photo nor the mesh shows the back of the neck, so it is guessed: the usual scalp area,
+        # thinning and getting shorter towards its lower edge.
+        nape = prior & ~seen[0] & (((head.q-frame.ears)@frame.level.T)[:, 2] < -.02) & ~allowed
+        low = np.flatnonzero((head.out.reshape(-1) <= .006) & ~head.inside.reshape(-1))
+        d, _ = cKDTree(head.q[nape]).query(head.centres()[low], distance_upper_bound=.007) if nape.any() else (np.full(len(low), np.inf), None)
+        volume.reshape(-1)[low[np.isfinite(d)]] = True
+        allowed = allowed | nape
     under = np.flatnonzero(allowed)
     if not len(under):
         raise ValueError('no scalp lies under the hair shape')
@@ -253,9 +271,15 @@ def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, 
     if part:        # short sides: sideburns (side-facing skin in front of and level with the ears) get more roots to read as hair
         local = (head.q[under]-frame.ears)@frame.level.T
         often[(np.abs(head.n[under, 0]) > .6) & (local[:, 2] > 0) & (local[:, 1] < .03)] = 2.5
+    ups = ((head.q[under]-frame.ears)@frame.level.T)[:, 1]
+    if part:
+        often[nape[under]] *= nape_taper(ups[nape[under]])[0]
     pick = np.random.default_rng(3).choice(under, count, p=often/often.sum())
     top = on_top(head.n[pick]); short = length if side_length is None else side_length
-    made = grow(head, volume, head.q[pick], head.n[pick], crown, short+(length-short)*top, np.random.default_rng(5), part=part)
+    lengths = short+(length-short)*top
+    if part:
+        lengths = np.where(nape[pick], short*nape_taper(((head.q[pick]-frame.ears)@frame.level.T)[:, 1])[1], lengths)
+    made = grow(head, volume, head.q[pick], head.n[pick], crown, lengths, np.random.default_rng(5), part=part)
     return made, dict(length_m=round(float(length), 4), length_estimated=estimated, strands=count,
                       side_length_m=None if side_length is None else round(float(side_length), 4), part=part)
 
