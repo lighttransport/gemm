@@ -604,3 +604,11 @@ the painted short-hair undercoat is drawn only near their roots (full within 2 m
 chosen by eye) instead of from the photo's coverage. Hadfield, by eye: the flat patch at the hairline and temple is
 gone and the top mostly lies down. Worse: with the patch gone the hairline sits higher and the temple and sideburn are
 bare, and the top has less volume than in the photo. The parting gap and the blunt nape remain.
+
+## Roots along the photo's hairline (2026-12-28)
+
+`from_photo` now takes roots from the photo's scalp hair mask wherever the camera sees the scalp (facing it by more
+than a grazing angle, ears left out), and from the usual scalp area elsewhere; a thin layer joins the hair shape where
+the mesh left none under seen hair. Hadfield, by eye: the hairline is lower and the temple and sideburn have hair
+again. The sideburn and temple are still thinner than in the photo; parting gap, flat top, blunt nape and pale colour
+remain. Only this person was rendered; the four synthetic portraits were not rescored with this change.

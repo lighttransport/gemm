@@ -68,6 +68,18 @@ class ScalpTest(unittest.TestCase):
             scalp.from_shape(self.v, self.t, Frame(), cap(), count=10)
 
 
+class RootAreaTest(unittest.TestCase):
+    def test_the_photo_decides_where_it_shows_the_scalp(self):
+        class Plane:                       # a flat scalp of three samples
+            q = np.array([[0., 0, 0], [.02, 0, 0], [.04, 0, 0]]); n = np.tile([0., 1, 0], (3, 1))
+            out = np.zeros((2, 2, 2)); inside = np.zeros((2, 2, 2), bool)
+            def centres(self): return np.tile([0., 0, 0], (8, 1))
+            def at(self, p): return (np.zeros(len(p), int),)*3
+        shown = np.array([True, True, False]); hair = np.array([True, False, False])
+        _, allowed = scalp.root_area(Plane(), np.zeros((2, 2, 2), bool), np.ones(3, bool), shown, hair, np.array([[1., 0, 0]]))
+        self.assertEqual(allowed.tolist(), [True, False, True])
+
+
 class CombedTest(unittest.TestCase):
     def test_parted_hair_runs_away_from_the_parting(self):
         points = np.array([[0., .1, 0.], [.05, .1, 0.], [.08, 0., 0.]])

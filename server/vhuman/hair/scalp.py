@@ -194,10 +194,24 @@ def _visible(vertices, triangles, camera, points, shape):
     return depth < np.nan_to_num(front, nan=np.inf)[ij[:, 1], ij[:, 0]]+.002
 
 
-def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, count=6000, part=None, side_length=None):
+def root_area(head, volume, prior, shown, hair, ears):
+    """(volume, bool per surface sample: may grow a root). Where the photo shows the scalp (`shown`) its hair mask (`hair`)
+    decides, so the hairline is the photo's; elsewhere the usual scalp area does. A thin layer is added to the hair shape
+    over hair the photo shows, where the mesh left none."""
+    near_ear = cKDTree(ears).query(head.q)[0] < .006
+    seen = shown & hair & ~near_ear
+    if seen.any():
+        low = np.flatnonzero((head.out.reshape(-1) <= .006) & ~head.inside.reshape(-1))
+        d, _ = cKDTree(head.q[seen]).query(head.centres()[low], distance_upper_bound=.007)
+        volume = volume.copy(); volume.reshape(-1)[low[np.isfinite(d)]] = True
+    return volume, np.where(shown, seen, prior) & volume[head.at(head.q+head.n*.006)]
+
+
+def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, count=6000, part=None, side_length=None, photo=None):
     """Strands inside the shape whose outer hair surface points are `surface`. Give `length` in metres or a length `model`.
 
-    vertices: (N, 3), NaN where not skin. Returns (strands (count, POINTS, 3), report)."""
+    vertices: (N, 3), NaN where not skin. photo: a function (points, normals) -> (bool shown, bool hair) per point, for
+    roots along the photo's hairline. Returns (strands (count, POINTS, 3), report)."""
     if length is None and model is None:
         raise ValueError('give a hair length or a length model')
     skin = vertices[np.unique(triangles)]; centre = skin.mean(0)
@@ -210,7 +224,12 @@ def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, 
         length = estimate_length(features(head, surface[::max(1, len(surface)//40000)]), model)
     crown = np.array([centre[0], head.q[:, 1].max(), centre[2]-.03])
     prior = hs.usual_hair((head.q-frame.ears)@frame.level.T) > .5
-    under = np.flatnonzero(prior & volume[head.at(head.q+head.n*.006)])
+    if photo is None:
+        allowed = prior & volume[head.at(head.q+head.n*.006)]
+    else:
+        g = load_gnm()['groups']['ears']; ears = vertices[g & np.isfinite(vertices).all(1)]
+        volume, allowed = root_area(head, volume, prior, *photo(head.q, head.n), ears)
+    under = np.flatnonzero(allowed)
     if not len(under):
         raise ValueError('no scalp lies under the hair shape')
     pick = np.random.default_rng(3).choice(under, count)
@@ -259,7 +278,13 @@ def from_photo(vertices, triangles, camera, glb, cutout, hair_mask, face_mask, *
     placed, fit = hs.place(own, faces, head, triangles, face, unproject)
     points, colours = mesh_points(glb, placed, faces)
     hair = hair_points(placed, faces, points, colours, camera, hair_mask, cutout[..., 3] > 127)
-    made, report = from_shape(vertices, triangles, head_frame(vertices), points[hair], **kw)
+    def photo(at, normals):
+        toward = camera.origin-at; toward = toward/np.linalg.norm(toward, axis=1, keepdims=True)
+        shown = ((normals*toward).sum(1) > .25) & _visible(vertices, triangles, camera, at, hair_mask.shape)
+        ij = np.clip(np.rint(camera.project(at)[0]).astype(int), 0, np.array(hair_mask.shape[::-1])-1)
+        return shown, hair_mask[ij[:, 1], ij[:, 0]]
+
+    made, report = from_shape(vertices, triangles, head_frame(vertices), points[hair], photo=photo, **kw)
     bound = strands.bind(made, np.nan_to_num(vertices), triangles, kind='scalp',
                          observed=_visible(vertices, triangles, camera, made[:, 0], hair_mask.shape))
     return bound, dict(report, face_depth_error_m=fit['face_depth_error_m'], hair_share_of_mesh=round(float(hair.mean()), 3))
