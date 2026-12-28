@@ -588,3 +588,11 @@ Hadfield, preview renders at 512 px, yaw 0/40/90, judged by eye, no score: a ful
 placeholder was a flat painted cap with a bald back. Still wrong: it hangs forward and down where the photo's hair is
 short and swept up and to the side, so it looks longer than in the photo; it is paler and greyer than the placeholder;
 the painted undercoat shows as a hard-edged patch at the hairline and sideburn; the nape ends bluntly.
+
+## Parted short hair (2026-12-28)
+
+`scalp grow --part left|right --length TOP --side-length SIDES` combs the hair from a parting instead of letting it
+hang. These are settings a person gives, not estimates: for Hadfield (left, 4.5 cm, 1.8 cm) they were read off the
+photo by eye. In the 512 px render (yaw 0/40/90, by eye) the hair is swept off the forehead with short sides and reads
+much closer to the photo. Still wrong: the top stands up in tufts, the parting is a bright gap, the painted undercoat
+shows as a flat patch along the hairline, the colour is pale. Without the settings the strands are unchanged.

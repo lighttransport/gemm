@@ -68,5 +68,16 @@ class ScalpTest(unittest.TestCase):
             scalp.from_shape(self.v, self.t, Frame(), cap(), count=10)
 
 
+class CombedTest(unittest.TestCase):
+    def test_parted_hair_runs_away_from_the_parting(self):
+        points = np.array([[0., .1, 0.], [.05, .1, 0.], [.08, 0., 0.]])
+        normals = np.array([[0., 1., 0.], [0., 1., 0.], [1., 0., 0.]])
+        flow = scalp.combed(points, normals, scalp.PARTS['left'], 0.)
+        self.assertLess(flow[0, 0], 0)                     # over the top, toward the person's right
+        self.assertGreater(flow[1, 0], 0)                  # beyond the parting it falls to the left
+        self.assertTrue(flow[2, 1] < 0 and flow[2, 2] < 0)  # the side is combed down and back
+        np.testing.assert_allclose((flow*normals).sum(1), 0, atol=1e-9)
+
+
 if __name__ == '__main__':
     unittest.main()

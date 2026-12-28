@@ -86,16 +86,36 @@ def filled(head, surface, centre):
     return volume & ~head.inside
 
 
-def grow(head, volume, roots, normals, crown, length, rng):
+PART_AT = .03                   # the parting: metres from the middle of the head to the parted side
+PARTS = dict(left=1., right=-1.)    # the person's own left and right; the head faces +z, so their left is +x
+
+
+def on_top(normals):
+    """0 on the sides and back of the head, 1 on top, from the skin normal."""
+    t = np.clip((normals[:, 1]-.4)/.35, 0, 1)
+    return t*t*(3-2*t)
+
+
+def combed(points, normals, side, middle):
+    """Direction along the skin of parted hair: the top lies away from the parting and back, the rest is combed down and back."""
+    top = on_top(normals)[:, None]; beyond = (side*(points[:, 0]-middle) > PART_AT)[:, None]
+    over = np.where(beyond, [.6*side, -.7, -.4], [-side, 0., -.6])
+    flow = unit(over)*top+unit(np.array([0., -.6, -.8]))*(1-top)
+    return unit(flow-normals*(flow*normals).sum(1, keepdims=True))
+
+
+def grow(head, volume, roots, normals, crown, length, rng, *, part=None):
     """(S, POINTS, 3): all strands step together, away from the crown and down, each keeping its own depth in the hair shape.
 
-    A strand ends at `length` metres or where it leaves the shape."""
+    A strand ends at `length` metres (one value, or one per root) or where it leaves the shape.
+    part: 'left' or 'right' combs the hair from a parting on that side instead."""
     far = nd.distance_transform_edt(volume | head.inside)*V          # to the outer boundary
     pull = np.stack(np.gradient(nd.gaussian_filter(volume.astype(float), 1.5), V), -1)
+    middle = np.median(head.q[:, 0]) if part else 0.
     depth = rng.uniform(.05, 1., len(roots)); p = roots.copy(); d = normals.copy(); alive = np.ones(len(p), bool); out = [p.copy()]
     for k in range(int(.45/STEP)):
         at = head.at(p); n = head.normal[at]
-        away = p-crown; flow = unit(away-n*(away*n).sum(1, keepdims=True))+np.array([0, -1.2, 0])
+        away = p-crown; flow = combed(p, n, PARTS[part], middle) if part else unit(away-n*(away*n).sum(1, keepdims=True))+np.array([0, -1.2, 0])
         flow = unit(flow-n*np.minimum((flow*n).sum(1, keepdims=True), 0)*(head.out[at] < .012)[:, None])
         near = head.out[at]; relative = near/np.maximum(near+far[at], V)
         steer = n*(np.clip(depth-relative, -1, 1)*1.2)[:, None]
@@ -172,7 +192,7 @@ def _visible(vertices, triangles, camera, points, shape):
     return depth < np.nan_to_num(front, nan=np.inf)[ij[:, 1], ij[:, 0]]+.002
 
 
-def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, count=6000):
+def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, count=6000, part=None, side_length=None):
     """Strands inside the shape whose outer hair surface points are `surface`. Give `length` in metres or a length `model`.
 
     vertices: (N, 3), NaN where not skin. Returns (strands (count, POINTS, 3), report)."""
@@ -192,8 +212,10 @@ def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, 
     if not len(under):
         raise ValueError('no scalp lies under the hair shape')
     pick = np.random.default_rng(3).choice(under, count)
-    made = grow(head, volume, head.q[pick], head.n[pick], crown, length, np.random.default_rng(5))
-    return made, dict(length_m=round(float(length), 4), length_estimated=estimated, strands=count)
+    top = on_top(head.n[pick]); short = length if side_length is None else side_length
+    made = grow(head, volume, head.q[pick], head.n[pick], crown, short+(length-short)*top, np.random.default_rng(5), part=part)
+    return made, dict(length_m=round(float(length), 4), length_estimated=estimated, strands=count,
+                      side_length_m=None if side_length is None else round(float(side_length), 4), part=part)
 
 
 def mesh_points(glb, placed, faces, many=600000):
@@ -279,6 +301,8 @@ def main(argv=None):
     fit = sub.add_parser('fit'); fit.add_argument('-o', '--out', type=Path, default=LENGTH_MODEL)
     run = sub.add_parser('grow'); run.add_argument('candidate', type=Path); run.add_argument('mesh', type=Path); run.add_argument('cutout', type=Path)
     run.add_argument('-o', '--out', type=Path, required=True); run.add_argument('--length', type=float, help='metres; otherwise estimated')
+    run.add_argument('--side-length', type=float, help='metres at the sides and back; --length is then the top')
+    run.add_argument('--part', choices=sorted(PARTS), help='comb from a parting on the person\'s own left or right')
     run.add_argument('--model', type=Path, default=LENGTH_MODEL)
     args = ap.parse_args(argv)
     if args.command == 'fit':
@@ -300,7 +324,8 @@ def main(argv=None):
     if args.length is None and not args.model.is_file():
         raise SystemExit(f'{args.model} is missing: run `python -m server.vhuman.hair.scalp fit`, or give --length')
     model = None if args.length else json.loads(args.model.read_text())
-    bound, report = from_photo(v, triangles, camera, args.mesh, cutout, hair_mask, face_mask, model=model, length=args.length)
+    bound, report = from_photo(v, triangles, camera, args.mesh, cutout, hair_mask, face_mask, model=model, length=args.length,
+                               part=args.part, side_length=args.side_length)
     bound.save(args.out)
     print(json.dumps(report))
 
