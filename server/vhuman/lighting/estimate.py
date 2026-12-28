@@ -83,12 +83,16 @@ def eye_reflections(geometry, camera, photo):
     out = []
     for v in eyes.merge(per_eye, within=22.):
         d = v['direction']
-        if d[2] < .2 or abs(d[1]) > .8 or v['pixels'] < 4:   # lid/tearline glints, not lamps in front of the face
+        # A real lamp on a 30 px iris can be just 2 px; only single-pixel lid/tearline glints are noise.
+        if d[2] < .2 or abs(d[1]) > .8 or v['pixels'] < 2:
             continue
-        hu, hv = np.radians(v['half_u']), np.radians(v['half_v'])
+        # The bright core of a 2 px catchlight hides the lamp's soft edge (1.5 deg floor): widen it to the full spot.
+        grow = 1.4 if v['pixels'] <= 2 else 1.
+        hu, hv = np.radians(v['half_u']*grow), np.radians(v['half_v']*grow)
+        half_u, half_v = round(v['half_u']*grow, 2), round(v['half_v']*grow, 2)
         solid = 4.*hu*hv                                 # solid angle of the soft-edged superellipse in cycles_scene.soft_limbus
         out.append(dict(direction=[round(float(x), 4) for x in v['direction']], spread=round(v['spread'], 2),
-                        half_u=round(v['half_u'], 2), half_v=round(v['half_v'], 2), angle=round(v['angle'], 1),
+                        half_u=half_u, half_v=half_v, angle=round(v['angle'], 1),
                         energy=[float(x*solid) for x in v['radiance']], pixels=v['pixels'], eyes=v['eyes']))
     return out
 
