@@ -80,6 +80,14 @@ class RootAreaTest(unittest.TestCase):
         self.assertEqual(allowed.tolist(), [True, False, True])
 
 
+class MirrorTest(unittest.TestCase):
+    def test_hidden_skin_takes_the_other_side(self):
+        local = np.array([[.07, 0, 0], [-.07, 0, 0], [0, .1, -.1]])
+        shown, hair = scalp.mirrored(local, np.array([True, False, False]), np.array([True, False, False]))
+        self.assertEqual(shown.tolist(), [True, True, False])
+        self.assertEqual(hair.tolist(), [True, True, False])
+
+
 class CombedTest(unittest.TestCase):
     def test_parted_hair_runs_away_from_the_parting(self):
         points = np.array([[0., .1, 0.], [.05, .1, 0.], [.08, 0., 0.]])

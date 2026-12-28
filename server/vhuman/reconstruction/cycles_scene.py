@@ -1384,9 +1384,9 @@ def run(request):
         mix=nodes.new('ShaderNodeMixShader')
         share=combine.outputs[0]
         if face_hair is not None and 'scalp_points' in face_hair.files:
-            # under scalp strands the paint is drawn only where they grow, with a soft edge, at half strength (guessed)
+            # under scalp strands the paint is drawn only where they grow, with a soft edge, at three quarters strength (chosen by eye)
             under=nodes.new('ShaderNodeAttribute');under.attribute_name='scalp_under'
-            half=nodes.new('ShaderNodeMath');half.operation='MULTIPLY';half.inputs[1].default_value=.5
+            half=nodes.new('ShaderNodeMath');half.operation='MULTIPLY';half.inputs[1].default_value=.75
             links.new(under.outputs['Fac'],half.inputs[0]);share=half.outputs[0]
         links.new(share,mix.inputs[0]);links.new(node.outputs[0],mix.inputs[1])
         links.new(hair_base.outputs[0],mix.inputs[2]);links.new(mix.outputs[0],nodes.get('Material Output').inputs['Surface'])

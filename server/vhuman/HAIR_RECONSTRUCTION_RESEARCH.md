@@ -612,3 +612,12 @@ than a grazing angle, ears left out), and from the usual scalp area elsewhere; a
 the mesh left none under seen hair. Hadfield, by eye: the hairline is lower and the temple and sideburn have hair
 again. The sideburn and temple are still thinner than in the photo; parting gap, flat top, blunt nape and pale colour
 remain. Only this person was rendered; the four synthetic portraits were not rescored with this change.
+
+## Parting gap and sideburns (2026-12-28)
+
+The photo shows no evidence for skin turned away from the camera, so such skin now takes the hair mask of its mirror
+point (a symmetric hairline is assumed). The parting is made uneven (3 mm) so strands of both sides cross it. For
+combed hair, side-facing skin by the ears gets 2.5 times the roots, and the paint under grown strands went from half to
+three quarters strength (both chosen by eye). Hadfield, by eye: both sideburns are fuller and the bright parting line
+is mostly gone. A short pale notch remains at the front of the parting; the top is flat, the nape blunt and the colour
+pale. Mirroring and uneven parting alone had changed the parting very little. One person only.

@@ -96,9 +96,9 @@ def on_top(normals):
     return t*t*(3-2*t)
 
 
-def combed(points, normals, side, middle):
+def combed(points, normals, side, middle, ragged=0.):
     """Direction along the skin of parted hair: the top lies away from the parting and back, the rest is combed down and back."""
-    top = on_top(normals)[:, None]; beyond = (side*(points[:, 0]-middle) > PART_AT)[:, None]
+    top = on_top(normals)[:, None]; beyond = (side*(points[:, 0]-middle)+ragged > PART_AT)[:, None]
     over = np.where(beyond, [.6*side, -.7, -.4], [-side, 0., -.6])
     flow = unit(over)*top+unit(np.array([0., -.6, -.8]))*(1-top)
     return unit(flow-normals*(flow*normals).sum(1, keepdims=True))
@@ -112,12 +112,14 @@ def grow(head, volume, roots, normals, crown, length, rng, *, part=None):
     far = nd.distance_transform_edt(volume | head.inside)*V          # to the outer boundary
     pull = np.stack(np.gradient(nd.gaussian_filter(volume.astype(float), 1.5), V), -1)
     middle = np.median(head.q[:, 0]) if part else 0.
+    # an uneven parting: strands of both sides cross the line and cover it
+    ragged = np.random.default_rng(6).normal(0, .003, len(roots)) if part else 0.
     depth = rng.uniform(.05, .6 if part else 1., len(roots)); p = roots.copy()
     # combed hair leaves the skin lying nearly flat; hanging hair leaves it along the normal
-    d = unit(.25*normals+.75*combed(roots, normals, PARTS[part], middle)) if part else normals.copy(); alive = np.ones(len(p), bool); out = [p.copy()]
+    d = unit(.25*normals+.75*combed(roots, normals, PARTS[part], middle, ragged)) if part else normals.copy(); alive = np.ones(len(p), bool); out = [p.copy()]
     for k in range(int(.45/STEP)):
         at = head.at(p); n = head.normal[at]
-        away = p-crown; flow = combed(p, n, PARTS[part], middle) if part else unit(away-n*(away*n).sum(1, keepdims=True))+np.array([0, -1.2, 0])
+        away = p-crown; flow = combed(p, n, PARTS[part], middle, ragged) if part else unit(away-n*(away*n).sum(1, keepdims=True))+np.array([0, -1.2, 0])
         flow = unit(flow-n*np.minimum((flow*n).sum(1, keepdims=True), 0)*(head.out[at] < .012)[:, None])
         near = head.out[at]; relative = near/np.maximum(near+far[at], V)
         steer = n*(np.clip(depth-relative, -1, 1)*1.2)[:, None]
@@ -207,6 +209,14 @@ def root_area(head, volume, prior, shown, hair, ears):
     return volume, np.where(shown, seen, prior) & volume[head.at(head.q+head.n*.006)]
 
 
+def mirrored(local, shown, hair, within=.006):
+    """(shown, hair) where skin the photo does not show takes what it shows on the other side of the head (a symmetric
+    hairline is assumed). local: points in the head's axes, x from side to side."""
+    d, i = cKDTree(local).query(local*[-1, 1, 1])
+    take = ~shown & shown[i] & (d < within)
+    return shown | take, np.where(take, hair[i], hair)
+
+
 def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, count=6000, part=None, side_length=None, photo=None):
     """Strands inside the shape whose outer hair surface points are `surface`. Give `length` in metres or a length `model`.
 
@@ -228,11 +238,16 @@ def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, 
         allowed = prior & volume[head.at(head.q+head.n*.006)]
     else:
         g = load_gnm()['groups']['ears']; ears = vertices[g & np.isfinite(vertices).all(1)]
-        volume, allowed = root_area(head, volume, prior, *photo(head.q, head.n), ears)
+        seen = mirrored((head.q-frame.ears)@frame.level.T, *photo(head.q, head.n))
+        volume, allowed = root_area(head, volume, prior, *seen, ears)
     under = np.flatnonzero(allowed)
     if not len(under):
         raise ValueError('no scalp lies under the hair shape')
-    pick = np.random.default_rng(3).choice(under, count)
+    often = np.ones(len(under))
+    if part:        # short sides: sideburns (side-facing skin in front of and level with the ears) get more roots to read as hair
+        local = (head.q[under]-frame.ears)@frame.level.T
+        often[(np.abs(head.n[under, 0]) > .6) & (local[:, 2] > 0) & (local[:, 1] < .03)] = 2.5
+    pick = np.random.default_rng(3).choice(under, count, p=often/often.sum())
     top = on_top(head.n[pick]); short = length if side_length is None else side_length
     made = grow(head, volume, head.q[pick], head.n[pick], crown, short+(length-short)*top, np.random.default_rng(5), part=part)
     return made, dict(length_m=round(float(length), 4), length_estimated=estimated, strands=count,
