@@ -63,6 +63,10 @@ class ScalpTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             scalp.fit_length(rows[:3])
 
+    def test_a_parting_is_refused_for_long_hair(self):
+        with self.assertRaisesRegex(ValueError, 'short hair'):
+            scalp.from_shape(self.v, self.t, Frame(), cap(), length=scalp.PART_LONGEST+.01, count=10, part='left')
+
     def test_a_length_or_a_model_is_needed(self):
         with self.assertRaises(ValueError):
             scalp.from_shape(self.v, self.t, Frame(), cap(), count=10)
@@ -78,6 +82,11 @@ class RootAreaTest(unittest.TestCase):
         shown = np.array([True, True, False]); hair = np.array([True, False, False])
         _, allowed = scalp.root_area(Plane(), np.zeros((2, 2, 2), bool), np.ones(3, bool), shown, hair, np.array([[1., 0, 0]]))
         self.assertEqual(allowed.tolist(), [True, False, True])
+
+        far = Plane(); far.q = np.array([[0., 0, 0], [.01, 0, 0], [.2, 0, 0]])      # the third sample is a shoulder
+        prior = np.array([True, False, False])
+        _, allowed = scalp.root_area(far, np.ones((2, 2, 2), bool), prior, np.ones(3, bool), np.ones(3, bool), np.array([[1., 0, 0]]))
+        self.assertEqual(allowed.tolist(), [True, True, False])
 
 
 class MirrorTest(unittest.TestCase):

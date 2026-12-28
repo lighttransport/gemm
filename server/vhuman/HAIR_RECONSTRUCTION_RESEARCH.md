@@ -642,3 +642,20 @@ of the outline below the photo's went from 15 to 6 mm (fitted to the same photo)
 The blunt nape was the mesh: its hidden hair stops about 3 cm above ear level, so every strand ended on one line. For
 short combed hair (`--part` with `--side-length`) the usual scalp area below it now gets hair that thins and shortens
 towards its lower edge. **This is a guess**: the photo shows nothing of the back. One person only; by eye.
+
+## Settings checked on the synthetic portraits (2026-12-28)
+
+Four MetaHuman portraits with known strands, 15 to 25 cm estimated length, mean overlap front / side / back:
+
+| Roots | Front | Side | Back |
+|---|---|---|---|
+| Usual scalp area only (old) | .71 | .77 | .85 |
+| Photo hairline, no limit | .69 | .76 | .85 |
+| Photo hairline, at most 30 mm beyond the usual area (now) | .71 | .77 | .85 |
+| `--part` left or right | .48 | .60 | .69 |
+
+The loss was hair hanging over face, neck and shoulders: the photo's mask made roots there. Margins of 5 to 30 mm all
+recover it (differences within .01); 30 mm was picked, keeping nearly all of Hadfield's hairline roots. The margin was
+chosen on these four and Hadfield, so these are not held-out numbers. `--part` doubles the direction error on long hair
+and is now refused above 7 cm (a chosen value: Hadfield is 4.5 cm, the shortest portrait about 10 cm). No other short
+cut has been tried.

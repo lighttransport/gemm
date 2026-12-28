@@ -208,12 +208,19 @@ def _visible(vertices, triangles, camera, points, shape):
     return depth < np.nan_to_num(front, nan=np.inf)[ij[:, 1], ij[:, 0]]+.002
 
 
+OVERHANG = .03                  # how far beyond the usual scalp area the photo may plant roots (m); see the research note
+PART_LONGEST = .07              # combing from a parting is for short hair; longer is refused (m)
+
+
 def root_area(head, volume, prior, shown, hair, ears):
     """(volume, bool per surface sample: may grow a root). Where the photo shows the scalp (`shown`) its hair mask (`hair`)
     decides, so the hairline is the photo's; elsewhere the usual scalp area does. A thin layer is added to the hair shape
-    over hair the photo shows, where the mesh left none."""
+    over hair the photo shows, where the mesh left none. Hair in the photo far from the usual area is hair hanging over
+    the face, neck or shoulders, not growing there."""
     near_ear = cKDTree(ears).query(head.q)[0] < .006
     seen = shown & hair & ~near_ear
+    if prior.any():
+        seen &= cKDTree(head.q[prior]).query(head.q, distance_upper_bound=OVERHANG)[0] <= OVERHANG
     if seen.any():
         low = np.flatnonzero((head.out.reshape(-1) <= .006) & ~head.inside.reshape(-1))
         d, _ = cKDTree(head.q[seen]).query(head.centres()[low], distance_upper_bound=.007)
@@ -244,6 +251,9 @@ def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, 
     estimated = length is None
     if estimated:
         length = estimate_length(features(head, surface[::max(1, len(surface)//40000)]), model)
+    if part and max(length, side_length or 0) > PART_LONGEST:
+        raise ValueError(f'a parting is for short hair (up to {PART_LONGEST*100:g} cm); this is '
+                         f'{max(length, side_length or 0)*100:.1f} cm{" (estimated)" if estimated else ""}: drop --part')
     crown = np.array([centre[0], head.q[:, 1].max(), centre[2]-.03])
     prior = hs.usual_hair((head.q-frame.ears)@frame.level.T) > .5
     if photo is None:
