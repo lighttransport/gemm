@@ -1384,9 +1384,10 @@ def run(request):
         mix=nodes.new('ShaderNodeMixShader')
         share=combine.outputs[0]
         if face_hair is not None and 'scalp_points' in face_hair.files:
-            # scalp strands lie over the painted undercoat: it is drawn at half strength (guessed)
+            # under scalp strands the paint is drawn only where they grow, with a soft edge, at half strength (guessed)
+            under=nodes.new('ShaderNodeAttribute');under.attribute_name='scalp_under'
             half=nodes.new('ShaderNodeMath');half.operation='MULTIPLY';half.inputs[1].default_value=.5
-            links.new(share,half.inputs[0]);share=half.outputs[0]
+            links.new(under.outputs['Fac'],half.inputs[0]);share=half.outputs[0]
         links.new(share,mix.inputs[0]);links.new(node.outputs[0],mix.inputs[1])
         links.new(hair_base.outputs[0],mix.inputs[2]);links.new(mix.outputs[0],nodes.get('Material Output').inputs['Surface'])
     objects={}
@@ -1452,6 +1453,8 @@ def run(request):
             distances=np.minimum.reduce([distance_to_segments(points,path) for path in paths])
             field=mesh.attributes.new('peri_contact_distance','FLOAT','POINT')
             field.data.foreach_set('value',distances)
+        if name=='skin' and face_hair is not None and 'scalp_under' in face_hair.files:
+            mesh.attributes.new('scalp_under','FLOAT','POINT').data.foreach_set('value',face_hair['scalp_under'])
         if name=='skin' and 'skin_hair_crown' in data:
             field=mesh.attributes.new('hair_crown_coverage','FLOAT','POINT')
             field.data.foreach_set('value',data['skin_hair_crown'])

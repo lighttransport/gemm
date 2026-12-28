@@ -112,7 +112,9 @@ def grow(head, volume, roots, normals, crown, length, rng, *, part=None):
     far = nd.distance_transform_edt(volume | head.inside)*V          # to the outer boundary
     pull = np.stack(np.gradient(nd.gaussian_filter(volume.astype(float), 1.5), V), -1)
     middle = np.median(head.q[:, 0]) if part else 0.
-    depth = rng.uniform(.05, 1., len(roots)); p = roots.copy(); d = normals.copy(); alive = np.ones(len(p), bool); out = [p.copy()]
+    depth = rng.uniform(.05, .6 if part else 1., len(roots)); p = roots.copy()
+    # combed hair leaves the skin lying nearly flat; hanging hair leaves it along the normal
+    d = unit(.25*normals+.75*combed(roots, normals, PARTS[part], middle)) if part else normals.copy(); alive = np.ones(len(p), bool); out = [p.copy()]
     for k in range(int(.45/STEP)):
         at = head.at(p); n = head.normal[at]
         away = p-crown; flow = combed(p, n, PARTS[part], middle) if part else unit(away-n*(away*n).sum(1, keepdims=True))+np.array([0, -1.2, 0])

@@ -104,6 +104,15 @@ class ThickenTest(unittest.TestCase):
         self.assertTrue(((ratio > .84) & (ratio < 1.06)).all())
 
 
+class UndercoatTest(unittest.TestCase):
+    def test_paint_follows_the_roots_and_fades(self):
+        points = np.array([[0., 0, 0], [.004, 0, 0], [.02, 0, 0]])
+        weight = face.undercoat(points, np.array([[0., 0, 0]]))
+        self.assertEqual(weight[0], 1)
+        self.assertTrue(0 < weight[1] < 1)
+        self.assertEqual(weight[2], 0)
+
+
 class GroomAssetTest(unittest.TestCase):
     points = [[0, 0, 0], [0, 0, 1], [0, 0, 2], [5, 0, 0], [5, 3, 0]]
 

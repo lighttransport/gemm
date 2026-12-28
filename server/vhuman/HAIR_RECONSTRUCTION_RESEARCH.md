@@ -596,3 +596,11 @@ hang. These are settings a person gives, not estimates: for Hadfield (left, 4.5 
 photo by eye. In the 512 px render (yaw 0/40/90, by eye) the hair is swept off the forehead with short sides and reads
 much closer to the photo. Still wrong: the top stands up in tufts, the parting is a bright gap, the painted undercoat
 shows as a flat patch along the hairline, the colour is pale. Without the settings the strands are unchanged.
+
+## Tufts and the painted hairline patch (2026-12-28)
+
+Combed strands now leave the skin lying nearly flat and stay in the lower 60% of the hair shape. Under grown strands
+the painted short-hair undercoat is drawn only near their roots (full within 2 mm, gone at 6 mm, half strength; all
+chosen by eye) instead of from the photo's coverage. Hadfield, by eye: the flat patch at the hairline and temple is
+gone and the top mostly lies down. Worse: with the patch gone the hairline sits higher and the temple and sideburn are
+bare, and the top has less volume than in the photo. The parting gap and the blunt nape remain.

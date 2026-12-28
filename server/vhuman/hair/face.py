@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
+from scipy.spatial import cKDTree
 
 from . import beard, lash, strands
 from .grow import PHOTO_AMOUNT, brow, brow_only, patch
@@ -131,6 +132,13 @@ def _scalp_colour(candidate):
     return np.median(srgb_to_linear(read('view_0.png')[hair]), axis=0)
 
 
+def undercoat(skin_points, roots, near=.002, far=.006):
+    """Weight per skin point of the painted scalp under strands: full next to a root, gone `far` metres from the nearest."""
+    d, _ = cKDTree(roots).query(skin_points, distance_upper_bound=far)
+    t = np.clip((far-d)/(far-near), 0, 1)
+    return t*t*(3-2*t)
+
+
 def build(candidate, out, *, motion=None, frame=1, scalp=None):
     """Writes the files above into `out` (a prepared scene) and returns what was made. motion: a native GNM motion directory; the hair is
     then made for its `frame`, in the scene's rest space, so the scene's own rigid head motion places it.
@@ -171,6 +179,8 @@ def build(candidate, out, *, motion=None, frame=1, scalp=None):
             raise ValueError(f'{scalp} holds {s.kind} strands, not scalp strands')
         s = thicken(s); arrays.update(_arrays('scalp', strands.pose(s, head), s)); arrays['scalp_colour'] = np.float32(_scalp_colour(candidate))
         on_scalp = len(s)
+        with np.load(out/'scene_assets.npz', allow_pickle=False) as scene:
+            arrays['scalp_under'] = undercoat(scene['skin_positions'].reshape(-1, 3), arrays['scalp_points'][:, 0]).astype(np.float32)
     np.savez_compressed(out/NAME, **arrays)
     if made or bristles is not None:
         _fade(candidate, out, z, exterior, made, replaced)
