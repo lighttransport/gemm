@@ -1,5 +1,7 @@
 """Scalp strands on a made-up spherical head; nothing comes from a MetaHuman asset."""
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
@@ -112,6 +114,29 @@ class CombedTest(unittest.TestCase):
         flow = scalp.combed(points, np.array([[0., 1., 0.]]*2), scalp.PARTS['left'], 0.)
         self.assertLess(flow[0, 2], -.9)                   # at the parting it covers the gap going back
         self.assertGreater(flow[1, 0], abs(flow[1, 2]))    # well beyond it, it still falls to the side
+
+
+class InputsTest(unittest.TestCase):
+    def test_missing_inputs_are_made_once(self):
+        calls = []
+        make = lambda what: lambda source, out: (calls.append(what), out.write_bytes(what.encode()))
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder); (folder/'portrait.png').write_bytes(b'face')
+            run = lambda **kw: scalp.inputs(folder, folder/'work', matte=make('cutout'), reconstruct=make('mesh'), **kw)
+            mesh, cutout = run()
+            self.assertEqual((mesh, cutout), run())
+            self.assertEqual(calls, ['cutout', 'mesh'])
+            (folder/'portrait.png').write_bytes(b'another face')
+            self.assertNotEqual(cutout, run()[1])                    # a changed portrait is cut out again
+            with self.assertRaises(ValueError):
+                run(mesh=mesh)
+
+    def test_a_failed_step_leaves_nothing_to_reuse(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder); (folder/'portrait.png').write_bytes(b'face')
+            with self.assertRaisesRegex(RuntimeError, 'nothing was written'):
+                scalp.inputs(folder, folder/'work', matte=lambda source, out: None)
+            self.assertEqual(list((folder/'work').iterdir()), [])
 
 
 class NapeTest(unittest.TestCase):

@@ -1,15 +1,20 @@
 """Scalp strands from one portrait: grown from the fitted head's skin inside the hair shape of a mesh of the same photo.
 
-Inputs come from elsewhere: the pipeline's fitted GNM head and camera, its learnt hair layer, a cut-out of the person and
-Pixal3D's mesh of that cut-out. Steps: place the mesh by the depth of the bare face; decide which of its surface is hair;
+Inputs: the pipeline's candidate folder (fitted GNM head and camera, learnt hair layer, portrait). `grow` makes the cut-out
+of the person (BiRefNet, CPU) and Pixal3D's mesh of it (GPU, waits for the lock) unless they are given, and keeps both for
+the next run; making the cut-out needs torchvision (tmp/vhuman-rocm-venv). Steps: place the mesh by the depth of the bare face; decide which of its surface is hair;
 fill that shape inwards towards the skin; estimate the hair length from it; grow strands away from the crown and down.
 
 Loose hair only. Updos, ponytails, braids and curls are not modelled, and the direction is a rule, not read from the photo.
 
     python -m server.vhuman.hair.scalp fit                      # length model from the installed MetaHuman grooms (local)
+    python -m server.vhuman.hair.scalp grow CANDIDATE -o strands.npz          # inputs kept in strands.work/
+    #   when it makes them: LD_LIBRARY_PATH=$(tmp/vhuman-rocm-venv/bin/python -m server.vhuman.rocm_runtime), same python
     python -m server.vhuman.hair.scalp grow CANDIDATE MESH.glb CUTOUT.png -o strands.npz
 """
 import argparse
+import hashlib
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -377,11 +382,64 @@ def groom_row(style, most=6000):
     return dict(features(head, head.low+np.argwhere(edge)*V), length=float(np.median(strands.lengths(p))))
 
 
+def matte(portrait, out):
+    """The portrait with BiRefNet's person mask as alpha."""
+    if importlib.util.find_spec('torchvision') is None:
+        raise SystemExit('making the cut-out needs torchvision: run with tmp/vhuman-rocm-venv/bin/python, or give MESH and CUTOUT')
+    from PIL import Image
+    from ..gpu import MODELS_ROOT
+    from ..reconstruction.mv_qwen import _foreground_alpha
+    image = Image.open(portrait).convert('RGB')
+    alpha = _foreground_alpha(image, f'{MODELS_ROOT}/BiRefNet')
+    Image.fromarray(np.dstack([np.asarray(image), np.uint8(alpha*255+.5)])).save(out, format='PNG')
+
+
+def pixal3d_mesh(cutout, out):
+    """Pixal3D's mesh of the cut-out. Holds both GPU locks, so it waits for other GPU jobs."""
+    import fcntl
+    from .. import baseline, gpu
+    from ..skin_estimator.guard import QWEN_LOCK
+    QWEN_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with QWEN_LOCK.open('a+') as lock:
+        print('waiting for the GPU, then running Pixal3D (some minutes)', flush=True)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with gpu.device_session(gpu.PIXAL3D_MIN_FREE_MIB):
+            baseline.run_pixal3d(Path(cutout), Path(out), Path(out).parent/'pixal3d', 'preview')
+
+
+def _made(source, out, make):
+    """`out`, made from `source` if it is not there yet; a broken run leaves no `out` behind."""
+    if out.is_file():
+        return out
+    partial = out.with_name('partial-'+out.name)
+    partial.unlink(missing_ok=True)
+    make(source, partial)
+    if not partial.is_file():
+        raise RuntimeError(f'nothing was written for {out}')
+    partial.replace(out)
+    return out
+
+
+def inputs(candidate, work, mesh=None, cutout=None, *, matte=matte, reconstruct=pixal3d_mesh):
+    """(mesh, cutout) paths; what is not given is made in `work`, named by the hash of what it was made from."""
+    if mesh is not None and cutout is None:
+        raise ValueError('a mesh needs the cut-out it was made from')
+    work = Path(work); work.mkdir(parents=True, exist_ok=True)
+    name = lambda kind, source, suffix: work/f'{kind}-{hashlib.sha256(Path(source).read_bytes()).hexdigest()[:12]}{suffix}'
+    if cutout is None:
+        portrait = Path(candidate)/'portrait.png'
+        cutout = _made(portrait, name('cutout', portrait, '.png'), matte)
+    if mesh is None:
+        mesh = _made(cutout, name('mesh', cutout, '.glb'), reconstruct)
+    return Path(mesh), Path(cutout)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='command', required=True)
     fit = sub.add_parser('fit'); fit.add_argument('-o', '--out', type=Path, default=LENGTH_MODEL)
-    run = sub.add_parser('grow'); run.add_argument('candidate', type=Path); run.add_argument('mesh', type=Path); run.add_argument('cutout', type=Path)
+    run = sub.add_parser('grow'); run.add_argument('candidate', type=Path); run.add_argument('mesh', type=Path, nargs='?'); run.add_argument('cutout', type=Path, nargs='?')
+    run.add_argument('--work', type=Path, help='where the cut-out and mesh are kept; default: next to the output')
     run.add_argument('-o', '--out', type=Path, required=True); run.add_argument('--length', type=float, help='metres; otherwise estimated')
     run.add_argument('--side-length', type=float, help='metres at the sides and back; --length is then the top')
     run.add_argument('--part', choices=sorted(PARTS), help='comb from a parting on the person\'s own left or right')
@@ -401,12 +459,15 @@ def main(argv=None):
         print(f'{args.out}: {len(rows)} styles')
         return
     from PIL import Image
-    v, triangles, camera, hair_mask, face_mask = load_candidate(args.candidate)
-    cutout = np.asarray(Image.open(args.cutout).convert('RGBA'))
     if args.length is None and not args.model.is_file():
         raise SystemExit(f'{args.model} is missing: run `python -m server.vhuman.hair.scalp fit`, or give --length')
+    if args.mesh and not args.cutout:
+        ap.error('a mesh needs the cut-out it was made from')
+    v, triangles, camera, hair_mask, face_mask = load_candidate(args.candidate)
+    mesh, cutout_path = inputs(args.candidate, args.work or args.out.with_suffix('.work'), args.mesh, args.cutout)
+    cutout = np.asarray(Image.open(cutout_path).convert('RGBA'))
     model = None if args.length else json.loads(args.model.read_text())
-    bound, report = from_photo(v, triangles, camera, args.mesh, cutout, hair_mask, face_mask, model=model, length=args.length,
+    bound, report = from_photo(v, triangles, camera, mesh, cutout, hair_mask, face_mask, model=model, length=args.length,
                                part=args.part, side_length=args.side_length)
     bound.save(args.out)
     print(json.dumps(report))

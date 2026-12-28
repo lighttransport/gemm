@@ -659,3 +659,12 @@ recover it (differences within .01); 30 mm was picked, keeping nearly all of Had
 chosen on these four and Hadfield, so these are not held-out numbers. `--part` doubles the direction error on long hair
 and is now refused above 7 cm (a chosen value: Hadfield is 4.5 cm, the shortest portrait about 10 cm). No other short
 cut has been tried.
+
+## `grow` from the candidate folder alone (2026-12-29)
+
+`scalp grow CANDIDATE -o strands.npz` now makes the cut-out (BiRefNet, CPU) and the Pixal3D mesh (GPU, under the lock)
+and keeps them in `strands.work/`, named by the hash of their source, so a second run does not repeat them. Making the
+cut-out needs torchvision: use `tmp/vhuman-rocm-venv` with the library path from `server.vhuman.rocm_runtime`. Given
+kept files, the CPU environment is enough. Hadfield: 445 s the first time, 101 s again; the cut-out is pixel for pixel
+the hand-made one. The mesh is not the same as the one of 2026-12-26 (236k vertices then, 190k now, same cut-out and
+seed; cause not checked). The strands from both agree on the two outline measures by a few mm; not re-rendered.
