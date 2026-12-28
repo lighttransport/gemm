@@ -78,6 +78,30 @@ class CalibratedArgsTest(unittest.TestCase):
     def test_fixture_excludes_other_ear_inputs(self):
         self.check('--ear-calibrated', 'f.json', '--ear-views', 'v.json')
 
+    def test_resume_records_lid_fit(self):
+        import json, os, tempfile
+        from pathlib import Path
+        from unittest import mock
+        from server.vhuman.agentic import reconstruct
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(reconstruct, 'geometry', return_value={'views': [], 'candidate': 'c'}), \
+                mock.patch('server.vhuman.reconstruction.framing.prepare', return_value={'front': 'x.png', 'full': 'x.png'}), \
+                mock.patch.object(reconstruct.observations, 'sha256', return_value='0'):
+            def run(out, *extra, lid=None):
+                with mock.patch.dict(os.environ, {} if lid is None else {'VHUMAN_LID_FIT': lid}):
+                    if lid is None:
+                        os.environ.pop('VHUMAN_LID_FIT', None)
+                    reconstruct.main(['--front', 'x.png', '--out', out, '--no-ear-prior', '--stage', 'geometry', *extra])
+                return json.loads((Path(out)/'config.json').read_text())
+            plain, fitted = d+'/plain', d+'/fitted'
+            self.assertNotIn('lid_fit', run(plain))
+            self.assertNotIn('lid_fit', run(plain, '--resume'))          # existing work dirs still resume
+            self.assertIs(run(fitted, lid='1').get('lid_fit'), True)
+            self.assertIs(run(fitted, '--resume', lid='1').get('lid_fit'), True)
+            for args, lid in (((fitted, '--resume'), '0'), ((plain, '--resume'), '1')):
+                with self.assertRaisesRegex(ValueError, 'resume configuration or input mismatch'):
+                    run(*args, lid=lid)
+
 
 class EarMasksTest(unittest.TestCase):
     def test_sam3_cache_cleanup_and_pick(self):
