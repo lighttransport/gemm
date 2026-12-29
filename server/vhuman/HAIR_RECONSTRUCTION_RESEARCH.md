@@ -719,3 +719,11 @@ Two strands had roots on the forehead, apart from all others; the paint under th
 dark spot. `from_shape` now drops roots in groups of fewer than 8 that are more than 6 mm (or four root spacings) from
 the rest: 22 of 6000 strands for `varas`. Render: the spot is gone at yaw 0 and -40 (`spot.png`). `hadfield` was not
 re-rendered and the synthetic scores were not re-run.
+
+### Strands hanging past the ears (fixed 2026-12-30)
+
+Roots sat on the ears: the photo's mask kept them off the visible ear, but where the photo shows no skin the usual scalp
+area (and the guessed nape) covers the ear too. Ear skin (within 6 mm of an ear vertex) now gets no roots. Roots nearest
+an ear vertex: 146 to 0 (`varas`), 147 to 0 (`hadfield`); strands far out beside an ear: 135 to 7 and 125 to 20, the
+rest rooted in front of the ears. Renders: the tufts are gone on both (`sheet_ear.png`, `ears.png`). Sideburns look much
+as before by eye. The synthetic scores were not re-run.

@@ -280,6 +280,8 @@ def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, 
         g = load_gnm()['groups']['ears']; ears = vertices[g & np.isfinite(vertices).all(1)]
         seen = mirrored((head.q-frame.ears)@frame.level.T, *photo(head.q, head.n))
         volume, allowed = root_area(head, volume, prior, *seen, ears)
+        on_ear = cKDTree(ears).query(head.q)[0] < .006      # also where the photo does not show the ear
+        allowed = allowed & ~on_ear
         if part:    # the mesh can end below the photo's hair outline: over the top, the shape may reach up to it
             above = np.flatnonzero((head.out.reshape(-1) <= TOP_REACH) & ~head.inside.reshape(-1) & (head.normal.reshape(-1, 3)[:, 1] > .6))
             volume.reshape(-1)[above[photo(head.centres()[above], head.normal.reshape(-1, 3)[above])[1]]] = True
@@ -287,7 +289,7 @@ def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, 
     if part and side_length is not None and photo is not None:
         # Short hair: neither the photo nor the mesh shows the back of the neck, so it is guessed: the usual scalp area,
         # thinning and getting shorter towards its lower edge.
-        nape = prior & ~seen[0] & (((head.q-frame.ears)@frame.level.T)[:, 2] < -.02) & ~allowed
+        nape = prior & ~seen[0] & (((head.q-frame.ears)@frame.level.T)[:, 2] < -.02) & ~allowed & ~on_ear
         low = np.flatnonzero((head.out.reshape(-1) <= .006) & ~head.inside.reshape(-1))
         d, _ = cKDTree(head.q[nape]).query(head.centres()[low], distance_upper_bound=.007) if nape.any() else (np.full(len(low), np.inf), None)
         volume.reshape(-1)[low[np.isfinite(d)]] = True
