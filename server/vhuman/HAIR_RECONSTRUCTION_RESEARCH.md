@@ -712,3 +712,10 @@ fixed gain does not work, and no way to pick it automatically has been tried. Re
 The pixel mix is now in `hair/face.py`, with a default gain of 1.5 and `VHUMAN_SCALP_HAIR_GAIN` to set it per person
 (`varas`: 2.1). Renders with it reproduce the trial numbers for both (`sheet_new.png`). By eye, 1.5 leaves the top
 highlights on `hadfield` a little light.
+
+### Dark spot on the forehead (`varas`, fixed 2026-12-30)
+
+Two strands had roots on the forehead, apart from all others; the paint under them (6 mm round each root) showed as a
+dark spot. `from_shape` now drops roots in groups of fewer than 8 that are more than 6 mm (or four root spacings) from
+the rest: 22 of 6000 strands for `varas`. Render: the spot is gone at yaw 0 and -40 (`spot.png`). `hadfield` was not
+re-rendered and the synthetic scores were not re-run.

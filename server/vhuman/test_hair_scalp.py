@@ -173,5 +173,13 @@ class ColourTest(unittest.TestCase):
         np.testing.assert_allclose(two, np.minimum(one*2, .8))
 
 
+class StrayRootTest(unittest.TestCase):
+    def test_a_few_roots_apart_are_dropped_and_a_patch_is_kept(self):
+        grid = lambda x, n: np.stack(np.meshgrid(np.arange(n)*.002+x, np.arange(n)*.002, [0.]), -1).reshape(-1, 3)
+        roots = np.concatenate([grid(0, 10), grid(.05, 3), grid(.1, 2)])       # 100 roots, a patch of 9, a stray 4
+        keep = scalp.joined(roots)
+        self.assertEqual((keep[:109].all(), keep[109:].any()), (True, False))
+
+
 if __name__ == '__main__':
     unittest.main()

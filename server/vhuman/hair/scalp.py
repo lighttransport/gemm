@@ -21,6 +21,8 @@ from pathlib import Path
 
 import numpy as np
 from scipy import ndimage as nd
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from ..body import hair_shell as hs
@@ -217,6 +219,17 @@ OVERHANG = .03                  # how far beyond the usual scalp area the photo 
 PART_LONGEST = .07              # combing from a parting is for short hair; longer is refused (m)
 
 
+def joined(roots, near=.006, least=8):
+    """Bool per root: False for the few that stand apart, which paint a dark spot on bare skin. A group is kept when it has
+    `least` roots, or is the largest; roots are one group when closer than `near` (more when roots are sparse)."""
+    tree = cKDTree(roots)
+    near = max(near, 4*float(np.median(tree.query(roots, 2)[0][:, 1])))
+    pairs = tree.query_pairs(near, output_type='ndarray')
+    group = connected_components(coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), (len(roots),)*2), directed=False)[1]
+    size = np.bincount(group)
+    return (size[group] >= least) | (group == size.argmax())
+
+
 def root_area(head, volume, prior, shown, hair, ears):
     """(volume, bool per surface sample: may grow a root). Where the photo shows the scalp (`shown`) its hair mask (`hair`)
     decides, so the hairline is the photo's; elsewhere the usual scalp area does. A thin layer is added to the hair shape
@@ -290,12 +303,13 @@ def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, 
     if part:
         often[nape[under]] *= nape_taper(ups[nape[under]])[0]
     pick = np.random.default_rng(3).choice(under, count, p=often/often.sum())
+    pick = pick[joined(head.q[pick])]
     top = on_top(head.n[pick]); short = length if side_length is None else side_length
     lengths = short+(length-short)*top
     if part:
         lengths = np.where(nape[pick], short*nape_taper(((head.q[pick]-frame.ears)@frame.level.T)[:, 1])[1], lengths)
     made = grow(head, volume, head.q[pick], head.n[pick], crown, lengths, np.random.default_rng(5), part=part)
-    return made, dict(length_m=round(float(length), 4), length_estimated=estimated, strands=count,
+    return made, dict(length_m=round(float(length), 4), length_estimated=estimated, strands=len(pick),
                       side_length_m=None if side_length is None else round(float(side_length), 4), part=part)
 
 
