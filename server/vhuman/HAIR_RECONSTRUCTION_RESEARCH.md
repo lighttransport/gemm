@@ -665,6 +665,11 @@ cut has been tried.
 `scalp grow CANDIDATE -o strands.npz` now makes the cut-out (BiRefNet, CPU) and the Pixal3D mesh (GPU, under the lock)
 and keeps them in `strands.work/`, named by the hash of their source, so a second run does not repeat them. Making the
 cut-out needs torchvision: use `tmp/vhuman-rocm-venv` with the library path from `server.vhuman.rocm_runtime`. Given
-kept files, the CPU environment is enough. Hadfield: 445 s the first time, 101 s again; the cut-out is pixel for pixel
-the hand-made one. The mesh is not the same as the one of 2026-12-26 (236k vertices then, 190k now, same cut-out and
-seed; cause not checked). The strands from both agree on the two outline measures by a few mm; not re-rendered.
+kept files, the CPU environment is enough. Hadfield: 445 s the first time, 101 s again. The new cut-out differs from the
+hand-made one in 8 alpha pixels by 1/255, and its mesh is not the one of 2026-12-26 (190k vertices against 236k).
+
+Why, checked 2026-12-29: Pixal3D repeats itself byte for byte. On the hand-made cut-out it reproduced the 12-26 mesh
+exactly, twice. The same cut-out with ROCm 10.1 in place of 10.2 gave a third mesh (generation differs from the first
+stage). So the output is very sensitive to tiny changes of input or library, and a fixed seed only repeats a run with
+both unchanged. Why the cut-outs differ in those 8 pixels was not checked. Strands from the 12-26 and new meshes agree
+on the two outline measures by a few mm; not re-rendered. Keep the kept `strands.work/` files to repeat a result.
