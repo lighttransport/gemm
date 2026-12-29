@@ -673,3 +673,17 @@ exactly, twice. The same cut-out with ROCm 10.1 in place of 10.2 gave a third me
 stage). So the output is very sensitive to tiny changes of input or library, and a fixed seed only repeats a run with
 both unchanged. Why the cut-outs differ in those 8 pixels was not checked. Strands from the 12-26 and new meshes agree
 on the two outline measures by a few mm; not re-rendered. Keep the kept `strands.work/` files to repeat a result.
+
+### Second real photo with short hair (`varas`, 2026-12-29)
+
+`grow` ran from the candidate folder with no hand work (468 s, face depth error 0.9 mm, estimated length 4.9 cm).
+
+- **No settings:** wrong style. The hair falls forward as a fringe, the photo's is brushed up and across, and from the
+  side a bare patch shows at the back of the crown.
+- **`--part left --length .035 --side-length .012`** (read off the photo by eye): the style is close. The worst dip
+  below the photo's top outline is 0.9 mm (1.3 mm without settings), a fit to the same photo. The nape is a guess.
+- **Faults, by eye:** the silver top is lost and the hair is a flat dark blue-grey; a dark spot sits on the forehead by
+  the hairline (also without settings; cause not checked); the lower back is patchy with skin showing through; a few
+  strands stick out past the ear.
+- So the length and parting settings carry over to a second short cut, but still need a person to choose them, and the
+  colour handling does not carry over. Renders (not in git): `tmp/hair/scalp/varas/render/sheet_part.png`.
