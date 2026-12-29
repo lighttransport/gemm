@@ -757,3 +757,18 @@ With no parting nothing moved by more than .01 on any subject. With a parting th
 These are long styles, which `grow --part` refuses; the script lifted that limit, so the parting rows only show that the
 method did not move, not that it works. The extra hairs of `face.cover` are added at render time and are not scored.
 Nothing here tests short hair.
+
+### Parting and lengths from the photo: tried, not good enough (2026-12-30)
+
+Test: ten MetaHuman short styles (1.5 to 8 cm, not curly), drawn from the front with our preview renderer, which is far
+cleaner than a photo.
+
+- **Parting** from the slant of the top hair (Gabor orientation): right on 5 of the 7 styles whose top flows sideways.
+  Guessing "left" every time also scores 5 of these 7, and the styles with no side give a slant too. Not usable as is.
+- **Lengths** from how far the hair outline stands out from the head (leave one out): top typical factor off 1.42,
+  sides 1.35; a constant guess gives 1.22 and 1.15. Worse than not looking: outline height follows the styling more
+  than the length.
+- On the two photos it gives left parting (matches the by-eye choice) and 5.4 / 2.9 cm (`hadfield`, by eye 4.5 / 1.8)
+  and 5.0 / 1.7 cm (`varas`, by eye 3.5 / 1.2). By-eye values are not true lengths.
+
+Nothing was changed in `grow`; `--part`, `--length` and `--side-length` stay hand settings.
