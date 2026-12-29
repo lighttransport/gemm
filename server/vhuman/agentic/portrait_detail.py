@@ -192,7 +192,8 @@ def sides(candidate, detail, out):
                 ear_texels=int(ears.sum()), observed_ear_texels=int((observed[valid] & ears).sum()))
 
 
-def assemble(candidate, root, out, *, photo=None, light=None):
+def assemble(candidate, root, out, *, photo=None, light=None, eye_appearance_v2=False,
+             periocular_detail=False, eye_hair_v2=False):
     """Build a separate, provenance-checked candidate and shared optical plate. photo: the front portrait, for the pupils and the colour of the iris; light: its HDR light map."""
     import shutil
     from ..reconstruction.observations import sha256
@@ -253,14 +254,45 @@ def assemble(candidate, root, out, *, photo=None, light=None):
             iris_colour.apply(eyes_dir, picture, head['eyes'], head['eye_params'], seen_light)
         except ValueError as error:                                    # the eyes keep the first estimate
             print(f'Pupil and iris colour not measured: {error}', flush=True)
+        if eye_appearance_v2 or periocular_detail or eye_hair_v2:
+            from . import eye_bench, eye_observation, eye_appearance, eye_region
+            try:
+                rings = eye_bench.rings_of(picture)
+            except ValueError as error:
+                return dict(completion, eye_region_skipped=str(error))
+            from ..face_parsing import FaceParser
+            with FaceParser() as parser:
+                labels, certainty = parser.predict(picture)
+            reject = np.isin(labels, (0, 2, 3, 6, 17, 18)) & (certainty > .6)
+            if eye_appearance_v2:
+                linear = lid_shade_fit.linear(picture)
+                observations = {}
+                for eye in head['eyes']:
+                    side = eye['side']
+                    mask = lid_shade_fit.ring_mask(rings[side], picture.shape[:2])
+                    if np.count_nonzero(mask & (labels == 6)) > .05*mask.sum():
+                        observations[side] = dict(reason='glasses across eye opening')
+                    else:
+                        observations[side] = eye_observation.observe(linear, mask & ~reject, (*eye['center'], eye['radius']))
+                eye_appearance.apply(root, eyes_dir, head, observations)
+            if periocular_detail or eye_hair_v2:
+                eye_region.build(dst, picture, rings, relief=periocular_detail, hair=eye_hair_v2, reject=reject)
     return completion
 
 
 def scene_assets(root, out):
     import shutil
     from ..reconstruction.offline_assets import prepare
-    scene = prepare(root/'assets/candidate', out, head_fit=root/'geometry/fit.json',
-                    eyes=root/'assets/optical', fit_eyes=True, include_hair=False)
+    candidate = root/'assets/candidate'
+    optical = root/'assets/optical'
+    appearance = json.loads((optical/'eyes.json').read_text()).get('appearance_v2')
+    scene = prepare(candidate, out, head_fit=root/'geometry/fit.json',
+                    eyes=optical, fit_eyes=True, include_hair=False,
+                    material_overrides=dict(peri_meniscus=1., peri_margin=1., peri_caruncle=1.) if appearance else None)
+    region = candidate/'eye_region.json'
+    if region.is_file() and 'lashes' in json.loads(region.read_text()):
+        from ..hair.face import build
+        scene['face_hair'] = build(candidate, out, eyes_only=True)
     for name in ('skin_detail.npz', 'skin_detail.json', 'wrinkle_library.json'):
         shutil.copyfile(root/'skin'/name, out/name)
     scene['detail'] = json.loads((out/'skin_detail.json').read_text())

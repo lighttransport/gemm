@@ -1,7 +1,7 @@
 """Eyelashes on the edge of the eye openings of a GNM head.
 
-Their shape is not read from the photo, where single lashes are a pixel wide or less: counts, lengths and curl are general anatomical
-values (our own numbers), and the strands are marked as not observed. Each is rooted on the lid edge and turns with the lid, so it follows blinks.
+Optional measurements adjust groups along each lid. Individual hairs remain anatomical
+priors and the strands are marked as unobserved. Each is rooted on the lid edge and turns with the lid, so it follows blinks.
 """
 import numpy as np
 
@@ -75,18 +75,26 @@ def pose(s, head, bind, triangles):
     return in_front(q, head, np.asarray(triangles), whole=True)
 
 
-def lashes(vertices, triangles, *, eyes=(), colour=(.012, .008, .006), seed=0, length=1., amount=1.):
+def lashes(vertices, triangles, *, evidence=None, eyes=(), colour=(.012, .008, .006), seed=0, length=1., amount=1.):
     """Strands of both eyes, upper and lower, on this head. eyes: (centre, radius) spheres the lashes stay outside of. length and amount scale the usual values."""
     rng = np.random.default_rng(seed); v = np.asarray(vertices, float); triangles = np.asarray(triangles); rings = openings(v, triangles)
     third = {}
     for a, b, c in triangles:
         for x, y, z in ((a, b, c), (b, c, a), (c, a, b)):
             third[min(x, y), max(x, y)] = z
-    roots, corners, weights = [], [], []
+    roots, corners, weights, widths = [], [], [], []
     for (side, lid), path in rings.items():
         count, lengths, (a0, a1) = LIDS[lid]; n = int(round(count*amount))
+        segments = (evidence or {}).get('left' if side > 0 else 'right', {}).get(lid, [])
+        if any(segments):
+            density = np.array([(item or {}).get('density', 1.) for item in segments])
+            n = int(round(n*density.mean()))
         line = v[path]; step = np.linalg.norm(np.diff(line, axis=0), axis=1); run = np.r_[0, np.cumsum(step)]; total = run[-1]
-        s = np.clip(INNER+(1-INNER)*(np.arange(n)+rng.uniform(-.3, 1.3, n))/n, 0, .995); k = np.clip(np.searchsorted(run, s*total, 'right')-1, 0, len(step)-1); u = (s*total-run[k])/step[k]
+        s = np.clip(INNER+(1-INNER)*(np.arange(n)+rng.uniform(-.3, 1.3, n))/n, 0, .995)
+        if any(segments):
+            cumulative = np.r_[0, np.cumsum(density)]
+            s = np.interp((s-INNER)/(1-INNER), cumulative/cumulative[-1], np.linspace(INNER, .995, len(cumulative)))
+        k = np.clip(np.searchsorted(run, s*total, 'right')-1, 0, len(step)-1); u = (s*total-run[k])/step[k]
         at = line[k]*(1-u[:, None])+line[k+1]*u[:, None]
         centre = v[np.r_[rings[side, 'upper'], rings[side, 'lower']]].mean(0)
         t = line[k+1]-line[k]; t /= np.linalg.norm(t, axis=1, keepdims=True)
@@ -94,10 +102,22 @@ def lashes(vertices, triangles, *, eyes=(), colour=(.012, .008, .006), seed=0, l
         # outer lashes swing towards the temple; lashes stand in uneven clumps whose tips meet
         many = max(n//6, 1); clump = np.clip((s*many+rng.uniform(-.7, .7, n)).astype(int), 0, many-1); lean = np.radians(np.interp(s, [0, .5, 1], [-8, 4, 34])+rng.normal(0, 8, many)[clump])
         # ahead, up and out are the head's, level, not the lid's: taken from the sloping edge, lashes tip down and cross the eye towards the corners
+        def local(key, default):
+            centres = np.linspace(.17, .89, len(segments))
+            return np.interp(s, centres, [(v or {}).get(key, default) for v in segments])
+        if any(segments):
+            lean += np.radians(local('angle', 0.))
+            widths.append(local('width', 1.))
+        else:
+            widths.append(np.ones(n))
         forward = np.column_stack([side*np.sin(lean), np.zeros(n), np.cos(lean)]); upward = np.array([0, 1., 0])
         long = np.interp(s, [0, .66, 1], lengths)*1e-3*length*np.exp(rng.normal(0, .22, n))*rng.uniform(.8, 1.2, many)[clump]
         root = at+[0, 0, 1.5e-4]+away*rng.uniform(0, 6e-4, (n, 1))                                                              # in a band, not one row
         f = np.linspace(0, 1, POINTS-1); angle = np.radians(a0+(a1-a0)*f+rng.normal(0, 7, (n, 1))+rng.normal(0, 5, (many, 1))[clump])
+        if any(segments):
+            reach = local('length', 1.)
+            long *= reach
+            angle += np.radians(35*(reach-1))[:, None]*f*(1 if lid == 'upper' else -1)
         if lid == 'lower':
             angle = np.clip(angle, np.radians(-40.), np.radians(-2.))   # lower lashes stay down, never back up or into the face
         d = forward[:, None]*np.cos(angle)[..., None]+upward*np.sin(angle)[..., None]
@@ -112,4 +132,4 @@ def lashes(vertices, triangles, *, eyes=(), colour=(.012, .008, .006), seed=0, l
         for edge, share in zip(k, u):
             a, b = int(path[edge]), int(path[edge+1]); corners.append((a, b, third[min(a, b), max(a, b)])); weights.append((1-share, share, 0.))
     q = in_front(np.concatenate(roots), v, triangles); taper = np.linspace(1, .15, POINTS)**.7
-    return strands.attach(q, v, np.array(corners), np.array(weights), width=WIDTH*taper[None], colour=colour, observed=False, kind='lash')
+    return strands.attach(q, v, np.array(corners), np.array(weights), width=WIDTH*taper[None]*np.concatenate(widths)[:, None], colour=colour, observed=False, kind='lash')

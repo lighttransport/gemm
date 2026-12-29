@@ -4,8 +4,8 @@
                             and, when a scalp strand file is given, scalp_points, _width, _colour
     face_facial_hair.png    the facial hair layer without the parts that are now strands, so no hair is drawn twice
 
-Brows come from the photo (only when the candidate has the learned hair coverage), moustache and beard from the facial hair layer
-(their shape is guessed); lashes are guessed from anatomy.
+Brows use learned coverage or optional parsed contrast. Lashes use anatomy with optional
+photo measurements per segment. Moustache and beard use the facial hair layer.
 """
 import json
 from pathlib import Path
@@ -37,24 +37,54 @@ def _balls(z, neutral, triangles):
     return out
 
 
-def _brows(candidate, z, full, skin, exterior):
+def brow_fallback(photo, facial):
+    """For a legacy skin bake, recover only local hair contrast within parsed brows."""
+    import cv2
+    luma = np.float32(photo)@np.float32([.2126, .7152, .0722])
+    light = cv2.GaussianBlur(luma, (0, 0), max(2., len(photo)*.006))
+    relative = luma/np.maximum(light, .025)
+    alpha = np.clip((.95-relative)*1.6, 0, .8)*np.clip((facial-.55)*3, 0, 1)
+    tone = np.clip(photo/np.maximum(light[..., None], .025)*.14, .01, .35)
+    return tone, alpha
+
+
+def _brows(candidate, z, full, skin, exterior, *, local_density=False):
     """{side: Strands} grown from the photo, and the report."""
     from ..reconstruction import facial_hair as fh
     from ..reconstruction.reference import Camera, srgb_to_linear
     files = ('view_0.png', 'learned_colour_0.png', 'learned_hair_0.png', fh.NAME)
-    if not all((candidate/f).is_file() for f in files):
+    learned = all((candidate/f).is_file() for f in files)
+    if not learned and (not local_density or not (candidate/'portrait.png').is_file()):
         return {}, dict(status='no learned hair coverage in the candidate')
-    camera = Camera.from_dict(json.loads((candidate/'manifest.json').read_text())['geometry']['fitted_cameras'][0])
+    from ..reconstruction.reference import photo_camera
+    camera = Camera.from_dict(photo_camera(candidate))
     read = lambda f: np.asarray(Image.open(candidate/f).convert('RGB'), np.float32)/255
-    photo, bare = srgb_to_linear(read('view_0.png')), srgb_to_linear(read('learned_colour_0.png'))
-    facial, scalp, head = np.moveaxis(read('learned_hair_0.png'), -1, 0); colour, alpha = fh.matte(photo, bare, facial, fh.face_seen(facial, scalp, head))
+    if learned:
+        photo, bare = srgb_to_linear(read('view_0.png')), srgb_to_linear(read('learned_colour_0.png'))
+        facial, scalp, head = np.moveaxis(read('learned_hair_0.png'), -1, 0)
+        colour, alpha = fh.matte(photo, bare, facial, fh.face_seen(facial, scalp, head))
+    else:
+        from ..face_parsing import FaceParser
+        photo = np.asarray(Image.open(candidate/'portrait.png').convert('RGB'))
+        with FaceParser() as parser:
+            labels, certainty = parser.predict(photo)
+        facial = np.isin(labels, [2, 3])*certainty
+        colour, alpha = brow_fallback(srgb_to_linear(np.float32(photo)/255), facial)
     spread = lambda w: np.bincount(np.flatnonzero(exterior), w, len(full))
     lids = spread(fh.off_lids()); made, report = {}, {}
     for side, label, weight in zip((1, -1), ('left', 'right'), fh.brow_area()):
         area = spread(weight); centre = (full*area[:, None]).sum(0)/area.sum(); p = patch(camera, full, skin, centre, (.036, .021))
         mix = lambda w: (w[p.corners]*p.weights).sum(-1)
         cover = np.clip(p.cut(alpha), 0, 1)*np.clip(mix(area)*2, 0, 1)*mix(lids)*brow_only(np.clip(p.cut(facial), 0, 1), mix(area))
+        if local_density:
+            import cv2
+            # Reduce soft coverage from cast shadows, preserve strong local hair evidence.
+            matte = np.clip(p.cut(facial), 0, 1)
+            level = cv2.GaussianBlur(matte, (0, 0), max(.8, p.scale*.0007))
+            cover = np.clip(cover*np.clip(.8+.5*level+.25*(matte-level), .78, 1.22), 0, 1)
         s, report[label] = brow(p, cover, full, skin, side, colour=np.clip(p.cut(colour), 0, 1), amount=PHOTO_AMOUNT)
+        if local_density:
+            report[label]['coverage_source'] = 'learned' if learned else 'parsed brow contrast'
         if s is not None:
             made[label] = s
     return made, report
@@ -104,6 +134,9 @@ def _fade(candidate, out, z, exterior, grown, replaced=None):
     for k in np.flatnonzero(corner.max(1) > 0):
         cv2.fillConvexPoly(mask, np.round(uv[k]*[w, h]-.5).astype(np.int32), float(corner[k].mean()))
     mask = cv2.GaussianBlur(mask, (0, 0), w/1024)
+    if (candidate/'lash_replacement.png').exists():
+        lash_mask = np.asarray(Image.open(candidate/'lash_replacement.png').convert('L'), np.float32)/255
+        mask = np.maximum(mask, lash_mask)
     layer[..., 3] = np.round(layer[..., 3]*(1-np.clip(mask, 0, 1))).astype(np.uint8)
     Image.fromarray(layer).save(out/LAYER)
 
@@ -164,7 +197,7 @@ def _scalp_colours(candidate, s, full):
     return colour*np.exp(np.random.default_rng(12).normal(0, .15, len(s)))[:, None]
 
 
-def build(candidate, out, *, motion=None, frame=1, scalp=None):
+def build(candidate, out, *, motion=None, frame=1, scalp=None, eyes_only=False):
     """Writes the files above into `out` (a prepared scene) and returns what was made. motion: a native GNM motion directory; the hair is
     then made for its `frame`, in the scene's rest space, so the scene's own rigid head motion places it.
     scalp: a strand file from `scalp grow` for this candidate."""
@@ -183,18 +216,22 @@ def build(candidate, out, *, motion=None, frame=1, scalp=None):
         head = (moved-(joint-R@rest))@R                                    # undo the turn the scene applies to the whole object
 
     arrays, grown = {}, {}
-    made, report = _brows(candidate, z, full, skin, exterior)
+    config = candidate/'eye_region.json'
+    evidence = json.loads(config.read_text()).get('lashes') if config.is_file() else None
+    made, report = _brows(candidate, z, full, skin, exterior, local_density=evidence is not None)
     for label, s in made.items():
         grown[label] = (strands.pose(s, head), s)
-    s = lash.lashes(neutral, skin, eyes=_balls(z, neutral, triangles))
+    s = lash.lashes(neutral, skin, evidence=evidence, eyes=_balls(z, neutral, triangles))
     # lash.pose wants both heads in one head pose: take the pose out, judged by the skin above the brows
     top = np.flatnonzero(exterior & (neutral[:, 1] > neutral[lash.openings(neutral, skin)[1, 'upper'], 1].max()+.025))
     R, t = rigid(neutral[top], head[top]); q = lash.pose(s, (head-t)@R, neutral, skin)@R.T+t
     for label, (points, item) in list(grown.items())+[('lash', (q, s))]:
         name = label if label == 'lash' else 'brow_'+label
         arrays.update(_arrays(name, points, item))
+        if evidence is not None and label != 'lash':
+            arrays[name+'_colours'] = item.colour.astype(np.float32)
     lashes = len(s)
-    bristles, replaced, chin = _beard(candidate, z, full, skin, exterior)
+    bristles, replaced, chin = (None, None, None) if eyes_only else _beard(candidate, z, full, skin, exterior)
     for k, part in enumerate(beard.tones(bristles) if bristles is not None else ()):
         arrays.update(_arrays(f'beard_{k}', strands.pose(part, head), part))
     on_scalp = 0
@@ -208,6 +245,7 @@ def build(candidate, out, *, motion=None, frame=1, scalp=None):
         with np.load(out/'scene_assets.npz', allow_pickle=False) as scene:
             arrays['scalp_under'] = undercoat(scene['skin_positions'].reshape(-1, 3), arrays['scalp_points'][:, 0]).astype(np.float32)
     np.savez_compressed(out/NAME, **arrays)
-    if made or bristles is not None:
+    if (made or bristles is not None or (candidate/'lash_replacement.png').exists()) and (candidate/'skin_facial_hair.png').exists():
         _fade(candidate, out, z, exterior, made, replaced)
-    return dict(beard=chin, brows=report, brow_strands={k: len(v) for k, v in made.items()}, lash_strands=lashes, scalp_strands=on_scalp, lash_shape='guessed from anatomy, not observed')
+    measured = sum(bool(v) for side in (evidence or {}).values() for row in side.values() for v in row)
+    return dict(beard=chin, brows=report, brow_strands={k: len(v) for k, v in made.items()}, lash_strands=lashes, scalp_strands=on_scalp, lash_shape=f'{measured} photo-conditioned segments over anatomical prior' if measured else 'guessed from anatomy, not observed')

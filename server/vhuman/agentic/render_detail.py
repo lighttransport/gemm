@@ -40,6 +40,16 @@ def render(root, out, camera, device, budget, preview, *, ear_detail=False, fusi
             request = dict(out=tmp, camera=camera, device=backend, preset='draft', quality='full',
                            samples=8 if preview else 64, resolution=512 if preview else 1024)
             request['material_overrides'] = json.loads((root/'placement/report.json').read_text())['material_overrides']
+            scene = json.loads((work/'scene.json').read_text())
+            if scene.get('face_hair'):
+                request['face_hair'] = scene['face_hair']
+            optical = scene.get('optical_eyes', {}).get('personalization') or {}
+            if optical.get('appearance_v2'):
+                from .photo_light import eye_options
+                overrides = request['material_overrides'] = eye_options(root)['material_overrides']
+                for key, value in [('peri_meniscus', 1.), ('peri_margin', 1.), ('peri_caruncle', 1.),
+                                   ('eye_limbus_width', .16), ('eye_wet_coat', 1.)]:
+                    overrides.setdefault(key, value)
             if albedo_gain is not None:
                 request['albedo_gain'] = [float(v) for v in albedo_gain]
             if fusion:

@@ -80,6 +80,8 @@ def measure(photo, beauty, skin, rings, irises, truth=None):
     for side, ring in rings.items():
         ring = np.asarray(ring); width = float(np.linalg.norm(ring[OUTER]-ring[INNER])); want, got = truth[side] if truth else fill(ring), opening(skin, ring); row = out[side] = compare(want, got, width); eye = irises.get(side)
         if eye:
+            from . import eye_observation
+            row['visible'] = eye_observation.compare(photo, beauty, want, got, eye['want'], ring, lab)
             a, b = np.array(eye['want']), np.array(eye['got']); row.update(iris_off=float(np.linalg.norm(a[:2]-b[:2])/width*100), iris_size=float(b[2]/a[2]))
             for name, value in colours(photo, want, a[:2], a[2]).items():
                 other = colours(beauty, got, b[:2], b[2])[name]
@@ -106,7 +108,50 @@ def true_openings(path, camera, close, *, scale=8):
         return {s: cv2.remap(np.uint8(z[s]), *np.moveaxis(np.float32((at-z[s+'_origin'])*scale-.5), -1, 0), cv2.INTER_NEAREST) > 0 for s in RING}
 
 
-def run(root, photo, out, *, truth=None, candidate=None, light=None, original=None, samples=32, device='cpu', **render):
+def checked_openings(rgb, camera, close, rings, scale):
+    from ..reconstruction import lid_fit, lid_line
+    weights = lid_line.weights_file()
+    if weights:
+        try:
+            import torch
+        except ImportError:
+            weights = None
+    traces = lid_line.openings(rgb, {k: v/scale for k, v in rings.items()}, weights)
+    y, x = np.mgrid[:SIZE, :SIZE]+.5
+    points = move(np.stack([x, y], -1), close, camera)/scale
+    masks, reports = {}, {}
+    for side, (mask, box, report) in traces.items():
+        ring = rings[side]/scale
+        if report['source'] == 'network':
+            centre = (np.nonzero(mask)[1].mean()+.5)/lid_fit.ZOOM+box[0]
+            if abs(centre-ring[:, 0].mean()) > .09*np.ptp(ring[:, 0]):
+                report.update(source='tracker', reason='displaced trace')
+        if report['source'] == 'network':
+            grid = np.float32((points-box[:2])*lid_fit.ZOOM-.5)
+            masks[side] = cv2.remap(np.uint8(mask), grid, None, cv2.INTER_NEAREST) > 0
+        else:
+            masks[side] = fill(move(rings[side], camera, close))
+        reports[side] = report
+    return masks, reports
+
+
+def comparison(out, baseline, native_width):
+    from PIL import Image, ImageDraw
+    images = [np.asarray(Image.open(path).convert('RGB')) for path in
+              (out/'photo.png', baseline/'eyes.png', out/'eyes.png')]
+    images.append(np.uint8(np.minimum(255, 3*np.abs(images[1].astype(int)-images[2]))))
+    h, w = images[0].shape[:2]
+    for name, size in [('comparison', w), ('native', min(w, max(1, round(native_width))))]:
+        height = max(1, round(size*h/w))
+        sheet = Image.new('RGB', (max(240, size), 4*(height+22)), 'white')
+        for i, (label, image) in enumerate(zip(('Photo', 'Baseline', 'Candidate', 'Absolute change x3'), images)):
+            y = i*(height+22)
+            ImageDraw.Draw(sheet).text((4, y+3), label, fill='black')
+            sheet.paste(Image.fromarray(image).resize((size, height), Image.Resampling.LANCZOS), (0, y+22))
+        sheet.save(out/(name+'.png'))
+
+
+def run(root, photo, out, *, truth=None, candidate=None, light=None, original=None, samples=32, device='cpu', baseline=None, remeasure=False, **render):
     from PIL import Image, ImageDraw, ImageFont
     from ..metahuman.images import read_exr
     from ..reconstruction import offline_render
@@ -115,7 +160,11 @@ def run(root, photo, out, *, truth=None, candidate=None, light=None, original=No
     root, out = Path(root), Path(out); candidate = Path(candidate or root/'assets/candidate'); camera = photo_camera(candidate)
     rgb = np.asarray(Image.open(photo).convert('RGB')); full = np.asarray(Image.open(original).convert('RGB')) if original else rgb; rings = rings_of(rgb); k = 2*camera['cx']/rgb.shape[1]; rings = {s: r*k for s, r in rings.items()}
     close = closeup(camera, np.concatenate(list(rings.values()))); options = dict(eye_options(root), **render); hdri = Path(light or root/'light_v1/light.hdr')
-    done = (out/'render/truth.exr').is_file() and (out/'render/beauty.exr').is_file()                     # measure again without rendering again
+    done = remeasure and (out/'render/truth.exr').is_file() and (out/'render/beauty.exr').is_file()                     # measure again without rendering again
+    if remeasure and not (out/'render/render_result.json').is_file():
+        raise ValueError('remeasure requires a completed render')
+    if remeasure and not done:
+        raise ValueError('remeasure needs existing truth and beauty passes')
     if not done:
         offline_render.render(candidate, out/'render', device=device, preset='draft', quality='full', detail_preset='source', samples=samples, resolution=SIZE, skin_normal_map=True, include_hair=False, save_blend=False, truth=True,
                               head_fit=root/'geometry/fit.json', explicit_camera=dict(origin=close['origin'], rotation=close['rotation'], focal_px=close['focal'], size=[SIZE, SIZE]), lighting='hdri', hdri=hdri, hdri_up='y', exposure=0., **options)
@@ -123,16 +172,33 @@ def run(root, photo, out, *, truth=None, candidate=None, light=None, original=No
     fits = (json.loads((out/'render/scene.json').read_text()).get('optical_eyes') or {}).get('fitting') or {}; irises = {}
     for side, fit in fits.items():
         ok = fit['accepted']; irises[side] = {key: (*move(c, camera, close), r*close['focal']/camera['focal']) for key, c, r in (('want', fit['target_px'], fit['target_radius_px']), ('got', fit['center_after_px' if ok else 'center_before_px'], fit['radius_after_px' if ok else 'radius_before_px']))}
-    rings = {s: move(r, camera, close) for s, r in rings.items()}; skin = truth_skin(out/'render/truth.exr'); result = measure(picture, beauty, skin, rings, irises, true_openings(truth, camera, close) if truth else None)
+    if truth:
+        target, reports = true_openings(truth, camera, close), {s: dict(source='truth') for s in rings}
+    else:
+        target, reports = checked_openings(rgb, camera, close, rings, k)
+    rings = {s: move(r, camera, close) for s, r in rings.items()}; skin = truth_skin(out/'render/truth.exr'); result = measure(picture, beauty, skin, rings, irises, target)
+    for side in result:
+        result[side]['opening_reference'] = reports[side]
+    if all('offset_pct' in row.get('visible', {}) for row in result.values()):
+        def separation(key):
+            return np.subtract(*(result[s]['visible'][key]['circle'][:2] for s in ('left', 'right')))
+        delta = (separation('render')-separation('photo')).tolist()
+        for row in result.values():
+            row['visible']['binocular_delta_px'] = delta
     (out/'eyes.json').write_text(json.dumps(dict(eyes=result, rings={s: r.tolist() for s, r in rings.items()}, irises=irises), indent=1, default=float))
     crop = slice(int(SIZE*.3), int(SIZE*.7)); pair = [np.uint8(seen*255+.5), np.uint8(np.clip(beauty, 0, 1)**(1/2.2)*255+.5)]; font = ImageFont.load_default(18); sheet = Image.new('RGB', (2*SIZE+8, crop.stop-crop.start+30), 'white'); draw = ImageDraw.Draw(sheet)
-    for i, (label, im) in enumerate(zip(('photo; yellow = its lid line', 'render; yellow = the photo\'s lid line, cyan = its own'), pair)):
+    for i, (label, im) in enumerate(zip(('photo; yellow = tracker, cyan = evaluation mask', 'render; yellow = the photo\'s lid line, cyan = its own'), pair)):
         im = im.copy(); cv2.polylines(im, [np.int32(r*16) for r in rings.values()], True, (255, 220, 0), 1, cv2.LINE_AA, 4)
+        if not i:
+            for mask in target.values():
+                cv2.drawContours(im, cv2.findContours(np.uint8(mask), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0], -1, (0, 230, 255), 1)
         if i:
             for r in rings.values():
                 cv2.drawContours(im, cv2.findContours(np.uint8(opening(skin, r)), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0], -1, (0, 230, 255), 1)
         sheet.paste(Image.fromarray(im[crop]), (i*(SIZE+8), 28)); draw.text((i*(SIZE+8)+4, 4), label, fill='black', font=font)
     sheet.save(out/'lines.png'); [Image.fromarray(im[crop]).save(out/f'{name}.png') for name, im in zip(('photo', 'eyes'), pair)]
+    if baseline:
+        comparison(out, Path(baseline), SIZE*camera['focal']/close['focal']*full.shape[1]/(2*camera['cx']))
     return result
 
 
@@ -148,9 +214,11 @@ def truth_skin(path):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__); p.add_argument('root', type=Path); p.add_argument('--photo', required=True); p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--baseline', type=Path, help='baseline bench folder for labelled comparisons')
+    p.add_argument('--remeasure', action='store_true', help='explicitly reuse existing render passes')
     p.add_argument('--candidate', type=Path); p.add_argument('--light', type=Path); p.add_argument('--original'); p.add_argument('--truth', help='true openings of a MetaHuman head (npz)'); p.add_argument('--samples', type=int, default=32); a = p.parse_args(argv)
-    for side, row in run(a.root, a.photo, a.out, candidate=a.candidate, light=a.light, original=a.original, truth=a.truth, samples=a.samples).items():
-        print(side, json.dumps({k: (round(v, 2) if isinstance(v, float) else v) for k, v in row.items() if k not in ('iris', 'white')}), {k: round(row[k]['difference'], 1) for k in ('iris', 'white') if row.get(k)})
+    for side, row in run(a.root, a.photo, a.out, candidate=a.candidate, light=a.light, original=a.original, truth=a.truth, samples=a.samples, baseline=a.baseline, remeasure=a.remeasure).items():
+        print(side, json.dumps({k: (round(v, 2) if isinstance(v, float) else v) for k, v in row.items() if k not in ('iris', 'white', 'visible')}), {k: round(row[k]['difference'], 1) for k in ('iris', 'white') if row.get(k)})
 
 
 if __name__ == '__main__':

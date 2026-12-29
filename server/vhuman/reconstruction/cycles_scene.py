@@ -58,7 +58,7 @@ def lamp_occlusion(objects,materials,direction,name,radius=0.,view=None):
     return d
 
 
-def soft_limbus(materials,cornea,width,wet,out,crisp=0.,request=None,objects=None,view=None):
+def soft_limbus(materials,cornea,width,wet,out,crisp=0.,request=None,objects=None,view=None,portrait=False):
     """The eye white reaches `width` (share of the iris radius) over the cornea as a film that goes from clear to opaque, so that the iris fades
     into the white as in a real eye; the cornea alone is glass up to a sharp line. wet: weight of a smooth tear film over the white.
     crisp: strength of the lamps of a light estimated from a photo (light.json beside the map) as small sharp reflections. In the map they are
@@ -125,6 +125,11 @@ def soft_limbus(materials,cornea,width,wet,out,crisp=0.,request=None,objects=Non
                 edge.inputs['To Min'].default_value=1.;edge.inputs['To Max'].default_value=0.
                 l.new(math('ADD',axis_term(ux,hu),axis_term(wy,hv)),edge.inputs['Value'])
                 edge_val=edge.outputs['Result'];energy=v['energy']
+                if portrait:
+                    # Both tangent coordinates also vanish at the antipode of the lamp.
+                    facing=n.new('ShaderNodeVectorMath');facing.operation='DOT_PRODUCT'
+                    l.new(mirror,facing.inputs[0]);facing.inputs[1].default_value=d
+                    edge_val=math('MULTIPLY',edge_val,math('GREATER_THAN',facing.outputs['Value'],0.))
             else:
                 dot=n.new('ShaderNodeVectorMath');dot.operation='DOT_PRODUCT';l.new(mirror,dot.inputs[0]);dot.inputs[1].default_value=direction
                 edge=n.new('ShaderNodeMapRange');edge.interpolation_type='SMOOTHSTEP';edge.clamp=True;edge.inputs['From Min'].default_value=np.cos(radius*1.2);edge.inputs['From Max'].default_value=np.cos(radius*.8);l.new(dot.outputs['Value'],edge.inputs['Value'])
@@ -494,6 +499,13 @@ def full_skin_graph(skin,node,bound,out,request):
             links.new(protected_normal,mix.inputs['Factor']);links.new(source,mix.inputs[6]);links.new(legacy_micro.outputs['Color'],mix.inputs[7]);source=mix.outputs[2]
         links.new(source,nm.inputs['Color']);links.new(math('MULTIPLY',micro,.6*float(request.get('micro_scale',1.))),nm.inputs['Strength'])
     links.new(nm.outputs['Normal'],node.inputs['Normal'])
+    relief=out/'periocular_height.npy'
+    if relief.is_file():
+        texture=float_image(nodes,'periocular_height_m',np.load(relief,allow_pickle=False))
+        bump=nodes.new('ShaderNodeBump');bump.inputs['Distance'].default_value=1.
+        links.new(texture.outputs['Color'],bump.inputs['Height'])
+        links.new(nm.outputs['Normal'],bump.inputs['Normal'])
+        links.new(bump.outputs['Normal'],node.inputs['Normal'])
     # dynamic facial colour (hemoglobin prior): compressed regions flush, stretched regions blanch.
     # hb = sum_r gain_r * mask_r * wrinkle_r  (wrinkle_r = regional compression in -1..1 driven by motion)
     detail=np.load(out/'skin_detail.npz',allow_pickle=False);masks=detail['region_masks']
@@ -1470,7 +1482,18 @@ def run(request):
             mesh.uv_layers.active_index=0;mesh.uv_layers[0].active_render=True
         obj=bpy.data.objects.new(name,mesh);bpy.context.collection.objects.link(obj)
         use_right=eye_mo.get('eye_per_side',0.) >= .5 and name in ('right_cornea','right_sclera')
-        mesh.materials.append(materials['eye_unified_right'] if use_right else materials[part['material']])
+        surface=materials['eye_unified_right'] if use_right else materials[part['material']]
+        if part['material']=='iris' and (out/(name+'.png')).is_file():
+            surface=surface.copy();surface.name=name
+            for tex in surface.node_tree.nodes:
+                if tex.type=='TEX_IMAGE' and tex.image:
+                    filename=Path(tex.image.filepath).name
+                    if filename in ('iris.png','iris_normal.png'):
+                        path=out/(name+filename[4:])
+                        tex.image=bpy.data.images.load(str(path),check_existing=True)
+                        if filename=='iris_normal.png':tex.image.colorspace_settings.name='Non-Color'
+                        tex.image.pack()
+        mesh.materials.append(surface)
         objects[name]=obj
         for polygon in mesh.polygons:polygon.use_smooth=part['material'] not in ('glass',)
         for side in ('left','right'):   # eye_offset_<side>_m [dx,dy,dz]: move the eyeball parts (not lids/tearline)
@@ -1515,7 +1538,8 @@ def run(request):
                 if objects.get(f'{side}_{part}'):objects[f'{side}_{part}'].hide_render=True
     if eye_mo.get('eye_model_layered2',0.) >= .5:eye2_layered(scene,objects,data,out,eye_mo)
     if float(eye_mo.get('eye_limbus_width',0.))>0 and eye_mo.get('eye_unified',0.)<.5 and not eye_mo.get('eye_model_layered2') and (out/'eye_params.json').is_file():
-        soft_limbus(materials,cornea,float(eye_mo['eye_limbus_width']),float(eye_mo.get('eye_wet_coat',0.)),out,float(eye_mo.get('eye_crisp_lamps',0.)),request,objects,Vector(np.asarray(config['camera']['rotation'],float)[2]))
+        portrait=bool((config.get('optical_eyes',{}).get('personalization') or {}).get('appearance_v2'))
+        soft_limbus(materials,cornea,float(eye_mo['eye_limbus_width']),float(eye_mo.get('eye_wet_coat',0.)),out,float(eye_mo.get('eye_crisp_lamps',0.)),request,objects,Vector(np.asarray(config['camera']['rotation'],float)[2]),portrait=portrait)
     if eye_mo.get('eye_only',0.) >= .5:
         # Isolate the optical meshes for diagnostics, including their shadows and indirect contribution.
         keep={f'{side}_{part}' for side in ('left','right') for part in ('cornea','sclera','iris','pupil_cup')}

@@ -126,7 +126,7 @@ def bound_tubes(paths,root_ids,root_weights,full,radius):
         x/=np.maximum(np.linalg.norm(x,axis=-1,keepdims=True),1e-12)
         y=np.cross(direction,x)
         for i,p in enumerate(path):
-            positions.extend(p+radius*(np.cos(angle)[:,None]*x[i]+np.sin(angle)[:,None]*y[i]))
+            positions.extend(p+(radius if np.isscalar(radius) else radius[i])*(np.cos(angle)[:,None]*x[i]+np.sin(angle)[:,None]*y[i]))
             ids.extend([attachments[i]]*segments);weights.extend([barycentric[i]]*segments)
         for i in range(len(path)-1):
             for j in range(segments):
@@ -330,6 +330,10 @@ def prepare(candidate, out, *, accessories='keep', detail_preset='mature',head_f
         it,st=assets.structures(eye_params,iris_res,iris_tex=iris_tex)
     else:
         it,st=assets.structures(eye_params,512)
+    appearance=(eye_personalization or {}).get('appearance_v2')
+    if appearance:
+        from ..agentic import eye_appearance
+        eye_appearance.bake(eyes,out,appearance,eye_params,it,sclera.sampler(st,eye_params))
     Image.fromarray(assets.srgb_u8(iris.bake_color(it,eye_params,iris_res,sclera.sampler(st,eye_params)))).save(out/'iris.png')
     Image.fromarray(assets.normal_u8(iris.bake_normal(it,eye_params,iris_res))).save(out/'iris_normal.png')
     Image.fromarray(assets.srgb_u8(assets.eye_basecolor(eye_params,it,st,iris_res))).save(out/'eye_unified.png')
@@ -394,7 +398,7 @@ def prepare(candidate, out, *, accessories='keep', detail_preset='mature',head_f
         cornea=(shell.positions[idx,2].mean(1)>profile.z_limbus)
         for name,mask,material in [('cornea',cornea,'cornea'),('sclera',~cornea,'sclera')]:
             part(side+'_'+name,place_eye(shell.positions),idx[mask],shell.uvs[idx[mask]],material,joint=joint,optical=True)
-        disk=geometry.iris_disk(eye_params,profile,rings=32,segments=96);idx=disk.indices.reshape(-1,3)
+        disk=geometry.iris_disk(eye_params,profile,rings=96 if appearance else 32,segments=96);idx=disk.indices.reshape(-1,3)
         pupil_radius=optics.iris_radius(eye_params,profile)*params_module.pupil_ratio(eye_params)
         radius=np.linalg.norm(disk.positions[:,:2],axis=1)
         idx=idx[(radius[idx]>=pupil_radius).all(1)]
@@ -525,19 +529,23 @@ def prepare(candidate, out, *, accessories='keep', detail_preset='mature',head_f
     # Lower-lid wet line and sparse lashes use fixed anatomical attachments.
     if not np.array_equal(skin_ids,np.flatnonzero(skin)):raise ValueError('skin component ids changed during preparation')
     lash_paths=[];lash_ids=[];lash_weights=[]
+    def wet_radius(path, radius):
+        if not appearance:
+            return radius
+        return radius*(.35+.65*np.sin(np.linspace(0,np.pi,len(path))))
     for side,(lower,upper) in LID_MARGINS.items():
         meniscus=eye_mo.get('peri_meniscus',0.) >= .5 or eye_mo.get('peri_contact_atlas',0.) >= .5
         tearpath=lid_points[lower]+[0,0,.00015]
-        v,t,binding=bound_tubes([tearpath],[skin_ids[lid_ids[lower]]],[lid_weights[lower]],full,.00012)
+        v,t,binding=bound_tubes([tearpath],[skin_ids[lid_ids[lower]]],[lid_weights[lower]],full,wet_radius(lower,.00012))
         part(side+'_tearline',v,t,np.zeros((len(t),3,2)),'tear',surface=binding)
         if meniscus:
             # periocular study: upper-lid tear meniscus too (UE shows a wet line on both margins)
-            v,t,binding=bound_tubes([lid_points[upper]+[0,0,.0001]],[skin_ids[lid_ids[upper]]],[lid_weights[upper]],full,.0001)
+            v,t,binding=bound_tubes([lid_points[upper]+[0,0,.0001]],[skin_ids[lid_ids[upper]]],[lid_weights[upper]],full,wet_radius(upper,.0001))
             part(side+'_tearline_upper',v,t,np.zeros((len(t),3,2)),'tear',surface=binding)
         if eye_mo.get('peri_margin',0.) >= .5:
             # lower-lid margin rim: rounded wet pink mucosa strip just inside the lower margin (UE shows the waterline)
             inner=lid_points[lower[1:-1]];inner=inner+np.array([0,-.0002,-.00015])   # on the lid edge, not over the eye
-            v,t,binding=bound_tubes([inner],[skin_ids[lid_ids[lower[1:-1]]]],[lid_weights[lower[1:-1]]],full,.0003)
+            v,t,binding=bound_tubes([inner],[skin_ids[lid_ids[lower[1:-1]]]],[lid_weights[lower[1:-1]]],full,wet_radius(inner,.0003))
             part(side+'_lid_margin',v,t,np.zeros((len(t),3,2)),'caruncle',surface=binding)
         if eye_mo.get('peri_caruncle',0.) >= .5:
             # caruncle: flattened wet pink mound recessed in the medial canthus (offline port of head/eyeedge.caruncle)
@@ -588,6 +596,9 @@ def prepare(candidate, out, *, accessories='keep', detail_preset='mature',head_f
     arrays['skin_profile_weight']=skin_profile_weights(arrays,excluded)
     np.savez_compressed(out/'scene_assets.npz',**arrays)
     detail=build(candidate,out,preset=detail_preset)
+    if (candidate/'periocular_height.npy').is_file():
+        import shutil
+        shutil.copyfile(candidate/'periocular_height.npy',out/'periocular_height.npy')
     (out/'eye_params.json').write_text(json.dumps(eye_params,indent=1))
     scene=dict(schema='vhuman.offline_scene.v1',candidate=str(candidate.resolve()),parts=parts,runtime_parts=runtime_parts,
         camera=camera.as_dict(),source_size=[w,h],curves=list(curves),accessories=accessory_records,
@@ -600,6 +611,7 @@ def prepare(candidate, out, *, accessories='keep', detail_preset='mature',head_f
             runtime_reports=runtime_eye_reports,eye_params='eye_params.json',
             fitting=ocular_reports,eye_socket_shift_m=eye_socket_shift,head_fit_source=str(fit_path.resolve()),head_fit_sha256=sha256(fit_path),
             personalization=None if eye_personalization is None else dict(source=str(eyes.resolve()),status=eye_personalization.get('status'),
+                **(dict(appearance_v2=appearance) if appearance else {}),
                 plate=eye_personalization.get('plate'),plate_sha256=sha256(eyes/eye_personalization['plate']) if eye_personalization.get('plate') else None,
                 sclera=eye_personalization.get('sclera'),overrides=eye_personalization.get('eye_param_overrides')),
             pupil_ratio=params_module.pupil_ratio(eye_params),pupil_status=pupil_status,

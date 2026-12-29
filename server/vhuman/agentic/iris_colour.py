@@ -46,7 +46,11 @@ def estimate(photo, eyes, light=None):
     if not found:
         return None
     # both irises share one texture; the eye that stands in more light says more
-    w = np.array([np.dot(v['white'], LUMA) for v in found.values()]); value = np.exp((np.log([v['linear'] for v in found.values()])*w[:, None]).sum(0)/w.sum())
+    w = np.array([np.dot(v['white'], LUMA) for v in found.values()])
+    rgb = np.asarray([v['linear'] for v in found.values()])
+    # A clipped channel contributes zero to the geometric mean, without taking log(0).
+    logs = np.log(rgb, out=np.full_like(rgb, -np.inf), where=rgb > 0)
+    value = np.exp((logs*w[:, None]).sum(0)/w.sum())
     return dict(linear=value.tolist(), light=None if colour is None else colour.tolist(), eyes=found)
 
 

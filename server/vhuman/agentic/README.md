@@ -46,6 +46,81 @@ code. Keep the directory in place because scene assets use absolute paths.
   bounded high-frequency texture to unobserved texels. The synthetic
   support mask records this pass. Hidden ear geometry remains GNM-derived.
 
+## Eye appearance and periocular detail
+
+The following options are independent and off by default. Include the same
+options on every invocation of `--resume`. Start with a fresh output directory
+when changing them.
+
+* `--eye-appearance-v2` fits each visible iris from opposing arcs, measures
+  pupil size through the spherical cornea, adjusts radial contrast and
+  stages individual iris textures for the refractive Cycles scene. An
+  accepted macro still has priority. Insufficient evidence falls back to
+  the shared estimate. See `assets/optical/eyes.json` under `appearance_v2`.
+  Pupil size is shared and estimated for the source lighting. There is
+  no simulated adaptation when relighting.
+* `--periocular-detail` adds a separate signed bump texture in metres.
+  It combines image ridges and available learned normals, fades near lid
+  contact and uses the captured surface to reject hidden texels. See
+  `assets/candidate/periocular_height.npy` and `periocular_confidence.png`.
+  This leaves the facial mesh and existing displacement controls unchanged.
+* `--eye-hair-v2` fits groups of eyelashes and local brow density. When
+  learned coverage is missing, only contrast inside confidently parsed
+  brows contributes. The scene records strand counts and the evidence
+  source. The candidate's `eye_region.json` records the per-lid estimates.
+  Individual lash locations and curl are inferred.
+
+Run the paired study on one completed portrait with unshifted lids.
+Use the framed front photo, the HDR of that portrait, and a new output path.
+The source reconstruction is read-only.
+
+```sh
+export TMPDIR="$PWD/tmp" PYTHONPATH="$PWD" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=3
+tmp/vhuman-cpu-venv/bin/python -m server.vhuman.agentic.eye_study \
+    tmp/portrait-review --photo tmp/portrait-review/assets/candidate/portrait.png \
+    --light tmp/portrait-review/light_v1/light.hdr --out tmp/eye-study
+```
+
+The default study rebuilds baseline, appearance, relief, hair and combined
+assets, recomputes placement, and renders each at 1024 px and 32 samples.
+Use `--variant combined` for just the paired comparison. `--confirm` uses
+128 samples and adds a studio view and two side-lit views at ±30°.
+Add `--motion DIR --frame N` for a compatible motion track, repeating
+`--frame` for blink and gaze checks. `--truth` accepts a known opening
+fixture for evaluation only. Keep validation subjects separate from tuning.
+
+Inspect `metrics.json`, each variant's `bench/eyes.json`, and the labelled
+`comparison.png` and `native.png` in that bench directory. In `eye_bench`,
+`--remeasure` explicitly reuses completed passes and `--baseline DIR`
+takes the other bench directory. The visible metrics fit edges in both
+images with the same search seed. The older `iris_off` and `iris_size`
+fields describe projection fits. The study reports paired coverage and
+skips missing observations. Brow and lash scores are contrast proxies.
+Crease distances assume a 30 mm canthus span. Check images alongside them.
+
+### Initial CPU checks
+
+Clean candidate assembly on 12 portraits and five MetaHuman fixtures
+produced relief on 17 heads. Eight heads had usable pupil measurements,
+ten had a brightness estimate and nine had at least one supported lash
+segment. Of 34 eyes, 17 retained the shared iris, 16 used individual
+colour and one used an individual cleaned plate. These counts measure
+coverage only.
+
+Paired 1024 px, 32-sample Cycles checks used the same camera and light
+within each pair. The baseline and combined mean errors per head were
+
+| Head | Iris Lab | Sclera Lab | Opening IoU |
+|---|---|---|---|
+| s6_blond, checked trace | 9.68 → 9.35 | 9.25 → 8.75 | .810 → .809 |
+| mh_000001, known opening | 10.77 → 8.85 | 12.34 → 12.55 | .795 → .796 |
+
+The right pupil error on s6_blond improved from .079 to .049. Its left
+limbus lacked sufficient evidence. Pupil errors on mh_000001 increased
+from .016/.042 to .039/.068. The small paired sample, mixed sclera results
+and remaining pupil errors do not support changing defaults. Full
+128-sample confirmation across the cohort and motion renders remain open.
+
 ## Preview smoke test
 
 One local frontal portrait, CPU GNM fit and Cycles. The visibility search
