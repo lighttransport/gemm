@@ -181,5 +181,21 @@ class StrayRootTest(unittest.TestCase):
         self.assertEqual((keep[:109].all(), keep[109:].any()), (True, False))
 
 
+class CoverTest(unittest.TestCase):
+    def test_short_strands_get_more_hairs_and_a_parting_ends_at_the_back(self):
+        from server.vhuman.hair import face
+        lengths = np.array([.01, .02, .025, .05])
+        made = type('S', (), {})()
+        pose = strands.pose; strands.pose = lambda s, full: np.linspace(0, 1, 5)[None, :, None]*lengths[:, None, None]*np.array([0., 1., 0.])
+        try:
+            counts = face.cover(made, None)
+        finally:
+            strands.pose = pose
+        self.assertEqual(counts.tolist(), [16, 10, 8, 8])
+        behind = np.array([[0., .6, -.8]]*2); points = np.array([[.05, 0, 0], [-.05, 0, 0]])
+        flow = scalp.combed(points, behind, 1., 0.)
+        np.testing.assert_allclose(flow[0], flow[1], atol=1e-9)      # both sides of the line lie the same way
+
+
 if __name__ == '__main__':
     unittest.main()

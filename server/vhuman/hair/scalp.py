@@ -108,7 +108,8 @@ def on_top(normals):
 
 def combed(points, normals, side, middle, ragged=0.):
     """Direction along the skin of parted hair: the top lies away from the parting and back, the rest is combed down and back."""
-    top = on_top(normals)[:, None]; beyond = (side*(points[:, 0]-middle)+ragged > PART_AT)[:, None]
+    # the parting is on top of the head: it ends where the skin turns to face backwards, or it splits the crown all the way down
+    top = (on_top(normals)*np.clip((normals[:, 2]+.45)/.3, 0, 1))[:, None]; beyond = (side*(points[:, 0]-middle)+ragged > PART_AT)[:, None]
     over = np.where(beyond, [.6*side, -.7, -.4], [-side, 0., -.6])
     flow = unit(over)*top+unit(np.array([0., -.6, -.8]))*(1-top)
     near = np.clip(1-np.abs(side*(points[:, 0]-middle)-PART_AT)/BRIDGE, 0, 1)[:, None]*top
@@ -289,7 +290,8 @@ def from_shape(vertices, triangles, frame, surface, *, model=None, length=None, 
     if part and side_length is not None and photo is not None:
         # Short hair: neither the photo nor the mesh shows the back of the neck, so it is guessed: the usual scalp area,
         # thinning and getting shorter towards its lower edge.
-        nape = prior & ~seen[0] & (((head.q-frame.ears)@frame.level.T)[:, 2] < -.02) & ~allowed & ~on_ear
+        behind = (((head.q-frame.ears)@frame.level.T)[:, 2] < -.02) | (head.n[:, 2] < -.15)     # the mesh can sink into the crown too
+        nape = prior & ~seen[0] & behind & ~allowed & ~on_ear
         low = np.flatnonzero((head.out.reshape(-1) <= .006) & ~head.inside.reshape(-1))
         d, _ = cKDTree(head.q[nape]).query(head.centres()[low], distance_upper_bound=.007) if nape.any() else (np.full(len(low), np.inf), None)
         volume.reshape(-1)[low[np.isfinite(d)]] = True

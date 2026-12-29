@@ -20,6 +20,7 @@ from .grow import PHOTO_AMOUNT, brow, brow_only, patch
 
 NAME, LAYER = 'face_hair.npz', 'face_facial_hair.png'
 CHILDREN, SPREAD = 8, .003      # scalp hairs drawn per grown strand and how far around its root (m); chosen by eye
+COVER_LENGTH = .025              # strands at least this long (m) get CHILDREN hairs; chosen by eye on one head
 
 
 def rigid(source, target):
@@ -146,11 +147,17 @@ def _arrays(name, points, item):
     return {name+'_points': points.astype(np.float32), name+'_width': item.width.astype(np.float32), name+'_colour': np.median(item.colour, 0).astype(np.float32)}
 
 
+def cover(s, full):
+    """Hairs to draw per grown strand. Short strands overlap less and let the skin through, so they get up to twice as many."""
+    length = np.linalg.norm(np.diff(strands.pose(s, full), axis=1), axis=2).sum(1)
+    return np.clip(np.rint(CHILDREN*COVER_LENGTH/np.maximum(length, 1e-6)), CHILDREN, 2*CHILDREN).astype(int)
+
+
 def thicken(s, children=CHILDREN, spread=SPREAD):
     """The strands with neighbours beside each: the same shape moved along the skin, a little shorter or longer."""
-    rng = np.random.default_rng(11); pick = np.repeat(np.arange(len(s)), children); n = len(pick)
+    rng = np.random.default_rng(11); counts = np.broadcast_to(children, len(s)); pick = np.repeat(np.arange(len(s)), counts); n = len(pick)
     radius, turn = spread*np.sqrt(rng.random(n)), 2*np.pi*rng.random(n); scale = rng.uniform(.85, 1.05, n)
-    radius[::children], scale[::children] = 0, 1                           # one of each stays as grown
+    first = np.cumsum(counts)-counts; radius[first], scale[first] = 0, 1                           # one of each stays as grown
     local = s.local[pick]; local = local[:, :1]+(local-local[:, :1])*scale[:, None, None]
     local[:, :, :2] += np.c_[radius*np.cos(turn), radius*np.sin(turn)][:, None]
     return strands.Strands(s.corners[pick], s.weights[pick], local, s.width[pick], s.colour[pick], s.observed[pick], s.kind, s.source)
@@ -255,7 +262,7 @@ def build(candidate, out, *, motion=None, frame=1, scalp=None, eyes_only=False):
         s = strands.load(scalp)
         if s.kind != 'scalp':
             raise ValueError(f'{scalp} holds {s.kind} strands, not scalp strands')
-        gain = scalp_gain(); colours = _scalp_colours(candidate, s, full, gain); s = thicken(s); arrays['scalp_colours'] = np.repeat(colours, CHILDREN, 0).astype(np.float32)
+        gain = scalp_gain(); colours = _scalp_colours(candidate, s, full, gain); counts = cover(s, full); s = thicken(s, counts); arrays['scalp_colours'] = np.repeat(colours, counts, 0).astype(np.float32)
         arrays.update(_arrays('scalp', strands.pose(s, head), s)); arrays['scalp_colour'] = np.float32(_scalp_colour(candidate))
         on_scalp = len(s)
         with np.load(out/'scene_assets.npz', allow_pickle=False) as scene:

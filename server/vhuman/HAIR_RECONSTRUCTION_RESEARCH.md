@@ -727,3 +727,17 @@ area (and the guessed nape) covers the ear too. Ear skin (within 6 mm of an ear 
 an ear vertex: 146 to 0 (`varas`), 147 to 0 (`hadfield`); strands far out beside an ear: 135 to 7 and 125 to 20, the
 rest rooted in front of the ears. Renders: the tufts are gone on both (`sheet_ear.png`, `ears.png`). Sideburns look much
 as before by eye. The synthetic scores were not re-run.
+
+### Patchy back of the head (`varas`, fixed 2026-12-30)
+
+Two faults seen from behind (yaw 180 and 135):
+
+- **Speckle:** roots are about 100 per cm2 everywhere, but hair is 11 mm long at the lower back against 31 mm on top, so
+  the skin showed through. Strands shorter than 25 mm now get up to twice as many hairs (`face.cover`).
+- **Bare streak from the crown:** the Pixal3D mesh sinks into the back of the crown, and the guessed fill only started
+  2 cm behind the ears. It now also covers unseen scalp that faces backwards. Ending the parting at the back of the head
+  (tried first, kept) did not remove the streak.
+
+Renders: the streak is gone and much less skin shows on `varas`; `hadfield` from behind looks filled (no before render at
+these angles). Some mottling stays. The front looks unchanged by eye. All of the back is guessed: no photo shows it. The
+25 mm and twice-as-many values were chosen by eye; synthetic scores not re-run (`back.png`).
