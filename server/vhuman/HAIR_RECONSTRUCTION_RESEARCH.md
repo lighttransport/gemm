@@ -741,3 +741,19 @@ Two faults seen from behind (yaw 180 and 135):
 Renders: the streak is gone and much less skin shows on `varas`; `hadfield` from behind looks filled (no before render at
 these angles). Some mottling stays. The front looks unchanged by eye. All of the back is guessed: no photo shows it. The
 25 mm and twice-as-many values were chosen by eye; synthetic scores not re-run (`back.png`).
+
+### Synthetic portraits re-scored after the root changes (2026-12-30)
+
+Code at `2d26635c` (before) against `9776ec24` (now: stray and ear roots dropped, crown fill, parting ends at the back),
+mean of four subjects, overlap with the true hair (front / 45 / side / back) and direction error:
+
+| Settings | Before | Now |
+|---|---|---|
+| no parting | .71 / .73 / .77 / .85, 23.0 deg | .71 / .72 / .76 / .85, 22.9 deg |
+| left parting | .45 / .50 / .55 / .67, 42.7 deg | .45 / .49 / .56 / .67, 41.9 deg |
+| left parting, short sides | .40 / .46 / .53 / .61, 42.2 deg | .39 / .45 / .53 / .60, 40.9 deg |
+
+With no parting nothing moved by more than .01 on any subject. With a parting the largest loss was .03 on one subject.
+These are long styles, which `grow --part` refuses; the script lifted that limit, so the parting rows only show that the
+method did not move, not that it works. The extra hairs of `face.cover` are added at render time and are not scored.
+Nothing here tests short hair.
