@@ -147,5 +147,31 @@ class NapeTest(unittest.TestCase):
         self.assertGreater(share[0], 0)
 
 
+class ColourTest(unittest.TestCase):
+    def test_dark_and_light_hairs_stay_mixed_and_the_gain_scales_them(self):
+        import json
+        from PIL import Image
+        from server.vhuman.hair import face
+        size = 256
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            photo = np.where((np.indices((size, size)).sum(0) % 2)[..., None], 160, 40).astype(np.uint8).repeat(3, -1)
+            Image.fromarray(photo).save(folder/'view_0.png')
+            Image.fromarray(np.full((size, size, 3), 255, np.uint8)).save(folder/'learned_hair_0.png')
+            camera = dict(focal=600, cx=size/2, cy=size/2, origin=[0, 0, 1], rotation=np.eye(3).tolist())
+            (folder/'manifest.json').write_text(json.dumps(dict(geometry=dict(fitted_cameras=[camera]))))
+            roots = np.random.default_rng(0).uniform(-.05, .05, (300, 3))
+            points = roots[:, None]+np.linspace(0, .01, 5)[None, :, None]
+            made = type('S', (), dict(observed=np.arange(300) < 200, __len__=lambda self: 300))()
+            pose = strands.pose; strands.pose = lambda s, full: points
+            try:
+                one, two = (face._scalp_colours(folder, made, roots, gain) for gain in (1., 2.))
+            finally:
+                strands.pose = pose
+        values = np.unique(one.round(3))
+        self.assertEqual(len(values), 2)                               # both hair shades survive, nothing in between
+        np.testing.assert_allclose(two, np.minimum(one*2, .8))
+
+
 if __name__ == '__main__':
     unittest.main()

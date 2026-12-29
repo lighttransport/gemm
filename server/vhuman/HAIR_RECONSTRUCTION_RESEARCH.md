@@ -687,3 +687,28 @@ on the two outline measures by a few mm; not re-rendered. Keep the kept `strands
   strands stick out past the ear.
 - So the length and parting settings carry over to a second short cut, but still need a person to choose them, and the
   colour handling does not carry over. Renders (not in git): `tmp/hair/scalp/varas/render/sheet_part.png`.
+
+### Why the silver was lost, and the fix (`varas`, 2026-12-30)
+
+The strand colour is the median of nearby hair pixels with its brightness capped at the 65th percentile, which removes
+the bright hairs: photo hair luminance has a 90th percentile of 0.30, the strands 0.16. The rendered hair was also
+about half as bright against the forehead as in the photo (likely because a lit photo colour is shaded again; not
+isolated).
+
+Trial on a copy of the code at `ce62507d`: each strand takes one of the 200 nearest hair pixels (hidden strands one of 12
+seen neighbours), times a gain. Hair over forehead luminance, same face parser on photo and render (median / 90th pct):
+
+| | `varas` | `hadfield` |
+|---|---|---|
+| photo | 0.30 / 0.71 | 0.30 / 0.84 |
+| committed rule | 0.16 / 0.27 | 0.18 / 0.36 |
+| pixel mix, no gain | 0.17 / 0.35 | 0.21 / 0.57 |
+| pixel mix, fitted gain | 0.30 / 0.64 (gain 2.1) | 0.29 / 0.83 (gain 1.5) |
+
+The gain is fitted to the same photo, per person, so this is not accuracy. 2.1 on `hadfield` turns brown hair blond: one
+fixed gain does not work, and no way to pick it automatically has been tried. Renders (not in git):
+`tmp/hair/scalp/colour/sheet_colour.png`.
+
+The pixel mix is now in `hair/face.py`, with a default gain of 1.5 and `VHUMAN_SCALP_HAIR_GAIN` to set it per person
+(`varas`: 2.1). Renders with it reproduce the trial numbers for both (`sheet_new.png`). By eye, 1.5 leaves the top
+highlights on `hadfield` a little light.

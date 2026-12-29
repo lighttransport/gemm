@@ -8,6 +8,7 @@ Brows use learned coverage or optional parsed contrast. Lashes use anatomy with 
 photo measurements per segment. Moustache and beard use the facial hair layer.
 """
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -155,6 +156,9 @@ def thicken(s, children=CHILDREN, spread=SPREAD):
     return strands.Strands(s.corners[pick], s.weights[pick], local, s.width[pick], s.colour[pick], s.observed[pick], s.kind, s.source)
 
 
+SCALP_GAIN = 1.5     # fitted by eye and by hair/forehead brightness on one photo
+
+
 def _scalp_colour(candidate):
     """Median linear colour of the photo's scalp hair pixels, its light left in."""
     from ..reconstruction.reference import srgb_to_linear
@@ -172,29 +176,41 @@ def undercoat(skin_points, roots, near=.002, far=.006):
     return t*t*(3-2*t)
 
 
-def _scalp_colours(candidate, s, full):
-    """(S, 3) linear colour per scalp strand: the photo's hair colour near the strand, hidden strands taking that of the nearest
-    seen one (mirrored side to side), each a little lighter or darker than its neighbours (guessed)."""
+def scalp_gain():
+    """Brightness of scalp strands against the photo pixels they are coloured from. A lit photo colour comes out darker when
+    it is shaded again. The default suits the brown hair it was fitted on; silver hair needed 2.1."""
+    gain = float(os.environ.get('VHUMAN_SCALP_HAIR_GAIN', SCALP_GAIN))
+    if not 0 < gain < 10:
+        raise ValueError(f'VHUMAN_SCALP_HAIR_GAIN must be between 0 and 10, not {gain}')
+    return gain
+
+
+def _scalp_colours(candidate, s, full, gain=SCALP_GAIN):
+    """(S, 3) linear colour per scalp strand: one of the photo's hair pixels near the strand, not their middle value, so dark
+    and silver hairs stay mixed. Hidden strands take that of a nearby seen one, mirrored side to side (guessed)."""
     from ..reconstruction.reference import Camera, srgb_to_linear
     read = lambda f: np.asarray(Image.open(candidate/f).convert('RGB'), np.float32)/255
     hair = read('learned_hair_0.png')[..., 1] > .5; photo = srgb_to_linear(read('view_0.png'))
     camera = Camera.from_dict(json.loads((candidate/'manifest.json').read_text())['geometry']['fitted_cameras'][0])
     import cv2
+    # pixels at the outline take in the background
     inner = cv2.erode(np.uint8(hair), np.ones((5, 5), np.uint8), iterations=max(1, hair.shape[1]//512)) > 0
     if inner.sum() < 100:
         inner = hair
     y, x = np.nonzero(inner); points = strands.pose(s, full); middle = points[:, points.shape[1]//2]
-    d, near = cKDTree(np.c_[x, y]).query(camera.project(middle)[0], k=40)
-    # pixels at the outline take in the background, and highlights are light, not hair: keep to the middle brightness
-    low, high = np.percentile(photo[y, x].mean(1), [15, 65])
-    colour = np.median(photo[y, x][near], axis=1); grey = np.maximum(colour.mean(1, keepdims=True), 1e-6); colour = colour*np.clip(grey, low, high)/grey
+    near_count = min(200, len(x))
+    d, near = cKDTree(np.c_[x, y]).query(camera.project(middle)[0], k=np.arange(1, near_count+1))
+    rng = np.random.default_rng(12)
+    colour = photo[y, x][near[np.arange(len(s)), rng.integers(0, near_count, len(s))]].astype(float)
     seen = s.observed & (d[:, 0] < 4)
     if not seen.any():
-        return np.tile(np.median(photo[hair], axis=0), (len(s), 1))
-    mid = np.median(full[np.isfinite(full).all(1), 0]); folded = lambda p: np.c_[np.abs(p[:, 0]-mid), p[:, 1:]]
-    roots = points[:, 0]; _, i = cKDTree(folded(roots[seen])).query(folded(roots[~seen]))
-    colour[~seen] = colour[seen][i]
-    return colour*np.exp(np.random.default_rng(12).normal(0, .15, len(s)))[:, None]
+        colour = photo[y, x][rng.integers(0, len(x), len(s))].astype(float)
+    else:
+        mid = np.median(full[np.isfinite(full).all(1), 0]); folded = lambda p: np.c_[np.abs(p[:, 0]-mid), p[:, 1:]]
+        roots = points[:, 0]; hidden = int((~seen).sum()); count = min(12, int(seen.sum()))
+        _, i = cKDTree(folded(roots[seen])).query(folded(roots[~seen]), k=np.arange(1, count+1))
+        colour[~seen] = colour[seen][i[np.arange(hidden), rng.integers(0, count, hidden)]]
+    return np.minimum(colour*gain, .8)
 
 
 def build(candidate, out, *, motion=None, frame=1, scalp=None, eyes_only=False):
@@ -239,7 +255,7 @@ def build(candidate, out, *, motion=None, frame=1, scalp=None, eyes_only=False):
         s = strands.load(scalp)
         if s.kind != 'scalp':
             raise ValueError(f'{scalp} holds {s.kind} strands, not scalp strands')
-        colours = _scalp_colours(candidate, s, full); s = thicken(s); arrays['scalp_colours'] = np.repeat(colours, CHILDREN, 0).astype(np.float32)
+        gain = scalp_gain(); colours = _scalp_colours(candidate, s, full, gain); s = thicken(s); arrays['scalp_colours'] = np.repeat(colours, CHILDREN, 0).astype(np.float32)
         arrays.update(_arrays('scalp', strands.pose(s, head), s)); arrays['scalp_colour'] = np.float32(_scalp_colour(candidate))
         on_scalp = len(s)
         with np.load(out/'scene_assets.npz', allow_pickle=False) as scene:
@@ -248,4 +264,4 @@ def build(candidate, out, *, motion=None, frame=1, scalp=None, eyes_only=False):
     if (made or bristles is not None or (candidate/'lash_replacement.png').exists()) and (candidate/'skin_facial_hair.png').exists():
         _fade(candidate, out, z, exterior, made, replaced)
     measured = sum(bool(v) for side in (evidence or {}).values() for row in side.values() for v in row)
-    return dict(beard=chin, brows=report, brow_strands={k: len(v) for k, v in made.items()}, lash_strands=lashes, scalp_strands=on_scalp, lash_shape=f'{measured} photo-conditioned segments over anatomical prior' if measured else 'guessed from anatomy, not observed')
+    return dict(beard=chin, brows=report, brow_strands={k: len(v) for k, v in made.items()}, lash_strands=lashes, scalp_strands=on_scalp, scalp_colour_gain=gain if on_scalp else None, lash_shape=f'{measured} photo-conditioned segments over anatomical prior' if measured else 'guessed from anatomy, not observed')
