@@ -108,22 +108,23 @@ class Vessel:
 
 
 class _Hash:
-    def __init__(self, cell):
-        self.cell, self.d = cell, {}
-
-    def key(self, p):
-        return tuple(np.floor(p / self.cell).astype(int))
+    def __init__(self, reach):
+        self.cell = self.reach = reach
+        self.d = {}
 
     def add(self, a, b, tag):
-        for p in (a, .5 * (a + b), b):
-            self.d.setdefault(self.key(p), []).append((a, b, tag))
+        # Index every cell intersecting the expanded segment box once. The
+        # exact point-to-segment check still decides whether growth stops.
+        lo = np.floor((np.minimum(a, b)-self.reach)/self.cell).astype(int)
+        hi = np.floor((np.maximum(a, b)+self.reach)/self.cell).astype(int)
+        entry = (a, b, tag)
+        for x in range(lo[0], hi[0]+1):
+            for y in range(lo[1], hi[1]+1):
+                for z in range(lo[2], hi[2]+1):
+                    self.d.setdefault((x, y, z), []).append(entry)
 
     def near(self, p):
-        k = self.key(p)
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                for dz in (-1, 0, 1):
-                    yield from self.d.get((k[0] + dx, k[1] + dy, k[2] + dz), ())
+        return self.d.get(tuple(np.floor(p/self.cell).astype(int)), ())
 
 
 def _seg_dist(p, a, b):
@@ -141,7 +142,6 @@ def grow_vessels(d: G.Dims, seed: int, *, vascularity: float = .5, coverage: flo
     step = .00022 * k / R                                    # radians
     clear = .00012 * k / R
     th_stop = d.theta_limbus + .0004 * k / R
-    hsh = _Hash(.0012 * k / R)
     vessels: list[Vessel] = []
     w0 = .0001 * k * (.8 + .5 * vascularity)
     n_trunks = int(round(8 + 16 * coverage))
@@ -153,6 +153,8 @@ def grow_vessels(d: G.Dims, seed: int, *, vascularity: float = .5, coverage: flo
         etheta = np.array([math.cos(th) * math.cos(ph), math.cos(th) * math.sin(ph), -math.sin(th)])
         stack.append((p, -etheta, w0 * g.uniform(.7, 1.1), i, 0, -1))
     w_min = .000024 * k
+    # Trunk widths only decrease. A capillary can start at 1.3 times w_min.
+    hsh = _Hash(clear + max(1.1*w0, 1.3*w_min)/R)
     budget = 6000 + int(9000 * coverage)
     segs = 0
     while stack and segs < budget:
@@ -244,7 +246,25 @@ def grow_vessels(d: G.Dims, seed: int, *, vascularity: float = .5, coverage: flo
             for a_, b_ in zip(pts[:-1], pts[1:]):
                 hsh.add(a_, b_, len(vessels))
             vessels.append(Vessel(np.array(pts), np.array(ws), deep=False, tree=-1 - c))
-    return vessels
+    return smooth_vessels(vessels)
+
+
+def smooth_vessels(vessels):
+    """Round the growth steps in direction space without detaching branch roots."""
+    attachment = {tuple(v.pts[0]) for v in vessels}
+    result = []
+    for v in vessels:
+        points = v.pts.copy()
+        movable = np.array([tuple(p) not in attachment for p in points], dtype=bool)
+        movable[[0, -1]] = False
+        for _ in range(2):
+            midpoint = .5*(points[:-2]+points[2:])
+            local = movable[1:-1]
+            points[1:-1][local] += .38*(midpoint[local]-points[1:-1][local])
+            points[movable] /= np.linalg.norm(points[movable], axis=1, keepdims=True)
+        result.append(Vessel(points, v.width, v.deep, v.tree))
+    # An unusually crowded network can bring two smoothed paths into contact.
+    return result if crossings(result) <= crossings(vessels) else vessels
 
 
 def crossings(vessels: list[Vessel]) -> int:
@@ -262,7 +282,23 @@ def crossings(vessels: list[Vessel]) -> int:
     keys = {}
     for i, m in enumerate(mid):
         keys.setdefault(tuple(np.floor(m / cell).astype(int)), []).append(i)
-    n = 0
+    def count(pairs):
+        # Orientation on the tangent plane at the first segment midpoint
+        # equals the sign of the scalar triple product with that midpoint.
+        i, j = np.asarray(pairs).T
+        a, b, c, d = A[i], B[i], A[j], B[j]
+        shared = np.zeros(len(i), bool)
+        for p in (a, b):
+            for q in (c, d):
+                shared |= np.sum((p-q)**2, axis=1) < 1e-24
+
+        def opposite(p, q, r, s):
+            normal = np.cross(mid[i], q-p)
+            return (np.sum(normal*(r-p), axis=1)*np.sum(normal*(s-p), axis=1)) < 0
+
+        return int(np.count_nonzero(~shared & opposite(a, b, c, d) & opposite(c, d, a, b)))
+
+    n, pairs = 0, []
     for i, m in enumerate(mid):
         k = np.floor(m / cell).astype(int)
         for dx in (-1, 0, 1):
@@ -271,18 +307,12 @@ def crossings(vessels: list[Vessel]) -> int:
                     for j in keys.get((k[0] + dx, k[1] + dy, k[2] + dz), ()):
                         if j <= i or (segs[i][2] == segs[j][2] and abs(segs[i][3] - segs[j][3]) <= 1):
                             continue
-                        if min(np.linalg.norm(A[i] - A[j]), np.linalg.norm(A[i] - B[j]), np.linalg.norm(B[i] - A[j]),
-                               np.linalg.norm(B[i] - B[j])) < 1e-12:
-                            continue                       # shared branch point
-                        nrm = m / np.linalg.norm(m)
-                        e1 = np.cross(nrm, [0., 0., 1.]) if abs(nrm[2]) < .9 else np.cross(nrm, [1., 0., 0.])
-                        e1 /= np.linalg.norm(e1); e2 = np.cross(nrm, e1)
-                        P = lambda x: np.array([x @ e1, x @ e2])
-                        a, b, c, d = P(A[i]), P(B[i]), P(A[j]), P(B[j])
-                        def orient(p, q, r):
-                            return np.sign((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]))
-                        if orient(a, b, c) * orient(a, b, d) < 0 and orient(c, d, a) * orient(c, d, b) < 0:
-                            n += 1
+                        pairs.append((i, j))
+        if len(pairs) >= 16384:
+            n += count(pairs)
+            pairs.clear()
+    if pairs:
+        n += count(pairs)
     return n
 
 
@@ -339,7 +369,7 @@ def rasterize(vessels: list[Vessel], d: G.Dims, dirs: np.ndarray, *, deep: bool,
 
 
 def sclera_maps(d: G.Dims, colors: ScleraColors, seed: int, *, vascularity: float = .5, coverage: float = .5,
-                h: int = 1536, w: int = 4096, vessels: list[Vessel] | None = None, periph_red: float = 1.):
+                h: int = 1536, w: int = 4096, vessels: list[Vessel] | None = None, periph_red: float = 1., neutral_band: bool = True):
     """Returns (albedo (h,w,3) linear, height (h,w) in [0,1], deep mask, superficial mask)."""
     dirs, T = sclera_dirs(d, h, w)
     if vessels is None:
@@ -370,7 +400,8 @@ def sclera_maps(d: G.Dims, colors: ScleraColors, seed: int, *, vascularity: floa
     # UE renders the near-limbus sclera grey-white even on red eyes; non-physical neutral band to match (the soft
     # limbus veil takes this colour, so a red band here reads as a red ring around the iris)
     white = np.maximum(base.max(-1, keepdims=True), .3) * np.array([.98, .97, .96], np.float32)
-    base = base + .85 * wb * (white - base)
+    if neutral_band:
+        base = base + .85 * wb * (white - base)
     # vessels: deep = bluish-purple blurred, superficial = crisp red
     deep_c = np.array([.8, .42, .42], np.float32); sup_c = np.array([.66, .08, .06], np.float32)
     vis = (.35 + .65 * smoothstep(.0008, .005, ang))[..., None]

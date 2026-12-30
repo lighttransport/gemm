@@ -220,7 +220,7 @@ def _scalp_colours(candidate, s, full, gain=SCALP_GAIN):
     return np.minimum(colour*gain, .8)
 
 
-def build(candidate, out, *, motion=None, frame=1, scalp=None, eyes_only=False):
+def build(candidate, out, *, motion=None, frame=1, scalp=None, eyes_only=False, animate_lashes=False):
     """Writes the files above into `out` (a prepared scene) and returns what was made. motion: a native GNM motion directory; the hair is
     then made for its `frame`, in the scene's rest space, so the scene's own rigid head motion places it.
     scalp: a strand file from `scalp grow` for this candidate."""
@@ -232,11 +232,16 @@ def build(candidate, out, *, motion=None, frame=1, scalp=None, eyes_only=False):
     skin = triangles[exterior[triangles].all(1)]; head = full
     if motion:
         with np.load(Path(motion)/'motion.npz', allow_pickle=False) as m:
-            turns, joint, moved = m['rotations'][frame-1].astype(float), m['joints'][frame-1, 1].astype(float), m['vertices'][frame-1].astype(float)
-        local = rotation_matrices(turns); R = z['rotation']@(local[0]@local[1])@z['rotation'].T
+            turns, joints, moved = m['rotations'], m['joints'], m['vertices']
         with np.load(out/'scene_assets.npz', allow_pickle=False) as scene:
             rest = scene['rest_joints'][1].astype(float)
-        head = (moved-(joint-R@rest))@R                                    # undo the turn the scene applies to the whole object
+
+        def posed_head(index):
+            local = rotation_matrices(turns[index].astype(float))
+            R = z['rotation']@(local[0]@local[1])@z['rotation'].T
+            return (moved[index]-(joints[index, 1]-R@rest))@R
+
+        head = posed_head(frame-1)
 
     arrays, grown = {}, {}
     config = candidate/'eye_region.json'
@@ -247,7 +252,22 @@ def build(candidate, out, *, motion=None, frame=1, scalp=None, eyes_only=False):
     s = lash.lashes(neutral, skin, evidence=evidence, eyes=_balls(z, neutral, triangles))
     # lash.pose wants both heads in one head pose: take the pose out, judged by the skin above the brows
     top = np.flatnonzero(exterior & (neutral[:, 1] > neutral[lash.openings(neutral, skin)[1, 'upper'], 1].max()+.025))
-    R, t = rigid(neutral[top], head[top]); q = lash.pose(s, (head-t)@R, neutral, skin)@R.T+t
+    reference = None
+    if motion:
+        metadata = Path(motion)/'motion.json'
+        if metadata.exists() and json.loads(metadata.read_text()).get('gaze_skin'):
+            rotation, translation = rigid(neutral[top], full[top])
+            reference = (full-translation)@rotation
+
+    def posed_lashes(vertices):
+        R, t = rigid(neutral[top], vertices[top])
+        return lash.pose(s, (vertices-t)@R, neutral, skin, reference=reference)@R.T+t
+
+    q = posed_lashes(head)
+    if reference is not None and animate_lashes:
+        arrays['lash_animation'] = np.stack([
+            (q if i == frame-1 else posed_lashes(posed_head(i))).astype(np.float32)
+            for i in range(len(turns))])
     for label, (points, item) in list(grown.items())+[('lash', (q, s))]:
         name = label if label == 'lash' else 'brow_'+label
         arrays.update(_arrays(name, points, item))

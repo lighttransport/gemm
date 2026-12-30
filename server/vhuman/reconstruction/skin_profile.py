@@ -13,7 +13,7 @@ import time
 import numpy as np
 from .skin_scatter import (scatter_lighting, recombine_skin, preserve_native_regions,
                            suppress_indirect_spikes, smooth_scatter_correction)
-from .eye_contact import eye_side_masks, lid_shade, soften_contact
+from .eye_contact import eye_side_masks, lid_shade, soften_contact, upper_lining_enabled
 
 
 def default_overrides(quality, ablate, overrides=None):
@@ -120,6 +120,22 @@ def preflight(request):
         if not np.isfinite(pore_scale) or pore_scale<0:raise ValueError(f'{key} must be finite and nonnegative')
 
 
+def lid_profile_outliers(result, native, eye, skin, depth, focal):
+    """Detect isolated subtractive diffusion errors on opaque skin near the lid."""
+    from scipy.ndimage import median_filter
+    from .eye_contact import skin_contact_band
+    luma = np.array([.2126, .7152, .0722], np.float32)
+    value = result[..., :3]@luma
+    reference = native[..., :3]@luma
+    suspect = (skin > .99) & (eye == 0) & (reference > 0) & (value < .5*reference)
+    if not suspect.any():
+        return suspect
+    # Preserve real dark creases and lash shadows. Require disagreement
+    # with both the native render and the immediate neighbourhood.
+    suspect &= skin_contact_band(eye, skin, depth, focal, .0025) > 0
+    return suspect & (value < .5*median_filter(value, size=3))
+
+
 def compose(native, passes, metadata, overrides):
     """Compose exact material AOVs; independent of topology, pose and camera fit."""
     if 'skin_profile' not in passes or 'eye_mask' not in passes:
@@ -185,14 +201,21 @@ def compose(native, passes, metadata, overrides):
     skin_coverage=float(overrides.get('eye_contact_skin_coverage',0.))
     if not np.isfinite(skin_coverage) or skin_coverage not in (0.,1.):
         raise ValueError('eye_contact_skin_coverage must be 0 or 1')
+    layered=overrides.get('eye_model_layered2',0.) >= .5
+    lined=upper_lining_enabled(overrides)
+    restored=0
+    if layered:
+        outliers=lid_profile_outliers(result,native,eye,skin,depth,focal)
+        result[outliers]=native[outliers]
+        restored=int(outliers.sum())
     sides=eye_side_masks(eye,depth) if ('eye_lid_shade_left' in overrides or 'eye_lid_shade_right' in overrides) else None   # before the blur, which softens its edge too
     if sides:
         for side in ('left','right'):
             strength=float(overrides.get('eye_lid_shade_'+side,overrides.get('eye_lid_shade',0.)))
             if strength and side in sides:
-                result=lid_shade(result,eye*sides[side],depth,focal,strength=strength)
+                result=lid_shade(result,eye*sides[side],depth,focal,strength=strength,layered=layered,lined=lined)
     else:
-        result=lid_shade(result,eye,depth,focal,strength=float(overrides.get('eye_lid_shade',0.)))
+        result=lid_shade(result,eye,depth,focal,strength=float(overrides.get('eye_lid_shade',0.)),layered=layered,lined=lined)
     if contact:
         result=soften_contact(result,eye,depth,focal,
             width_m=float(overrides.get('eye_contact_width_m',.0012)),
@@ -207,7 +230,7 @@ def compose(native, passes, metadata, overrides):
             lower_strength=float(overrides['eye_contact_lower_strength']) if overrides.get('eye_contact_lower_strength') is not None else None,
             thin_aperture=bool(thin_aperture),skin_coverage=bool(skin_coverage))
     record=dict(method='UE-inspired diffuse lighting profile; native thin parts/non-skin preserved',
-                radius_mm=radii.tolist(),weight=weight,contact_blur=contact,contact_thin_aperture=contact and bool(thin_aperture),
+                radius_mm=radii.tolist(),weight=weight,lid_native_restored=restored,contact_blur=contact,contact_thin_aperture=contact and bool(thin_aperture),
                 contact_skin_coverage=contact and bool(skin_coverage) and float(overrides.get('eye_contact_skin_strength',0.))>0,
                 indirect_firefly_guard=bool(guard),indirect_firefly_guard_mode=int(guard),guarded_opaque_skin_pixels=guarded,
                 scatter_denoise_mode=int(denoise),

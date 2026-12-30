@@ -104,3 +104,73 @@ def native_preservation_profile(data, excluded_native, surface_positions, skin_m
     value = (weights[neighbours] * inverse).sum(-1) / inverse.sum(-1)
     result[valid] = np.clip(value,0,1) * np.clip(mask[valid],0,1)
     return result
+
+
+def upper_lid_stretch(rest, posed, triangles, paths):
+    """Area expansion on the upper lids, invariant to rigid head motion."""
+    rest, posed = np.asarray(rest, float), np.asarray(posed, float)
+
+    def area(points):
+        a, b, c = points[triangles].transpose(1, 0, 2)
+        double = np.linalg.norm(np.cross(b-a, c-a), axis=1)
+        return np.bincount(triangles.ravel(), np.repeat(double, 3), minlength=len(points))
+
+    def ramp(t):
+        t = np.clip(t, 0., 1.)
+        return t*t*(3.-2.*t)
+
+    ratio = area(posed)/np.maximum(area(rest), 1e-15)
+    region = np.zeros(len(rest))
+    for path in paths:
+        distance = distance_to_segments(rest, path)
+        order = np.argsort(path[:, 0])
+        edge = np.interp(rest[:, 0], path[order, 0], path[order, 1])
+        above = ramp((rest[:, 1]-edge+.001)/.0015)
+        region = np.maximum(region, above*ramp((.010-distance)/.005))
+    return np.float32(region*ramp((ratio-1.12)/.85))
+
+
+def lid_fields(rest, triangles, paths):
+    """Bind area, fold coordinates and falloff to the captured lid margins.
+
+    The mean incident face area matches Blender's face-to-point conversion.
+    Coordinates are in mm, positive above the upper margin and negative
+    below the lower. Preserve the coordinate outside the mask so subdivision
+    at the boundary cannot create another crease.
+    """
+    rest = np.asarray(rest, float)
+    a, b, c = rest[triangles].transpose(1, 0, 2)
+    area = .5*np.linalg.norm(np.cross(b-a, c-a), axis=1)
+    count = np.bincount(triangles.ravel(), minlength=len(rest))
+    mean = np.bincount(triangles.ravel(), np.repeat(area, 3), minlength=len(rest))/np.maximum(count, 1)
+
+    def smooth(t):
+        t = np.clip(t, 0., 1.)
+        return t*t*(3.-2.*t)
+
+    phase, mask, stretch = np.zeros((3, len(rest)))
+    nearest = np.full(len(rest), np.inf)
+    for upper, lower in paths:
+        for is_upper, path in ((True, upper), (False, lower)):
+            x, y = rest[:, 0], rest[:, 1]
+            distance = distance_to_segments(rest, path)
+            order = np.argsort(path[:, 0])
+            edge = np.interp(x, path[order, 0], path[order, 1])
+            width = np.ptp(path[:, 0])
+            if width < 1e-6:
+                raise ValueError('degenerate lid span')
+            u = np.clip((x-path[:, 0].min())/width, 0., 1.)
+            height = (y-edge)*1000
+            if is_upper:
+                stretch = np.maximum(stretch, smooth((height+1.)/1.5)*smooth((.010-distance)/.005))
+            # Follow the arch and vary the spacing gradually toward each corner.
+            coord = height/np.clip(width/.029, .8, 1.2)
+            coord *= 1.+.13*np.cos(2*np.pi*u)+.035*np.sin(7*np.pi*u)
+            weight = np.sin(np.pi*np.minimum(u, 1.-u))**2*smooth((.010-distance)/.004)
+            weight *= smooth(((height if is_upper else -height)-.35)/1.2)
+            use = distance < nearest
+            phase[use], mask[use] = coord[use], weight[use]
+            nearest[use] = distance[use]
+    return {name: values.astype(np.float32) for name, values in
+            [('lid_bind_area', mean), ('lid_phase_mm', phase), ('lid_fold_mask', mask),
+             ('lid_stretch_mask', stretch)]}

@@ -124,13 +124,25 @@ def render(candidate, out, *, device='hip', preset='draft', accessories='keep',
             raise ValueError('appearance belongs to a different reconstruction')
         for name in ('expression_appearance.npz','expression_appearance.json'):
             shutil.copyfile(appearance/name,out/name)
+    if motion:
+        motion=Path(motion).resolve()
+        track=json.loads((motion/'motion.json').read_text())
+        from .observations import sha256
+        if track['candidate_geometry_sha256']!=sha256(candidate/'geometry.npz'):
+            raise ValueError('motion belongs to a different reconstruction')
+        if track.get('motion_sha256') and track['motion_sha256']!=sha256(motion/'motion.npz'):
+            raise ValueError('motion file hash mismatch')
+        if 'skin_min_oriented_area_ratio' not in track:
+            raise ValueError('motion lacks the native skin topology gate; refit this legacy track')
+        if not 1<=frame<=track['frames']:raise ValueError('render frame outside motion range')
     face_report=None
     if scalp_hair and not (face_hair and include_hair):
         raise ValueError('scalp strands need the hair and face hair to be on')
     if face_hair:
         # brow and lash strands (hair/face.py); they replace the scene's lash tubes and the painted brows
         from ..hair.face import build as build_face_hair
-        face_report=build_face_hair(candidate,out,motion=motion,frame=frame,scalp=scalp_hair)
+        face_report=build_face_hair(candidate,out,motion=motion,frame=frame,scalp=scalp_hair,
+                                    animate_lashes=save_blend)
     res_px,spp=PRESETS[preset]
     request = dict(out=str(out), device=device, preset=preset, gpu_index=gpu_index,lighting=lighting,yaw=yaw,exposure=exposure,sss_weight=sss_weight,
                    camera=camera,pitch=pitch,distance_scale=distance_scale,focal_scale=focal_scale,hdri=hdri_record,
@@ -144,16 +156,6 @@ def render(candidate, out, *, device='hip', preset='draft', accessories='keep',
         if not noisy:raise ValueError('truth passes are written by the noisy output node; keep noisy=True')
         request['truth']=True
     if motion:
-        motion=Path(motion).resolve()
-        track=json.loads((motion/'motion.json').read_text())
-        from .observations import sha256
-        if track['candidate_geometry_sha256']!=sha256(candidate/'geometry.npz'):
-            raise ValueError('motion belongs to a different reconstruction')
-        if track.get('motion_sha256') and track['motion_sha256']!=sha256(motion/'motion.npz'):
-            raise ValueError('motion file hash mismatch')
-        if 'skin_min_oriented_area_ratio' not in track:
-            raise ValueError('motion lacks the native skin topology gate; refit this legacy track')
-        if not 1<=frame<=track['frames']:raise ValueError('render frame outside motion range')
         request.update(motion=str(motion),frame=frame)
     # A measured tooth shade travels with the candidate (cycles_scene.full_mouth_materials reads out/teeth.json).
     # skin_normal_map: the candidate's per-texel skin_normal.png (Blender tangent convention) enters the 'full' skin graph,

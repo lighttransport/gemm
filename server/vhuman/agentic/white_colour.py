@@ -53,9 +53,22 @@ def apply(optical, eye_params, colour=USUAL):
     """Set the eye white of optical/eyes.json. Returns dict(linear, tint)."""
     import json
     from pathlib import Path
-    optical = Path(optical); document = json.loads((optical/'eyes.json').read_text()); params = json.loads(json.dumps(eye_params)); overrides = document.setdefault('eye_param_overrides', {})
+    path = Path(optical)/'eyes.json'
+    document = json.loads(path.read_text())
+    got = set_colour(document, eye_params, colour)
+    path.write_text(json.dumps(document, indent=2))
+    return got
+
+
+def set_colour(document, eye_params, colour):
+    """Update the reported colour and the renderer tint together in a pending fit."""
+    import copy
+    params = copy.deepcopy(eye_params)
+    overrides = document.setdefault('eye_param_overrides', {})
     for group, values in overrides.items():
         params.setdefault(group, {}).update(values)
-    params['sclera'].update(use_custom_tint=True, tint=[1., 1., 1.]); tint = np.clip(np.asarray(colour)/np.maximum(visible(params), 1e-3), .05, 1.)
-    overrides.setdefault('sclera', {}).update(use_custom_tint=True, tint=tint.tolist()); got = dict(linear=np.asarray(colour).tolist(), tint=tint.tolist()); document['white_colour'] = got
-    (optical/'eyes.json').write_text(json.dumps(document, indent=2)); return got
+    params['sclera'].update(use_custom_tint=True, tint=[1., 1., 1.])
+    tint = np.clip(np.asarray(colour)/np.maximum(visible(params), 1e-3), .05, 1.).tolist()
+    overrides.setdefault('sclera', {}).update(use_custom_tint=True, tint=tint)
+    document['white_colour'] = dict(linear=np.asarray(colour).tolist(), tint=tint)
+    return document['white_colour']

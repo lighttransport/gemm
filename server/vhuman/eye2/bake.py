@@ -20,7 +20,7 @@ from PIL import Image
 from . import geometry as G
 from . import textures as T
 
-ASSET_VERSION = 20
+ASSET_VERSION = 21
 SOURCE = dict(left=('eye_unified_clean_ring_none.png', 'eye_unified.png'),
               right=('eye_unified_right_bilateral.png', 'eye_unified_right.png', 'eye_unified.png'))
 PARAMS = dict(left=('eye_params.json',), right=('eye_params_right.json', 'eye_params.json'))
@@ -101,21 +101,29 @@ def measure_basecolor_exr(path, pupil_frac: float, r_iris: float = .4875) -> dic
 
 
 def build_eye(base: Path, side: str, out: Path | None = None, *, fast: bool = False, seed_salt: int = 0,
-              ue_basecolor=None) -> dict:
+              ue_basecolor=None, portrait_white=None) -> dict:
     base = Path(base); out = Path(out or base)
     p = json.loads(_first(base, PARAMS[side]).read_text())
-    try:
-        src = _first(base, SOURCE[side])
-        m = measure(np.asarray(Image.open(src).convert('RGB')))
-    except FileNotFoundError:
-        if not ue_basecolor:
-            raise
-        src, m = None, dict(pupil_frac=.26)          # base without angular textures (e.g. eye_map v2): default pupil
-    if ue_basecolor:
-        m = measure_basecolor_exr(ue_basecolor, m['pupil_frac'], G.ANATOMICAL['L'])
-    if ue_basecolor:
-        src = Path(ue_basecolor)
-    d = G.dims_from_params(p, float(np.clip(m['pupil_frac'], .15, .55)))
+    if portrait_white is not None:
+        from . import portrait
+        if ue_basecolor is not None:
+            raise ValueError('choose a single identity source')
+        src = portrait.source(base, side)
+        m, rgb = portrait.measure(base, side, p, portrait_white)
+        d = G.dims_from_params(p, m['pupil_frac'], anatomical=False)
+    else:
+        try:
+            src = _first(base, SOURCE[side])
+            m = measure(np.asarray(Image.open(src).convert('RGB')))
+        except FileNotFoundError:
+            if not ue_basecolor:
+                raise
+            src, m = None, dict(pupil_frac=.26)          # base without angular textures (e.g. eye_map v2): default pupil
+        if ue_basecolor:
+            m = measure_basecolor_exr(ue_basecolor, m['pupil_frac'], G.ANATOMICAL['L'])
+        if ue_basecolor:
+            src = Path(ue_basecolor)
+        d = G.dims_from_params(p, float(np.clip(m['pupil_frac'], .15, .55)))
     seed = int(p['structure'].get('seed', 1)) * 7919 + (0 if side == 'left' else 1) + 101 * seed_salt
     s = p['sclera']
     vasc = float(np.clip(.3 + .6 * float(s.get('vascularity_intensity', 0.)), 0, 1.5))   # MH range 0..2
@@ -125,13 +133,19 @@ def build_eye(base: Path, side: str, out: Path | None = None, *, fast: bool = Fa
     skirt = .9 * np.full(3, max(m['near'])) * np.array([.98, .97, .96])     # same neutral as the limbal white band
     ia, ih_ = T.iris_maps(T.IrisColors(np.array(m['inner']), np.array(m['outer']), d.pupil / d.L, skirt), seed,
                           h=ih, w=iw, structure=p.get('structure'))
+    if portrait_white is not None:
+        ia = portrait.personalize(ia, rgb, m['pupil_frac'])
+        ia, ih_ = portrait.fibre_bundles(ia, ih_, seed, p.get('structure', {}).get('fibers', .5))
     limbus = np.array(p['cornea'].get('limbus_color', (.85, .89, 1.)), float)
     sa, sh_, deep, sup, vessels = T.sclera_maps(
         d, T.ScleraColors(np.array(m['near']), np.array(m['far']), limbus), seed,
         vascularity=vasc, coverage=cov, h=sh, w=sw,
-        periph_red=.25 if m.get('source') == 'ue_basecolor' else 1.)   # measured far colour already holds the redness
+        periph_red=.25 if m.get('source') in ('ue_basecolor', 'portrait') else 1.,
+        neutral_band=portrait_white is None)   # measured far colour already holds the redness
     amp = .00006 * d.scale
-    parts = [G.shell(d), G.chamber(d), G.iris(d, ih_, amp), G.pupil_cup(d)]
+    cup = G.pupil_cup(d, recessed=portrait_white is not None)
+    chamber = G.chamber(d, cup=cup if portrait_white is not None else None)
+    parts = [G.shell(d), chamber, G.iris(d, ih_, amp), cup]
     pre = f'eye2_{side}'
     Image.fromarray(linear_to_srgb_u8(ia)).save(out / f'{pre}_iris_albedo.png')
     u16(.5 + .5 * ih_).save(out / f'{pre}_iris_height.png')

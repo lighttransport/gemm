@@ -32,7 +32,7 @@ def profile_gain(radial):
     return np.clip((levels/np.median(levels))**.45, .8, 1.22).tolist()
 
 
-def apply(root, optical, head, observations):
+def apply(root, optical, head, observations, *, illumination=None, layered=False, light=None):
     path = optical/'eyes.json'
     doc = json.loads(path.read_text())
     settings = copy.deepcopy(head['eye_params'])
@@ -85,6 +85,9 @@ def apply(root, optical, head, observations):
         elif doc.get('plate'):
             row['source'] = 'personal colour over shared plate'
     result = dict(sides=sides)
+    if (illumination is not None or layered) and light:
+        from ..reconstruction.observations import sha256
+        result['light_sha256'] = sha256(light)
     if ratios and np.ptp(ratios) < .09:
         apparent = float(np.median(ratios))
         ratio = physical_ratio(apparent, settings)
@@ -92,11 +95,20 @@ def apply(root, optical, head, observations):
             group = overrides.setdefault('pupil', {})
             group['dilation'] = float(np.clip(ratio/params.P_REF/settings['pupil']['scale'], .25, 2.))
             result.update(apparent_pupil=apparent, physical_pupil=ratio)
-    if whites and np.ptp(whites) < .15:
+    if layered:
+        result['layered'] = True
+    if illumination is not None:
+        from .eye_illumination import gain as white_gain
+        white = np.array(doc['white_colour']['linear'])
+        gain = white_gain(illumination.values(), white)
+        result.update(illumination=illumination, white_gain=gain)
+        if gain != 1.:
+            white_colour.set_colour(doc, head['eye_params'], white*gain)
+    elif whites and np.ptp(whites) < .15:
         # Treat low irradiance as occlusion, not pigmentation. Limit albedo changes to 10%.
         gain = float(np.clip((np.median(whites)/iris_colour.WHITE)**.22, .95, 1.1))
         white = np.array(doc['white_colour']['linear'])*gain
-        doc['white_colour'] = white_colour.apply(optical, head['eye_params'], white)
+        white_colour.set_colour(doc, head['eye_params'], white)
         result['white_gain'] = gain
     doc['appearance_v2'] = result
     path.write_text(json.dumps(doc, indent=2))

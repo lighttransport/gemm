@@ -61,7 +61,20 @@ def in_front(q, vertices, triangles, *, step=1.5e-4, rounds=12, whole=False):
     return q
 
 
-def pose(s, head, bind, triangles):
+def _flex(rest, root, turn, swing, yaw):
+    """Rotate segments individually so a descending lid can uncurl the tips."""
+    d = np.diff(rest, axis=1)
+    distal = np.linspace(0., 1., d.shape[1])
+    tilt = turn[:, None] + .55*swing[:, None]*distal**2
+    x, y, z = d.transpose(2, 0, 1)
+    h = y*np.cos(tilt)+z*np.sin(tilt)
+    depth = z*np.cos(tilt)-y*np.sin(tilt)
+    a = yaw[:, None]
+    segments = np.stack([x*np.cos(a)+depth*np.sin(a), h, depth*np.cos(a)-x*np.sin(a)], -1)
+    return np.concatenate([root[:, None], root[:, None]+segments.cumsum(1)], axis=1)
+
+
+def pose(s, head, bind, triangles, *, reference=None):
     """(S, P, 3) lashes with the lids of `head` moved from `bind`, the head they were grown on; both in the same head pose. A lash turns as
     far as its root has turned about the eye (the lid edge's own triangles tilt unevenly in a blink), upper ones further, and what the
     other lid would cover moves in front of it. Bake the result as morph targets for a runtime."""
@@ -71,8 +84,34 @@ def pose(s, head, bind, triangles):
     c = np.array([centre[1 if x > 0 else -1] for x in rest[:, 0, 0]])
     about = lambda p: np.arctan2(p[:, 1]-c[:, 1], p[:, 2]-c[:, 2])
     turn = (about(root)-about(rest[:, 0]))*np.where(upper, SWING, 1.); cos, sin = np.cos(turn)[:, None], np.sin(turn)[:, None]
+    if reference is not None:
+        # Measure only animation on top of the fitted portrait.
+        offset = strands.anchors(head-reference, s.corners, s.weights)
+        swing = np.minimum(about(root)-about(root-offset), 0.)*upper
+        yaw = np.clip(offset[:, 0]/.012, -.18, .18)
+        return in_front(_flex(rest, root, turn.ravel(), swing, yaw), head, np.asarray(triangles), whole=True)
     d = rest-rest[:, :1]; q = root[:, None]+np.stack([d[..., 0], cos*d[..., 1]+sin*d[..., 2], cos*d[..., 2]-sin*d[..., 1]], -1)
     return in_front(q, head, np.asarray(triangles), whole=True)
+
+
+def guide_roots(s, segments):
+    """Concentrate nearby strands around observed strokes without changing strand count."""
+    positions = s.copy()
+    centres = np.linspace(.17, .89, len(segments))
+    angles = np.interp(s, centres, [(item or {}).get('angle', 0.) for item in segments])
+    for i, item in enumerate(segments):
+        tracks = (item or {}).get('roots', [])
+        if not tracks:
+            continue
+        lo, hi = .08+.90*np.array([24*i, 24*i+24])/119
+        inside = (s >= lo) & (s < hi)
+        delta = np.array([r['at'] for r in tracks])-s[inside, None]
+        nearest = np.argmin(np.abs(delta), axis=1)
+        distance = delta[np.arange(len(nearest)), nearest]
+        strength = np.array([r['confidence'] for r in tracks])[nearest]*np.exp(-.5*(distance/.025)**2)
+        positions[inside] += .4*strength*distance
+        angles[inside] += .6*strength*(np.array([r['angle'] for r in tracks])[nearest]-angles[inside])
+    return positions, angles
 
 
 def lashes(vertices, triangles, *, evidence=None, eyes=(), colour=(.012, .008, .006), seed=0, length=1., amount=1.):
@@ -94,19 +133,23 @@ def lashes(vertices, triangles, *, evidence=None, eyes=(), colour=(.012, .008, .
         if any(segments):
             cumulative = np.r_[0, np.cumsum(density)]
             s = np.interp((s-INNER)/(1-INNER), cumulative/cumulative[-1], np.linspace(INNER, .995, len(cumulative)))
+        # Retain clump membership when a small root shift crosses a clump boundary.
+        original = s
+        if any(segments):
+            s, measured_lean = guide_roots(s, segments)
         k = np.clip(np.searchsorted(run, s*total, 'right')-1, 0, len(step)-1); u = (s*total-run[k])/step[k]
         at = line[k]*(1-u[:, None])+line[k+1]*u[:, None]
         centre = v[np.r_[rings[side, 'upper'], rings[side, 'lower']]].mean(0)
         t = line[k+1]-line[k]; t /= np.linalg.norm(t, axis=1, keepdims=True)
         away = at-centre; away -= (away*t).sum(1, keepdims=True)*t; away /= np.linalg.norm(away, axis=1, keepdims=True)         # from the opening, within the lid
         # outer lashes swing towards the temple; lashes stand in uneven clumps whose tips meet
-        many = max(n//6, 1); clump = np.clip((s*many+rng.uniform(-.7, .7, n)).astype(int), 0, many-1); lean = np.radians(np.interp(s, [0, .5, 1], [-8, 4, 34])+rng.normal(0, 8, many)[clump])
+        many = max(n//6, 1); clump = np.clip((original*many+rng.uniform(-.7, .7, n)).astype(int), 0, many-1); lean = np.radians(np.interp(s, [0, .5, 1], [-8, 4, 34])+rng.normal(0, 8, many)[clump])
         # ahead, up and out are the head's, level, not the lid's: taken from the sloping edge, lashes tip down and cross the eye towards the corners
         def local(key, default):
             centres = np.linspace(.17, .89, len(segments))
             return np.interp(s, centres, [(v or {}).get(key, default) for v in segments])
         if any(segments):
-            lean += np.radians(local('angle', 0.))
+            lean += np.radians(measured_lean)
             widths.append(local('width', 1.))
         else:
             widths.append(np.ones(n))

@@ -14,7 +14,7 @@ import numpy as np
 from mathutils import Matrix,Vector
 
 
-def lamp_occlusion(objects,materials,direction,name,radius=0.,view=None):
+def lamp_occlusion(objects,materials,direction,name,radius=0.,view=None,mirror_origin=None):
     """Per-vertex 1 where the eye surface sees a lamp direction, 0 where the lids shadow it.
 
     The sharp lamp reflections of soft_limbus are camera-ray emission, so Cycles
@@ -35,7 +35,7 @@ def lamp_occlusion(objects,materials,direction,name,radius=0.,view=None):
     if not occluders:return Vector(direction).normalized()
     def clear(p,d):
         return not any(t.ray_cast(p+d*1e-4,d,.3)[0] is not None for t in occluders)
-    eye=[o for o in objects.values() if o.type=='MESH' and any(m in (materials['sclera'],materials['cornea']) for m in o.data.materials)]
+    eye=[o for o in objects.values() if o.type=='MESH' and any(m in materials.values() for m in o.data.materials)]
     d=Vector(direction).normalized()
     view=Vector(view if view is not None else (0,0,1)).normalized()
     def core_visible(alt):
@@ -52,10 +52,104 @@ def lamp_occlusion(objects,materials,direction,name,radius=0.,view=None):
             alt=Vector((d.x,d.y-drop,d.z)).normalized()
             if core_visible(alt)>=3:d=alt;break
     for obj in eye:
-        visible=np.array([1. if clear(obj.matrix_world@v.co,d) else 0. for v in obj.data.vertices],np.float32)
+        if mirror_origin is None:
+            visible=np.array([1. if clear(obj.matrix_world@v.co,d) else 0. for v in obj.data.vertices],np.float32)
+        else:
+            # Each point on the cornea reflects a different part of an extended
+            # source. Trace that direction against the lids once for all lamps.
+            normals=obj.matrix_world.to_3x3().inverted().transposed()
+            visible=np.zeros(len(obj.data.vertices),np.float32)
+            for v in obj.data.vertices:
+                p=obj.matrix_world@v.co
+                normal=(normals@v.normal).normalized()
+                toward=(mirror_origin-p).normalized()
+                cosine=normal.dot(toward)
+                if cosine>0:
+                    visible[v.index]=clear(p,2*cosine*normal-toward)
         attr=obj.data.attributes.get(name) or obj.data.attributes.new(name,'FLOAT','POINT')
         attr.data.foreach_set('value',visible)
     return d
+
+
+def live_mirror_visibility(objects, camera, shells, films):
+    """Raycast in each receiver's local space. No frame handlers or script permissions."""
+    # Share animated mesh data with the visible skin, omitting subdivision
+    # and material displacement from the visibility acceleration structure.
+    cage=bpy.data.objects.new('Eye occlusion cage',objects['skin'].data)
+    bpy.context.collection.objects.link(cage)
+    cage.hide_render=True
+    cage.hide_set(True)
+    lids=[cage]+[obj for obj in objects.values() if obj is not None and not obj.hide_render
+                 and ('_lid_margin' in obj.name or '_tearline' in obj.name and obj.name.endswith('_lining'))]
+
+    def graph(name, blockers):
+        tree=bpy.data.node_groups.new(name,'GeometryNodeTree')
+        tree.interface.new_socket(name='Geometry',in_out='INPUT',socket_type='NodeSocketGeometry')
+        tree.interface.new_socket(name='Geometry',in_out='OUTPUT',socket_type='NodeSocketGeometry')
+        connect=tree.links.new
+
+        def node(kind,x,y):
+            n=tree.nodes.new(kind)
+            n.location=(x,y)
+            return n
+
+        def relative(obj,x,y):
+            info=node('GeometryNodeObjectInfo',x,y)
+            info.transform_space='RELATIVE'
+            info.inputs['Object'].default_value=obj
+            return info
+
+        def vector(op,x,y,a,b=None):
+            n=node('ShaderNodeVectorMath',x,y)
+            n.operation=op
+            connect(a,n.inputs[0])
+            if b is not None:connect(b,n.inputs[1])
+            return n
+
+        target=node('GeometryNodeJoinGeometry',-220,440)
+        for i,obj in enumerate(blockers):
+            info=relative(obj,-1350+220*(i%4),850+300*(i//4))
+            connect(info.outputs['Geometry'],target.inputs[0])
+        eye=relative(camera,-1400,90).outputs['Location']
+        pos=node('GeometryNodeInputPosition',-1400,270).outputs[0]
+        normal=node('GeometryNodeInputNormal',-1100,-240).outputs[0]
+        incident=vector('SUBTRACT',-1140,200,pos,eye).outputs[0]
+        ray=vector('NORMALIZE',-920,200,incident).outputs[0]
+        mirror=vector('REFLECT',-670,160,ray,normal).outputs[0]
+        offset=vector('SCALE',-440,190,mirror)
+        offset.inputs['Scale'].default_value=.0001
+        origin=vector('ADD',-220,190,pos,offset.outputs[0]).outputs[0]
+        cast=node('GeometryNodeRaycast',0,320)
+        connect(target.outputs[0],cast.inputs['Target Geometry'])
+        connect(origin,cast.inputs['Source Position'])
+        connect(mirror,cast.inputs['Ray Direction'])
+        cast.inputs['Ray Length'].default_value=.3
+        cosine=vector('DOT_PRODUCT',-430,-130,normal,ray)
+        facing=node('ShaderNodeMath',-190,-140)
+        facing.operation='LESS_THAN'
+        connect(cosine.outputs['Value'],facing.inputs[0])
+        facing.inputs[1].default_value=0.
+        clear=node('FunctionNodeBooleanMath',260,140)
+        clear.operation='NIMPLY'
+        connect(facing.outputs[0],clear.inputs[0])
+        connect(cast.outputs['Is Hit'],clear.inputs[1])
+        store=node('GeometryNodeStoreNamedAttribute',500,320)
+        store.domain='POINT'
+        store.data_type='FLOAT'
+        store.inputs['Name'].default_value='eye_mirror_visibility'
+        connect(node('NodeGroupInput',260,400).outputs[0],store.inputs['Geometry'])
+        connect(clear.outputs[0],store.inputs['Value'])
+        connect(store.outputs['Geometry'],node('NodeGroupOutput',740,320).inputs[0])
+        return tree
+
+    # Tears can shadow the shell. Exclude the strips from their own
+    # visibility graph to avoid both self hits and dependency cycles.
+    for name,receivers,blockers in [('Tear film visibility',films,lids),
+                                    ('Corneal visibility',shells,lids+films)]:
+        if receivers:
+            tree=graph(name,blockers)
+            for obj in receivers:
+                obj.modifiers.new(name,'NODES').node_group=tree
 
 
 def soft_limbus(materials,cornea,width,wet,out,crisp=0.,request=None,objects=None,view=None,portrait=False):
@@ -83,18 +177,93 @@ def soft_limbus(materials,cornea,width,wet,out,crisp=0.,request=None,objects=Non
     fade=nt.nodes.new('ShaderNodeMapRange');fade.interpolation_type='SMOOTHERSTEP';fade.clamp=True;fade.inputs['From Min'].default_value=size*(1-width);fade.inputs['From Max'].default_value=size;nt.links.new(radius,fade.inputs['Value'])
     bend=nt.nodes.new('ShaderNodeMath');bend.operation='POWER';bend.inputs[1].default_value=2.;nt.links.new(fade.outputs['Result'],bend.inputs[0])     # most of the change close to the rim: the iris keeps its size
     mix=nt.nodes.new('ShaderNodeMixShader');nt.links.new(bend.outputs[0],mix.inputs[0]);nt.links.new(cornea.outputs['BSDF'],mix.inputs[1]);nt.links.new(film.outputs['BSDF'],mix.inputs[2]);nt.links.new(mix.outputs[0],nt.nodes.get('Material Output').inputs['Surface'])
+    appearance=(request or {}).get('material_overrides') or {}
+    crisp_reflections({key:materials[key] for key in ('sclera','cornea')},crisp,request,objects,view,
+                      portrait=portrait,follow_light=bool(appearance.get('eye_follow_light')))
+
+
+def light_driver(socket, control, prop, expression, index=None):
+    """Drive the environment lookup and its fitted mirror contribution together."""
+    curve=socket.driver_add('default_value') if index is None else socket.driver_add('default_value',index)
+    driver=curve.driver
+    var=driver.variables.new()
+    var.name='value'
+    var.type='SINGLE_PROP'
+    var.targets[0].id=control
+    var.targets[0].data_path=f'["{prop}"]'
+    driver.expression=expression
+
+
+def interactive_light(control, mapping, background, hdri):
+    control['light_yaw']=0.
+    control.id_properties_ui('light_yaw').update(min=-180.,max=180.,default=0.,
+        description='Turn the portrait environment and its reflections in degrees')
+    control['light_gain']=1.
+    control.id_properties_ui('light_gain').update(min=0.,max=4.,default=1.,
+        description='Multiply the environment strength and eye highlights')
+    base=float(np.radians(hdri.get('rotation_deg',0.)))
+    light_driver(mapping.inputs['Rotation'],control,'light_yaw',f'{base}+radians(value)',2)
+    light_driver(background.inputs['Strength'],control,'light_gain',f"{float(hdri.get('strength',1.))}*value")
+
+
+def crisp_reflections(materials,crisp,request,objects,view,*,portrait,follow_light,mirror_origin=None):
+    # Only layered shells have a pose-specific mirror visibility pass.
+    moving=bool(request.get('motion'))
+    if follow_light and moving and mirror_origin is None:return
     path=Path(request['hdri']['path']).with_name('light.json') if crisp and request.get('lighting')=='hdri' else None
     doc=json.loads(path.read_text()) if path and path.is_file() else {}
     lamps=doc.get('eye_lamps') or [v for v in doc.get('lamps',[]) if v['width_degrees']>3.]   # eye-measured lamp shapes beat the skin's blurred fit
     eye_shapes=bool(doc.get('eye_lamps'))
+    fitted=[]
+    transform=Matrix.Identity(3)
+    if lamps and follow_light:
+        hdri=request['hdri']
+        measured=request['material_overrides'].get('eye_reflections') or {}
+        if not eye_shapes and portrait:
+            if __package__:
+                from .portrait_optics import reflection_fallback
+            else:
+                if str(Path(__file__).parent) not in sys.path:sys.path.insert(0,str(Path(__file__).parent))
+                from portrait_optics import reflection_fallback
+            recovered=reflection_fallback(lamps,measured,hdri)
+            if recovered:
+                lamps=recovered
+                eye_shapes=True
+        elif eye_shapes and measured.get('sha256') and measured['sha256']==hdri.get('sha256'):
+            fitted=[Vector(v['direction']).normalized() for v in measured['lamps']]
+        # Invert the environment lookup, including its conversion from Y-up to Z-up.
+        up=Matrix.Rotation(np.pi/2,3,'X')
+        transform=Matrix.Rotation(-np.radians(hdri.get('rotation_deg',0.)),3,'Z')@up
+        if hdri.get('up')=='y':transform=up.transposed()@transform
+        crisp*=float(hdri.get('strength',1.))
+    live=moving and mirror_origin is not None and bool(lamps)
+    if live:
+        shells=[objects[f'eye2_{side}_shell'] for side in ('left','right')]
+        films=[obj for obj in objects.values() if obj is not None and not obj.hide_render
+               and obj.name.endswith(('_tearline','_tearline_upper'))]
+        live_mirror_visibility(objects,bpy.context.scene.camera,shells,films)
+        if films:
+            materials=dict(materials,tear=films[0].data.materials[0])
     lamp_dirs=[];attr_names=[]
     for i,v in enumerate(lamps):
         radius=np.radians(max(v['half_u'],v['half_v'])) if eye_shapes else np.radians(np.clip(.35*v['width_degrees'],2.,5.))
         attr=f'crisp_lamp_occlusion_{i}'
         direction=Vector(v['direction']).normalized()
-        if objects is not None:direction=lamp_occlusion(objects,materials,direction,attr,radius,view)
+        # Refine only an existing lamp of the same HDR. Leave ambiguous and unrelated glints out.
+        if fitted:
+            closest=max(fitted,key=lambda d:d.dot(direction))
+            if closest.dot(direction)>np.cos(np.radians(16.)):
+                direction=closest
+                fitted.remove(closest)
+        if follow_light:direction=transform@direction
+        if mirror_origin is not None:
+            attr='eye_mirror_visibility'
+            if i==0 and not live:
+                lamp_occlusion(objects,materials,direction,attr,mirror_origin=mirror_origin)
+        elif objects is not None:
+            direction=lamp_occlusion(objects,materials,direction,attr,0. if follow_light else radius,view)
         lamp_dirs.append((radius,direction));attr_names.append(attr)
-    for key in ('sclera','cornea') if lamps else ():
+    for key in materials if lamps else ():
         materials[key].cycles.emission_sampling='NONE'                 # not a lamp: it would take light samples from the real ones, and the skin turns grainy
         nt=materials[key].node_tree;n=nt.nodes;l=nt.links;target=n.get('Material Output').inputs['Surface'];surface=target.links[0].from_socket
         def math(op,a,b):
@@ -103,13 +272,29 @@ def soft_limbus(materials,cornea,width,wet,out,crisp=0.,request=None,objects=Non
                 if isinstance(v,(int,float)):m.inputs[i].default_value=float(v)
                 else:l.new(v,m.inputs[i])
             return m.outputs[0]
-        mirror=n.new('ShaderNodeTexCoord').outputs['Reflection'];fresnel=n.new('ShaderNodeFresnel');fresnel.inputs['IOR'].default_value=1.376;eye=n.new('ShaderNodeLightPath').outputs['Is Camera Ray']
+        mirror=n.new('ShaderNodeTexCoord').outputs['Reflection'];fresnel=n.new('ShaderNodeFresnel');fresnel.inputs['IOR'].default_value=1.336 if key=='tear' else 1.376;eye=n.new('ShaderNodeLightPath').outputs['Is Camera Ray']
+        gain=crisp
+        if key=='tear':
+            gain*=float(request['material_overrides'].get('peri_tear_glint',.65))
+        if live and request.get('interactive_eyes'):
+            control=bpy.data.objects['Eye Controls']
+            # Rotate the mirror vector into the original light frame. With
+            # Y-up maps the fixed X rotation maps portrait Y onto lookup Z.
+            turn=n.new('ShaderNodeVectorRotate')
+            turn.rotation_type='Y_AXIS' if hdri.get('up')=='y' else 'Z_AXIS'
+            l.new(mirror,turn.inputs['Vector'])
+            light_driver(turn.inputs['Angle'],control,'light_yaw','radians(value)')
+            mirror=turn.outputs['Vector']
+            intensity=n.new('ShaderNodeValue').outputs[0]
+            light_driver(intensity,control,'light_gain','value')
+            eye=math('MULTIPLY',eye,intensity)
         for i,v in enumerate(lamps):
             radius,direction=lamp_dirs[i]
             if eye_shapes:
                 # soft-edged tilted superellipse: small lamps look round, a window is a rounded rectangle
                 d=direction
-                u=Vector((0,1,0)).cross(d)
+                axis=transform@Vector((0,1,0)) if follow_light else Vector((0,1,0))
+                u=axis.cross(d)
                 if u.length<1e-6:u=Vector((1,0,0)).cross(d)
                 u.normalize();w=d.cross(u);ang=np.radians(v['angle'])
                 ux=u*np.cos(ang)+w*np.sin(ang);wy=-u*np.sin(ang)+w*np.cos(ang)
@@ -134,7 +319,7 @@ def soft_limbus(materials,cornea,width,wet,out,crisp=0.,request=None,objects=Non
                 dot=n.new('ShaderNodeVectorMath');dot.operation='DOT_PRODUCT';l.new(mirror,dot.inputs[0]);dot.inputs[1].default_value=direction
                 edge=n.new('ShaderNodeMapRange');edge.interpolation_type='SMOOTHSTEP';edge.clamp=True;edge.inputs['From Min'].default_value=np.cos(radius*1.2);edge.inputs['From Max'].default_value=np.cos(radius*.8);l.new(dot.outputs['Value'],edge.inputs['Value'])
                 edge_val=edge.outputs['Result'];solid=np.pi*np.sin(radius)**2;energy=np.asarray(v['energy'],float)*4.*radius*radius/solid
-            strength=math('MULTIPLY',math('MULTIPLY',edge_val,fresnel.outputs['Fac']),math('MULTIPLY',eye,crisp/solid))
+            strength=math('MULTIPLY',math('MULTIPLY',edge_val,fresnel.outputs['Fac']),math('MULTIPLY',eye,gain/solid))
             if objects is not None:
                 shadow=n.new('ShaderNodeAttribute');shadow.attribute_name=attr_names[i]
                 strength=math('MULTIPLY',strength,shadow.outputs['Fac'])
@@ -183,6 +368,38 @@ def native_part_positions(data, name, vertices):
     return positions
 
 
+def animate_lashes(obj, paths, add_keys):
+    """Transfer a keyed point mesh to native Curves, preserving widths and materials."""
+    mesh=bpy.data.meshes.new('Lash motion')
+    mesh.from_pydata(paths[0].reshape(-1,3).tolist(),[],[])
+    driver=bpy.data.objects.new('Lash motion',mesh)
+    bpy.context.collection.objects.link(driver)
+    driver.hide_render=True
+    driver.hide_set(True)
+    add_keys(driver,paths)
+    tree=bpy.data.node_groups.new('Follow eyelids','GeometryNodeTree')
+    tree.interface.new_socket(name='Geometry',in_out='INPUT',socket_type='NodeSocketGeometry')
+    tree.interface.new_socket(name='Geometry',in_out='OUTPUT',socket_type='NodeSocketGeometry')
+    def node(kind,x,y):
+        n=tree.nodes.new(kind)
+        n.location=(x,y)
+        return n
+    source=node('GeometryNodeObjectInfo',-600,100)
+    source.inputs['Object'].default_value=driver
+    sample=node('GeometryNodeSampleIndex',-300,100)
+    sample.data_type='FLOAT_VECTOR'
+    sample.domain='POINT'
+    connect=tree.links.new
+    connect(source.outputs['Geometry'],sample.inputs['Geometry'])
+    connect(node('GeometryNodeInputPosition',-600,-160).outputs[0],sample.inputs['Value'])
+    connect(node('GeometryNodeInputIndex',-600,-260).outputs[0],sample.inputs['Index'])
+    place=node('GeometryNodeSetPosition',0,220)
+    connect(node('NodeGroupInput',-300,260).outputs['Geometry'],place.inputs['Geometry'])
+    connect(sample.outputs['Value'],place.inputs['Position'])
+    connect(place.outputs['Geometry'],node('NodeGroupOutput',220,220).inputs['Geometry'])
+    obj.modifiers.new('Follow eyelids','NODES').node_group=tree
+
+
 def animate(scene, request, config, data, objects):
     directory=Path(request['motion']);track=json.loads((directory/'motion.json').read_text())
     motion=np.load(directory/'motion.npz',allow_pickle=False)
@@ -194,8 +411,37 @@ def animate(scene, request, config, data, objects):
     scene.frame_start=1;scene.frame_end=track['frames'];scene.render.fps=round(track['fps'])
     detail=np.load(Path(request['out'])/'skin_detail.npz',allow_pickle=False)
     activations=np.clip((motion['expression']-detail['reference_expression'])@detail['coefficient_to_activation'].T,-1,1)
+    def add_keys(obj,positions):
+        obj.shape_key_add(name='Basis')
+        for i,vertices in enumerate(positions):
+            key=obj.shape_key_add(name=f'GNM_{i+1:03d}')
+            key.data.foreach_set('co',vertices.astype(np.float32).ravel())
+            for frame,value in [(i,0),(i+1,1),(i+2,0)]:
+                key.value=value;key.keyframe_insert('value',frame=frame)
+        action=obj.data.shape_keys.animation_data.action
+        # Blender 4.5 channel bags replace the earlier action.fcurves API.
+        for layer in action.layers:
+            for strip in layer.strips:
+                for bag in strip.channelbags:
+                    for curve in bag.fcurves:
+                        for point in curve.keyframe_points:point.interpolation='LINEAR'
+
+    interactive=request.get('interactive_eyes')
+    if interactive:
+        if __package__:
+            from .eye_controls import EyeControls
+        else:
+            sys.path.insert(0,str(Path(__file__).parent))
+            from eye_controls import EyeControls
+        rig=EyeControls(objects,alignment,track,interactive)
+        add_keys=rig.add_keys
+        scene.frame_end=120
+
     for part in config['parts']:
         obj=objects[part['name']]
+        if interactive and part.get('joint') in (2,3):
+            obj.hide_set(True)
+            continue
         if part['native']:
             positions=native_part_positions(data,part['name'],motion['vertices'])
         elif part.get('surface_bound'):
@@ -220,37 +466,178 @@ def animate(scene, request, config, data, objects):
         else:
             positions=None
         if positions is not None:
-            obj.shape_key_add(name='Basis')
-            for i,vertices in enumerate(positions):
-                key=obj.shape_key_add(name=f'GNM_{i+1:03d}')
-                key.data.foreach_set('co',vertices.astype(np.float32).ravel())
-                for frame,value in [(i,0),(i+1,1),(i+2,0)]:
-                    key.value=value;key.keyframe_insert('value',frame=frame)
-            action=obj.data.shape_keys.animation_data.action
-            # Blender 4.5 channel bags replace the earlier action.fcurves API.
-            for layer in action.layers:
-                for strip in layer.strips:
-                    for bag in strip.channelbags:
-                        for curve in bag.fcurves:
-                            for point in curve.keyframe_points:point.interpolation='LINEAR'
-    native_names={p['name'] for p in config['parts'] if p['native'] or p.get('joint') is not None or p.get('surface_bound')}
-    for name,obj in objects.items():
-        if name in native_names:continue
-        obj.rotation_mode='QUATERNION'
-        for i in range(track['frames']):
-            rotation=world[i,1]
-            obj.rotation_quaternion=Matrix(rotation.tolist()).to_quaternion()
-            obj.location=motion['joints'][i,1]-rotation@rest_joints[1]
-            obj.keyframe_insert('rotation_quaternion',frame=i+1);obj.keyframe_insert('location',frame=i+1)
-    for i,row in enumerate(activations):
-        for j,value in enumerate(row):
-            scene[f'wrinkle_{j}']=float(value);scene.keyframe_insert(f'["wrinkle_{j}"]',frame=i+1)
+            add_keys(obj,positions)
+            lining=objects.get(part['name']+'_lining')
+            if lining is not None:
+                if __package__:
+                    from .portrait_optics import lid_lining
+                else:
+                    from portrait_optics import lid_lining
+                joint=int(lining['lining_joint'])
+                offset=np.asarray(lining['eye_center'])-rest_joints[joint]
+                centre=motion['joints'][:,joint]+world[:,1]@offset
+                tear=positions+np.array(obj.location)
+                add_keys(lining,lid_lining(tear,centre,lining['eye_radius'],-world[:,1,:,2]))
+    if not interactive:
+        native_names={p['name'] for p in config['parts'] if p['native'] or p.get('joint') is not None or p.get('surface_bound')}
+        for name,obj in objects.items():
+            if name in native_names or 'lining_joint' in obj:continue
+            obj.rotation_mode='QUATERNION'
+            joint=int(obj.get('eye_joint',1))
+            center=np.asarray(obj.get('eye_center',rest_joints[joint]))
+            for i in range(track['frames']):
+                rotation=world[i,joint]
+                obj.rotation_quaternion=Matrix(rotation.tolist()).to_quaternion()
+                offset=world[i,1]@(center-rest_joints[joint])
+                obj.location=motion['joints'][i,joint]+offset-rotation@center
+                obj.keyframe_insert('rotation_quaternion',frame=i+1);obj.keyframe_insert('location',frame=i+1)
+        for i,row in enumerate(activations):
+            for j,value in enumerate(row):
+                scene[f'wrinkle_{j}']=float(value);scene.keyframe_insert(f'["wrinkle_{j}"]',frame=i+1)
     scene['motion_provenance']=json.dumps(track)
     scene['hair_motion_limit']='strand roots follow rigid head pose; skin strain at hair roots is not fitted'
+    if track.get('gaze_skin') and 'lash' in objects and request.get('save_blend'):
+        with np.load(Path(request['out'])/'face_hair.npz',allow_pickle=False) as hair:
+            if 'lash_animation' in hair:
+                animate_lashes(objects['lash'],hair['lash_animation'],add_keys)
+                scene['hair_motion_limit']='lashes follow eyelids, other strands use the requested frame and rigid head pose'
     scene.frame_set(request.get('frame',1))
+    if interactive:
+        bpy.context.view_layer.objects.active=rig.control
+        rig.control.select_set(True)
 
 
-def full_skin_graph(skin,node,bound,out,request):
+def lid_strain(obj, fields):
+    """Evaluate skin strain on the animated control cage before subdivision."""
+    for name,values in fields.items():
+        obj.data.attributes.new(name,'FLOAT','POINT').data.foreach_set('value',values)
+    tree=bpy.data.node_groups.new('Eyelid strain','GeometryNodeTree')
+    tree.interface.new_socket(name='Geometry',in_out='INPUT',socket_type='NodeSocketGeometry')
+    tree.interface.new_socket(name='Geometry',in_out='OUTPUT',socket_type='NodeSocketGeometry')
+    connect=tree.links.new
+
+    def make(kind,x,y):
+        node=tree.nodes.new(kind)
+        node.location=(x,y)
+        return node
+
+    def field(name,x,y):
+        attr=make('GeometryNodeInputNamedAttribute',x,y)
+        attr.data_type='FLOAT'
+        attr.inputs['Name'].default_value=name
+        return attr.outputs['Attribute']
+
+    def store(geometry,name,value,x):
+        attr=make('GeometryNodeStoreNamedAttribute',x,300)
+        attr.data_type='FLOAT'
+        attr.domain='POINT'
+        attr.inputs['Name'].default_value=name
+        connect(geometry,attr.inputs['Geometry'])
+        connect(value,attr.inputs['Value'])
+        return attr.outputs['Geometry']
+
+    area=make('GeometryNodeInputMeshFaceArea',-840,80)
+    ratio=make('ShaderNodeMath',-590,60)
+    ratio.operation='DIVIDE'
+    connect(area.outputs[0],ratio.inputs[0])
+    connect(field('lid_bind_area',-840,-100),ratio.inputs[1])
+    geometry=store(make('NodeGroupInput',-590,300).outputs[0],'lid_area_ratio',ratio.outputs[0],-330)
+    ramp=make('ShaderNodeMapRange',-80,30)
+    ramp.interpolation_type='SMOOTHSTEP'
+    ramp.inputs['From Min'].default_value=1.12
+    ramp.inputs['From Max'].default_value=1.97
+    connect(field('lid_area_ratio',-330,-50),ramp.inputs['Value'])
+    stretch=make('ShaderNodeMath',160,40)
+    stretch.operation='MULTIPLY'
+    connect(ramp.outputs[0],stretch.inputs[0])
+    connect(field('lid_stretch_mask',-80,-240),stretch.inputs[1])
+    geometry=store(geometry,'upper_lid_stretch',stretch.outputs[0],400)
+    connect(geometry,make('NodeGroupOutput',650,300).inputs[0])
+    obj.modifiers.new('Eyelid strain','NODES').node_group=tree
+
+
+def lid_folds(nodes,links,node,op,strength):
+    """Compression gathers shallow folds. Stretch releases them without moving the shell."""
+    def attribute(name):
+        attr=nodes.new('ShaderNodeAttribute')
+        attr.attribute_name=name
+        return attr.outputs['Fac']
+
+    phase=attribute('lid_phase_mm')
+    compression=nodes.new('ShaderNodeMapRange')
+    compression.interpolation_type='SMOOTHSTEP'
+    compression.inputs['From Min'].default_value=.68
+    compression.inputs['From Max'].default_value=.97
+    compression.inputs['To Min'].default_value=1.
+    compression.inputs['To Max'].default_value=0.
+    links.new(attribute('lid_area_ratio'),compression.inputs['Value'])
+    weight=op('MULTIPLY',attribute('lid_fold_mask'),compression.outputs[0])
+
+    def ridge(center,width,height):
+        x=op('MULTIPLY',op('SUBTRACT',phase,center),1./width)
+        return op('MULTIPLY',op('EXPONENT',op('MULTIPLY',x,op('MULTIPLY',x,-1.))),height)
+
+    # Meter-scale bump, including the soft lip just below the upper crease.
+    upper=op('ADD',ridge(4.3,.38,-.000080),ridge(3.65,.48,.000028))
+    lower=op('ADD',ridge(-2.65,.31,-.000046),ridge(-4.05,.37,-.000024))
+    height=op('MULTIPLY',weight,op('ADD',upper,lower))
+    bump=nodes.new('ShaderNodeBump')
+    bump.label='Eyelid compression folds'
+    bump.inputs['Distance'].default_value=strength
+    links.new(height,bump.inputs['Height'])
+    links.new(node.inputs['Normal'].links[0].from_socket,bump.inputs['Normal'])
+    links.new(bump.outputs['Normal'],node.inputs['Normal'])
+
+
+def lid_detail(request,data):
+    """Return either a fixed stretch mask or fields for live evaluation."""
+    controls=request.get('material_overrides') or {}
+    if not request.get('motion') or controls.get('eye_model_layered2',0.) < .5:return None,None
+    paths=[data[key].reshape(-1,8,3).mean(1) for key in
+           ('left_tearline_upper_positions','right_tearline_upper_positions') if key in data]
+    if not paths:return None,None
+    if __package__:
+        from .periocular import upper_lid_stretch, lid_fields
+    else:
+        if str(Path(__file__).parent) not in sys.path:sys.path.insert(0,str(Path(__file__).parent))
+        from periocular import upper_lid_stretch, lid_fields
+    lower=('left_tearline_positions','right_tearline_positions')
+    if controls.get('peri_lid_strain',1.) and len(paths)==2 and all(key in data for key in lower):
+        pairs=[(upper,data[key].reshape(-1,8,3).mean(1))
+               for key,upper in zip(lower,paths)]
+        return None,lid_fields(data['skin_positions'],data['skin_triangles'],pairs)
+    with np.load(Path(request['motion'])/'motion.npz') as track:
+        posed=native_part_positions(data,'skin',track['vertices'][request.get('frame',1)-1])
+    weight=upper_lid_stretch(data['skin_positions'],posed,data['skin_triangles'],paths)
+    return (weight if weight.any() else None),None
+
+
+def blink_albedo(nodes,links,color):
+    # Suppress enlarged texel detail without shifting the underlying markings.
+    # Use symmetric atlas taps so the pattern stays attached to the lid.
+    attr=nodes.new('ShaderNodeAttribute');attr.attribute_name='upper_lid_stretch'
+    uv=nodes.new('ShaderNodeUVMap');uv.uv_map='UVMap'
+    taps=[]
+    for x,y in ((1,1),(-1,-1),(1,-1),(-1,1)):
+        offset=nodes.new('ShaderNodeVectorMath');offset.operation='ADD'
+        links.new(uv.outputs['UV'],offset.inputs[0])
+        offset.inputs[1].default_value=(x/1024.,y/1024.,0.)
+        sample=nodes.new('ShaderNodeTexImage');sample.image=color.image
+        links.new(offset.outputs[0],sample.inputs['Vector'])
+        taps.append(sample.outputs['Color'])
+    while len(taps)>1:
+        mix=nodes.new('ShaderNodeMixRGB');mix.inputs[0].default_value=.5
+        links.new(taps.pop(0),mix.inputs[1]);links.new(taps.pop(0),mix.inputs[2])
+        taps.append(mix.outputs[0])
+    factor=nodes.new('ShaderNodeMath');factor.operation='MULTIPLY'
+    links.new(attr.outputs['Fac'],factor.inputs[0]);factor.inputs[1].default_value=.72
+    mix=nodes.new('ShaderNodeMixRGB')
+    links.new(factor.outputs[0],mix.inputs[0]);links.new(color.outputs['Color'],mix.inputs[1])
+    links.new(taps[0],mix.inputs[2])
+    return mix.outputs[0]
+
+
+def full_skin_graph(skin,node,bound,out,request,blink=False,live_lids=False):
     """Quality-candidate skin: region templates (roughness/specular/cavity/lips), two specular lobes (coat),
     random-walk skin subsurface, tiled micro-normal and true displacement. Maps come from skin_templates.build."""
     nodes,links=skin.node_tree.nodes,skin.node_tree.links
@@ -466,6 +853,7 @@ def full_skin_graph(skin,node,bound,out,request):
                 links.new(math('ADD',math('MULTIPLY',sa.outputs[axis],st),math('MULTIPLY',legacy_split.outputs[axis],legacy_k)),legacy_combine.inputs[axis])
             links.new(math('MULTIPLY',sa.outputs['Z'],legacy_split.outputs['Z']),legacy_combine.inputs['Z'])
             legacy_tangent=vec('NORMALIZE',legacy_combine.outputs[0])
+        lid_pores=legacy_k if preserve_lids else k
         if mo.get('skin_normal_weighted_blend'):
             # Scale each layer's slopes, then normalize BEFORE whiteout. At
             # zero strength the layer is exactly (0,0,1), including its Z.
@@ -487,6 +875,19 @@ def full_skin_graph(skin,node,bound,out,request):
         if preserve_lids:
             n=vec('NORMALIZE',vec('ADD',vec('SCALE',legacy_tangent,scale=protected_normal),
                 vec('SCALE',n,scale=math('SUBTRACT',1.,protected_normal))))
+        if blink:
+            # A denser, UV-locked pore layer replaces enlarged normal details.
+            attr=nodes.new('ShaderNodeAttribute');attr.attribute_name='upper_lid_stretch'
+            share=math('MULTIPLY',attr.outputs['Fac'],.76)
+            fine=nodes.new('ShaderNodeTexImage');fine.image=micro_img.image
+            links.new(vec('MULTIPLY',mapping.outputs['Vector'],(1.,2.,1.)),fine.inputs['Vector'])
+            pores=vec('MULTIPLY_ADD',fine.outputs['Color'],(2,2,2));pores.node.inputs[2].default_value=(-1,-1,-1)
+            slopes=nodes.new('ShaderNodeCombineXYZ')
+            for axis in ('X','Y'):links.new(lid_pores,slopes.inputs[axis])
+            slopes.inputs['Z'].default_value=1.
+            pores=vec('NORMALIZE',vec('MULTIPLY',pores,slopes.outputs[0]))
+            n=vec('NORMALIZE',vec('ADD',vec('SCALE',n,scale=math('SUBTRACT',1.,share)),
+                                  vec('SCALE',pores,scale=share)))
         col=vec('MULTIPLY_ADD',n,(.5,.5,.5));col.node.inputs[2].default_value=(.5,.5,.5)
         links.new(col,nm.inputs['Color']);nm.inputs['Strength'].default_value=1.
         skin['skin_normal_map']=json.dumps(dict(path=str(skin_normal),strength=strength,
@@ -506,6 +907,8 @@ def full_skin_graph(skin,node,bound,out,request):
         links.new(texture.outputs['Color'],bump.inputs['Height'])
         links.new(nm.outputs['Normal'],bump.inputs['Normal'])
         links.new(bump.outputs['Normal'],node.inputs['Normal'])
+    if live_lids:
+        lid_folds(nodes,links,node,math,float(mo.get('peri_lid_folds',1.)))
     # dynamic facial colour (hemoglobin prior): compressed regions flush, stretched regions blanch.
     # hb = sum_r gain_r * mask_r * wrinkle_r  (wrinkle_r = regional compression in -1..1 driven by motion)
     detail=np.load(out/'skin_detail.npz',allow_pickle=False);masks=detail['region_masks']
@@ -652,25 +1055,28 @@ def material(name,color,roughness=.4,transmission=0,ior=1.4):
     return mat,node
 
 
-def eye2_layered(scene,objects,data,out,eye_mo):
+def eye2_layered(scene,objects,data,out,eye_mo,request):
     """Fresh physically layered eye (server/vhuman/eye2, opt-in eye_model_layered2): SSS sclera shell with a wet coat,
     closed refractive cornea/aqueous volume, displaced iris inside it and a dark pupil cup. Assets eye2_<side>.* are
     baked into the staged base by eye2.bake. Placement: sphere fit of the template sclera, axis through its cornea apex."""
     made=[]
+    rows=[]
+    if request.get('motion') and not request.get('interactive_eyes'):
+        track=json.loads((Path(request['motion'])/'motion.json').read_text())
+        rows=[pose.get('controls',{}) for pose in track.get('poses',[])]
     for side in ('left','right'):
+        dilation=[row.get(side,{}).get('pupil',row.get('pupil',0.)) for row in rows]
         info_path=out/f'eye2_{side}.json'
         if not info_path.is_file():raise RuntimeError(f'eye_model_layered2 requires staged {info_path.name}')
         info=json.loads(info_path.read_text());mesh_data=np.load(out/f'eye2_{side}.npz')
-        sclera_positions=np.asarray(data[f'{side}_sclera_positions'],np.float64)
-        design=np.column_stack((2.*sclera_positions,np.ones(len(sclera_positions))))
-        sol=np.linalg.lstsq(design,(sclera_positions*sclera_positions).sum(axis=1),rcond=None)[0]
-        centre=sol[:3];radius=math.sqrt(sol[3]+centre@centre)
-        z=np.asarray(data[f'{side}_cornea_positions'][0],np.float64)-centre;z/=np.linalg.norm(z)
+        if __package__:
+            from .portrait_optics import shell_frame
+        else:
+            if str(Path(__file__).parent) not in sys.path:sys.path.insert(0,str(Path(__file__).parent))
+            from portrait_optics import shell_frame
+        centre,radius,z=shell_frame(data,side,eye_mo)
         up=np.array([0.,1.,0.]);x=np.cross(up,z);x/=np.linalg.norm(x);y=np.cross(z,x)
         k=radius/float(info['dims']['R']);rot=np.column_stack((x,y,z))
-        offset=eye_mo.get(f'eye_offset_{side}_m')
-        if offset is not None:centre=centre+np.asarray(offset,np.float64)
-        centre=centre-z*float(eye_mo.get('peri_eye_back',0.))   # periocular study: set the eyeball deeper into the socket
         for tear_name in (f'{side}_tearline',f'{side}_tearline_upper'):
             # tear lines sit at the lid-eye contact: move them back with the eye (else they float over the gap and refract dark)
             if objects.get(tear_name) is not None and float(eye_mo.get('peri_eye_back',0.)):
@@ -706,12 +1112,26 @@ def eye2_layered(scene,objects,data,out,eye_mo):
         sn.subsurface_method='RANDOM_WALK';sn.inputs['Subsurface Weight'].default_value=float(eye_mo.get('eye2_sclera_sss',0.))
         sn.inputs['Subsurface Radius'].default_value=(1.,.45,.3);sn.inputs['Subsurface Scale'].default_value=.001*k*float(eye_mo.get('eye2_sss_scale',1.))
         sn.inputs['Coat Weight'].default_value=float(eye_mo.get('eye2_coat',1.))
+        portrait=info['measured'].get('source')=='portrait'
+        if portrait:
+            # The wet coat supplies the air interface. Avoid a second full-strength reflection underneath it.
+            sn.inputs['Specular IOR Level'].default_value=.5*(1.-sn.inputs['Coat Weight'].default_value)
+            if __package__:
+                from .portrait_optics import apply_limbus, lid_lining, lining_faces, pupil_shape
+            else:
+                if str(Path(__file__).parent) not in sys.path:sys.path.insert(0,str(Path(__file__).parent))
+                from portrait_optics import apply_limbus, lid_lining, lining_faces, pupil_shape
         sn.inputs['Coat Roughness'].default_value=float(eye_mo.get('eye2_coat_roughness',.035));sn.inputs['Coat IOR'].default_value=1.376
         height=tex(nt,'sclera_height',True);bump=nt.nodes.new('ShaderNodeBump')
         bump.inputs['Distance'].default_value=float(info['sclera_bump_m'])*k*float(eye_mo.get('eye2_bump',1.))
+        # A wet outer film levels the conjunctival microrelief. Keep the
+        # underlying tissue displacement independent of the coat normal.
+        tissue_distance=bump.inputs['Distance'].default_value
+        if portrait:
+            bump.inputs['Distance'].default_value=tissue_distance*.15
         nt.links.new(height.outputs['Color'],bump.inputs['Height'])
         nt.links.new(bump.outputs['Normal'],sn.inputs['Coat Normal'])
-        base_bump=nt.nodes.new('ShaderNodeBump');base_bump.inputs['Distance'].default_value=bump.inputs['Distance'].default_value*.5
+        base_bump=nt.nodes.new('ShaderNodeBump');base_bump.inputs['Distance'].default_value=tissue_distance*.5
         nt.links.new(height.outputs['Color'],base_bump.inputs['Height']);nt.links.new(base_bump.outputs['Normal'],sn.inputs['Normal'])
         # no sclera relief over the iris-side veil (bumped coat glints over the iris read as sparkles)
         bump_fade=nt.nodes.new('ShaderNodeMath');bump_fade.operation='POWER';bump_fade.inputs[1].default_value=3.
@@ -755,6 +1175,11 @@ def eye2_layered(scene,objects,data,out,eye_mo):
         pupil,pupil_node=material(f'{pre}_pupil',(.002,.002,.002),.9);pupil_node.inputs['Specular IOR Level'].default_value=0.
         for part,mat in (('shell',sclera),('chamber',cornea),('iris',iris),('pupil_cup',pupil)):
             positions=mesh_data[f'{part}_positions'].astype(np.float64)
+            portrait_blend=None
+            if portrait:
+                positions,portrait_blend=apply_limbus(part,positions,info['dims'],eye_mo.get('eye_limbus_width',.16))
+            if portrait and part=='iris':
+                aperture=float(np.linalg.norm(positions[:,:2],axis=1).min())
             world=centre+k*positions@rot.T
             triangles=mesh_data[f'{part}_triangles'];uvs=mesh_data[f'{part}_uvs']
             mesh=bpy.data.meshes.new(f'{pre}_{part}');mesh.from_pydata(world.tolist(),[],triangles.tolist());mesh.update()
@@ -762,9 +1187,23 @@ def eye2_layered(scene,objects,data,out,eye_mo):
             mesh.materials.append(mat)
             for key in ('alpha','blend'):
                 if f'{part}_{key}' in mesh_data.files:
-                    attr=mesh.attributes.new(f'eye2_{key}','FLOAT','POINT');attr.data.foreach_set('value',mesh_data[f'{part}_{key}'].astype(np.float32))
+                    values=mesh_data[f'{part}_{key}']
+                    if key=='blend' and portrait_blend is not None:values=portrait_blend
+                    attr=mesh.attributes.new(f'eye2_{key}','FLOAT','POINT');attr.data.foreach_set('value',values.astype(np.float32))
             for polygon in mesh.polygons:polygon.use_smooth=True
             obj=bpy.data.objects.new(f'{pre}_{part}',mesh);bpy.context.collection.objects.link(obj)
+            if portrait and part in ('iris','pupil_cup') and (request.get('interactive_eyes') or any(dilation)):
+                obj.shape_key_add(name='Basis')
+                for label,sign in [('Constrict',-1),('Dilate',1)]:
+                    target=pupil_shape(part,positions,info['dims']['L'],aperture,sign)
+                    key=obj.shape_key_add(name=label,from_mix=False)
+                    key.data.foreach_set('co',(centre+k*target@rot.T).astype(np.float32).ravel())
+                    for frame,value in enumerate(dilation,1):
+                        key.value=max(0.,sign*value)
+                        key.keyframe_insert('value',frame=frame)
+            if portrait:
+                obj['eye_joint']=2 if side=='left' else 3
+                obj['eye_center']=centre.tolist()
             obj['eye2_axis']=[float(v) for v in z]   # sweep tools move the eye along its optical axis
             # manifold next-event estimation: refracted key light through the cornea onto the iris
             if part=='chamber' and float(eye_mo.get('eye2_cornea_shadow',0.)) < .5:obj.visible_shadow=False
@@ -772,6 +1211,27 @@ def eye2_layered(scene,objects,data,out,eye_mo):
                 if part in ('shell','chamber') and holder is not None and hasattr(holder,'is_caustics_caster'):holder.is_caustics_caster=True;made.append('mnee_caster');break
                 if part=='iris' and holder is not None and hasattr(holder,'is_caustics_receiver'):holder.is_caustics_receiver=True;made.append('mnee_receiver');break
             objects[f'{pre}_{part}']=obj;made.append(obj.name)
+        if portrait and eye_mo.get('peri_lid_lining',1.) >= .5:
+            for suffix in ('tearline','tearline_upper'):
+                name=f'{side}_{suffix}'
+                if name not in objects or name+'_surface_ids' not in data:continue
+                tear=data[name+'_positions']+np.array(objects[name].location)
+                strip=lid_lining(tear,centre,radius,[0.,0.,-1.])
+                count=len(strip)//2
+                reverse=(strip[count-1,0]>strip[0,0]) == (suffix=='tearline_upper')
+                mesh=bpy.data.meshes.new(name+'_lining')
+                mesh.from_pydata(strip.tolist(),[],lining_faces(count,reverse).tolist());mesh.update()
+                if 'inner_lid' not in bpy.data.materials:
+                    lining,node=material('inner_lid',(.26,.093,.077),.36,ior=1.336)
+                    node.inputs['Coat Weight'].default_value=.25
+                    node.inputs['Coat Roughness'].default_value=.14
+                mesh.materials.append(bpy.data.materials['inner_lid'])
+                for polygon in mesh.polygons:polygon.use_smooth=True
+                obj=bpy.data.objects.new(mesh.name,mesh);bpy.context.collection.objects.link(obj)
+                obj['eye_center']=centre.tolist()
+                obj['eye_radius']=radius
+                obj['lining_joint']=2 if side=='left' else 3
+                objects[obj.name]=obj;made.append(obj.name)
         if float(eye_mo.get('peri_socket',0.)) >= .5:
             # conjunctival sac lining: dark mucosa shell (radius 1.06 R) behind the visible eye, open over the front
             # (theta < 75 deg) so it never covers the eyeball; lid gaps of a deeper-set eye show tissue, not void
@@ -981,6 +1441,9 @@ def run(request):
     if config.get('static_ear_detail') and request.get('motion'):
         raise ValueError('refined ear scene has no native animation bindings')
     color=image_node(nodes,out/'ear_color.png' if request.get('ear_color') else candidate/'skin_basecolor.png');skin_color=color.outputs['Color']
+    stretch,fields=lid_detail(request,data)
+    blink=stretch is not None or fields is not None
+    if blink:skin_color=blink_albedo(nodes,links,color)
     hair_share=float((request.get('material_overrides') or {}).get('facial_hair',float(os.environ.get('VHUMAN_FACIAL_HAIR','1')!='0')))
     hair_cover=None
     # brow and lash strands (hair/face.py); the layer they come with has the brows cleared, so no hair is drawn twice
@@ -1038,7 +1501,7 @@ def run(request):
     skin.displacement_method='BOTH';materials['skin']=skin
     full=request.get('quality','baseline')=='full';ablate=set(request.get('ablate',[]))
     skin_full=full and '2c' not in ablate and (out/'skin_templates.npz').is_file()
-    if skin_full:full_skin_graph(skin,node,bound,out,request)
+    if skin_full:full_skin_graph(skin,node,bound,out,request,blink=blink,live_lids=fields is not None)
     if hair_cover is not None:
         # hair breaks up the reflection of the skin under it, else the shine turns dark brows grey (same numbers as facial_hair.ROUGH, GLOSS)
         def hair_math(operation,*values):
@@ -1454,6 +1917,8 @@ def run(request):
         if name=='skin' and 'skin_profile_weight' in data:
             field=mesh.attributes.new('skin_profile_weight','FLOAT','POINT')
             field.data.foreach_set('value',data['skin_profile_weight'])
+        if name=='skin' and stretch is not None:
+            mesh.attributes.new('upper_lid_stretch','FLOAT','POINT').data.foreach_set('value',stretch)
         if name=='skin' and eye_mo.get('peri_contact_shading'):
             if __package__:
                 from .periocular import distance_to_segments
@@ -1483,6 +1948,34 @@ def run(request):
         obj=bpy.data.objects.new(name,mesh);bpy.context.collection.objects.link(obj)
         use_right=eye_mo.get('eye_per_side',0.) >= .5 and name in ('right_cornea','right_sclera')
         surface=materials['eye_unified_right'] if use_right else materials[part['material']]
+        if name.endswith('_caruncle') and name+'_surface_ids' in data:
+            # The folded tissue has a broader, weaker reflection than the wet rim.
+            surface=surface.copy()
+            tissue=surface.node_tree.nodes.get('Principled BSDF')
+            tissue.inputs['Base Color'].default_value=(.29,.085,.065,1.)
+            tissue.inputs['Subsurface Weight'].default_value=.32
+            tissue.inputs['Subsurface Scale'].default_value=.00028
+            tissue.inputs['Coat Weight'].default_value=.36
+            tissue.inputs['Coat Roughness'].default_value=.16
+            tissue.inputs['IOR'].default_value=1.336
+            if name+'_surface_crest' in data:
+                # Suppress the bright outline where the fold meets the lid.
+                attr=mesh.attributes.new('fold_crest','FLOAT','POINT')
+                attr.data.foreach_set('value',data[name+'_surface_crest'])
+                nodes=surface.node_tree.nodes
+                links=surface.node_tree.links
+                crest=nodes.new('ShaderNodeAttribute')
+                crest.attribute_name='fold_crest'
+                tint=nodes.new('ShaderNodeMixRGB')
+                tint.inputs[1].default_value=(.17,.057,.044,1.)
+                tint.inputs[2].default_value=tissue.inputs['Base Color'].default_value
+                links.new(crest.outputs['Fac'],tint.inputs[0])
+                links.new(tint.outputs[0],tissue.inputs['Base Color'])
+                coat=nodes.new('ShaderNodeMath')
+                coat.operation='MULTIPLY'
+                coat.inputs[1].default_value=.36
+                links.new(crest.outputs['Fac'],coat.inputs[0])
+                links.new(coat.outputs[0],tissue.inputs['Coat Weight'])
         if part['material']=='iris' and (out/(name+'.png')).is_file():
             surface=surface.copy();surface.name=name
             for tex in surface.node_tree.nodes:
@@ -1504,6 +1997,7 @@ def run(request):
         if part['material'] in ('cornea','tear') and eye_mo.get('cornea_camera',1.)<.5:
             obj.visible_camera=False   # diagnostic: camera rays skip the glass (no cornea reflection/refraction in view)
         if part['material']=='skin':
+            if fields is not None:lid_strain(obj,fields)
             modifier=obj.modifiers.new('skin_subdivision','SUBSURF');modifier.levels=1;modifier.render_levels=2
             if skin_full and hasattr(modifier,'use_adaptive_subdivision'):
                 # True displacement: dice to ~1 px (hero) / 2 px at render time instead of a fixed 2 levels.
@@ -1536,7 +2030,8 @@ def run(request):
         for side in ('left','right'):
             for part in ('iris','pupil_cup'):
                 if objects.get(f'{side}_{part}'):objects[f'{side}_{part}'].hide_render=True
-    if eye_mo.get('eye_model_layered2',0.) >= .5:eye2_layered(scene,objects,data,out,eye_mo)
+    if eye_mo.get('eye_model_layered2',0.) >= .5:
+        eye2_layered(scene,objects,data,out,eye_mo,request)
     if float(eye_mo.get('eye_limbus_width',0.))>0 and eye_mo.get('eye_unified',0.)<.5 and not eye_mo.get('eye_model_layered2') and (out/'eye_params.json').is_file():
         portrait=bool((config.get('optical_eyes',{}).get('personalization') or {}).get('appearance_v2'))
         soft_limbus(materials,cornea,float(eye_mo['eye_limbus_width']),float(eye_mo.get('eye_wet_coat',0.)),out,float(eye_mo.get('eye_crisp_lamps',0.)),request,objects,Vector(np.asarray(config['camera']['rotation'],float)[2]),portrait=portrait)
@@ -1642,6 +2137,33 @@ def run(request):
     scene['inferred_artifacts']=json.dumps(dict(accessories=config['accessories'],hair=config['hair'],
         detail=config['detail'],material=config['material']))
     if request.get('motion'):animate(scene,request,config,data,objects)
+    if request.get('interactive_eyes'):
+        if __package__:
+            from .eye_controls import pupil_drivers
+        else:
+            from eye_controls import pupil_drivers
+        control=bpy.data.objects['Eye Controls']
+        if lighting=='hdri':
+            interactive_light(control,mapping,wn['Background'],hdri)
+        else:
+            control['light_gain']=1.
+            control.id_properties_ui('light_gain').update(min=0.,max=4.,default=1.,
+                description='Multiply the studio lights and environment strength')
+            for name,*_ in STUDIO_LIGHTS:
+                lamp=bpy.data.objects[name].data
+                driver=lamp.driver_add('energy').driver
+                var=driver.variables.new()
+                var.name='gain'
+                var.targets[0].id=control
+                var.targets[0].data_path='["light_gain"]'
+                driver.expression=f'{lamp.energy}*gain'
+            light_driver(world.node_tree.nodes['Background'].inputs['Strength'],control,'light_gain',
+                         f'{STUDIO_WORLD[1]}*value')
+        pupil_drivers(control,objects)
+    if eye_mo.get('eye_model_layered2',0.) >= .5 and eye_mo.get('eye_follow_light'):
+        shells={s:objects[f'eye2_{s}_shell'].data.materials[0] for s in ('left','right')}
+        crisp_reflections(shells,float(eye_mo.get('eye_crisp_lamps',0.)),request,objects,None,
+                          portrait=True,follow_light=True,mirror_origin=camera_obj.matrix_world.translation.copy())
     if request.get('chart'):add_color_chart(scene,camera_obj,data,out,lighting)
     if request.get('truth'):truth_nodes(skin)
     bpy.ops.wm.save_as_mainfile(filepath=str(out/'head.blend'))

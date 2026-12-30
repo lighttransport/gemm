@@ -34,7 +34,13 @@ def eye_options(root):
     root = Path(root); overrides = json.loads((root/'placement/report.json').read_text())['material_overrides']
     optical = root/'assets/optical/eyes.json'
     if optical.is_file():
-        cornea = json.loads(optical.read_text()).get('cornea_shadow')
+        doc = json.loads(optical.read_text())
+        appearance = doc.get('appearance_v2') or {}
+        if 'illumination' in appearance or appearance.get('layered'):
+            overrides.setdefault('eye_follow_light', 1.)
+        if appearance.get('layered'):
+            overrides.setdefault('eye_model_layered2', 1.)
+        cornea = doc.get('cornea_shadow')
         if cornea is not None:
             overrides.setdefault('cornea_shadow', float(cornea))   # match the cornea shadow the iris colour was fitted for
     return dict(eyes=root/'assets/optical', fit_eyes=True, material_overrides=overrides)

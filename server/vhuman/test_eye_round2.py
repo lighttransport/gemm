@@ -79,13 +79,13 @@ class EyeRegion(unittest.TestCase):
                 mock.patch('server.vhuman.reconstruction.framing.prepare', return_value={'front': 'x', 'full': 'x'}), \
                 mock.patch.object(reconstruct.observations, 'sha256', return_value='0'), \
                 mock.patch.dict(os.environ, {'VHUMAN_FOLD_HEIGHT': '0'}):
-            for flag in ('eye-appearance-v2', 'periocular-detail', 'eye-hair-v2'):
+            for flag in ('eye-appearance-v2', 'periocular-detail', 'eye-hair-v2', 'portrait-eye2', 'eye-illumination'):
                 root = Path(d)/flag
                 args = ['--front', 'x', '--out', str(root), '--stage', 'geometry', '--no-ear-prior']
                 reconstruct.main(args+['--'+flag])
                 self.assertTrue(json.loads((root/'config.json').read_text())[flag.replace('-', '_')])
                 reconstruct.main(args+['--resume', '--'+flag])
-                with mock.patch.dict(os.environ, {'VHUMAN_FOLD_HEIGHT': '1'}), self.assertRaisesRegex(ValueError, 'mismatch'):
+                with self.assertRaisesRegex(ValueError, 'mismatch'):
                     reconstruct.main(args+['--resume'])
 
 
@@ -142,3 +142,21 @@ class StudyTests(unittest.TestCase):
             self.assertNotIn('plate', result['sides']['left'])
             self.assertEqual(result['sides']['right']['reason'], 'occluded')
             self.assertNotIn('physical_pupil', result)
+
+    def test_white_gain_reaches_renderer(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            path = root/'eyes.json'
+            doc = dict(eye_param_overrides=dict(sclera=dict(vascularity_coverage=.3, tint=[1.]*3)),
+                       white_colour=dict(linear=[.4]*3),
+                       iris_colour=dict(light=[1.]*3, linear=[.1]*3, eyes=dict(left=dict(linear=[.1]*3))))
+            found = dict(left=dict(circle=[0, 0, 20], support=.6, bright_white=[.18]*3))
+            for illumination in (None, dict(left=dict(level=.3), right=dict(level=.32))):
+                path.write_text(json.dumps(doc))
+                result = appearance.apply(root, root, dict(eye_params=params.defaults()), found, illumination=illumination)
+                saved = json.loads(path.read_text())
+                controls = saved['eye_param_overrides']['sclera']
+                self.assertLess(result['white_gain'], 1.)
+                self.assertEqual(controls['tint'], saved['white_colour']['tint'])
+                self.assertTrue(controls['use_custom_tint'])
+                self.assertEqual(controls['vascularity_coverage'], .3)

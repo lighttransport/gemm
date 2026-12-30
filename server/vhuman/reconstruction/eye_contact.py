@@ -40,7 +40,15 @@ def contact_band(eye_mask, depth, focal_px, width_m, *, _return_scale_mask=False
     return (band, scale_mask) if _return_scale_mask else band
 
 
-def lid_falloff(eye_mask, depth, focal_px, *, upper_m=.005, around_m=.002):
+def upper_lining_enabled(controls):
+    """The upper lining needs both the layered eye and its upper tear strip."""
+    return (controls.get('eye_model_layered2', 0.) >= .5
+            and controls.get('peri_lid_lining', 1.) >= .5
+            and controls.get('peri_meniscus', 0.) >= .5
+            and controls.get('peri_no_tearline', 0.) < .5)
+
+
+def lid_falloff(eye_mask, depth, focal_px, *, upper_m=.005, around_m=.002, layered=False, lined=False):
     """How much of the eye white escapes the shade of the lids (1 away from them, 0 at the lid edge).
 
     Fades over around_m from any lid edge, and over upper_m below the upper lid
@@ -56,9 +64,36 @@ def lid_falloff(eye_mask, depth, focal_px, *, upper_m=.005, around_m=.002):
         return np.ones(eye.shape, np.float32)
     pixels = float(focal_px)/np.maximum(depth, 1e-6); row = np.arange(eye.shape[0])[:, None]
     edge = np.maximum.accumulate(np.where(inside, -10**6, row), axis=0)                         # the last row above that is not eye
+    upper = np.maximum(row-edge-.5, 0)
+    if layered:
+        # Integrate the two samples straddling each upper boundary. As a
+        # fractional pixel crosses 50% coverage, the edge moves continuously.
+        next_eye = np.vstack((eye[1:], eye[-1:]))
+        shift = np.take_along_axis(eye+next_eye-1., np.maximum(edge, 0), axis=0)
+        upper = np.maximum(upper+np.where(edge >= 0, shift, 0.), 0.)
     free = 1.
-    for distance, width in ((np.maximum(distance_transform_edt(inside)-.5, 0), around_m), (np.maximum(row-edge-.5, 0), upper_m)):
-        t = np.clip(distance/(width*pixels), 0, 1); free = free*t*t*(3-2*t)
+    around = np.maximum(distance_transform_edt(inside)-.5, 0)
+    for distance, width, directional in ((around, around_m, False), (upper, upper_m, True)):
+        t = np.clip(distance/(width*pixels), 0, 1)
+        ramp = t*t*(3-2*t)
+        if layered and lined and directional:
+            # The inner lid already casts a contact shadow. Ease only the
+            # directional term within the first 30% of its width. Leave
+            # the radial contact ramp in control at the actual boundary.
+            cutoff = .3**2*(3-2*.3)
+            ramp += .10*np.maximum(1.-ramp/cutoff, 0.)**2
+        # Both ramps describe the same lid. Avoid stacking the occlusion
+        # where the directional shadow overlaps the contact band.
+        free = np.minimum(free, ramp) if layered else free*t*t*(3-2*t)
+    if layered:
+        from scipy.ndimage import gaussian_filter1d
+        # Smooth column steps within the aperture only. Do not blur RGB.
+        sigma = np.clip(.00022*np.median(pixels[inside]), .5, 8.)
+        weight = eye*inside
+        support = gaussian_filter1d(weight, sigma, axis=1)
+        smooth = gaussian_filter1d(free*weight, sigma, axis=1)
+        free = np.where(inside, smooth/np.maximum(support, 1e-8), 0.)
+        free = np.clip(free, 0., 1.)
     return np.asarray(free, np.float32)
 
 
@@ -85,7 +120,7 @@ def eye_side_masks(eye_mask, depth):
     return {'right': labels == centres[0][1], 'left': labels == centres[1][1]}
 
 
-def lid_shade(rgb, eye_mask, depth, focal_px, *, strength=.4, upper_m=.005, around_m=.002):
+def lid_shade(rgb, eye_mask, depth, focal_px, *, strength=.4, upper_m=.005, around_m=.002, layered=False, lined=False):
     """Shade of the lids and lashes on the eye: the image times 1 - strength at the lid edge, fading out over around_m, and over upper_m
     below the upper lid ("below" in the image, so a head that lies on its side is not covered). Skin and alpha stay as they are."""
     if not np.isfinite(strength) or not 0 <= strength <= 1 or not min(upper_m, around_m) > 0:
@@ -93,7 +128,7 @@ def lid_shade(rgb, eye_mask, depth, focal_px, *, strength=.4, upper_m=.005, arou
     eye = np.clip(np.asarray(eye_mask, np.float32), 0, 1)
     if strength == 0 or not ((eye > .5) & (np.asarray(depth, np.float32) > 0)).any():
         return rgb
-    free = lid_falloff(eye, depth, focal_px, upper_m=upper_m, around_m=around_m)
+    free = lid_falloff(eye, depth, focal_px, upper_m=upper_m, around_m=around_m, layered=layered, lined=lined)
     out = np.array(rgb, np.float32, copy=True); out[..., :3] *= (1-strength*eye*(1-free))[..., None]
     return out
 

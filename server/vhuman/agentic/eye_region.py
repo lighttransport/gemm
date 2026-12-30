@@ -11,6 +11,59 @@ from ..rig import bake
 from .eye_observation import LUMA
 
 
+def lash_roots(signal, mask, start, aspect):
+    """Follow isolated dark ridges outward, extrapolating back to the lid edge."""
+    peaks = (signal > .028) & (signal == nd.maximum_filter1d(signal, 3, axis=1))
+    peaks &= nd.maximum_filter1d(mask, 3, axis=1)
+    labels, count = nd.label(peaks[:12], np.ones((3, 3)))
+    roots = []
+    for label in range(1, count+1):
+        y, x = np.nonzero(labels == label)
+        if len(y) < 4 or y.min() > 5 or x.min() == 0 or x.max() == 23 or len(np.unique(y)) != len(y):
+            continue
+        slope, intercept = np.polyfit(y, x, 1)
+        if np.max(np.abs(x-(slope*y+intercept))) > .85:
+            continue
+        # The first sample is .012 lid widths away, with .148 across 19 intervals.
+        origin = intercept-slope*(.012*19/.148)
+        if not 0 <= origin <= 23:
+            continue
+        roots.append(dict(at=float(.08+.90*(start+origin)/119),
+                          angle=float(np.clip(np.degrees(np.arctan(slope*aspect)), -20, 20)),
+                          confidence=min(1., (len(y)-1)/(7+y.min().item()))))
+    return roots
+
+
+def upper_lash_guides(strip, start, aspect):
+    """Integrate interrupted strokes just above a dark upper lid band."""
+    # Test the centre against both flanks to reject a single edge. The first
+    # row is .012 lid widths above the rim, with .148 across 19 intervals.
+    y = np.arange(13)[None, :, None]
+    angles = np.arange(-20, 21, 5)
+    slope = np.tan(np.radians(angles))[:, None, None]/aspect
+    x = np.arange(strip.shape[1])+(y+.012*19/.148)*slope
+
+    def sample(offset):
+        return nd.map_coordinates(strip, [np.broadcast_to(y, x.shape), x+offset], order=1)
+
+    contrast = np.minimum(sample(-2.5), sample(2.5))-sample(0)
+    supported = contrast > .018
+    valid = np.all((x >= 2.5) & (x <= strip.shape[1]-3.5), axis=1)
+    valid &= (supported.sum(1) >= 6) & (supported[:, :6].sum(1) >= 2)
+    # Cap the contribution of a single row so a glint cannot dominate.
+    score = np.where(valid, np.clip(contrast, 0., .065).mean(1), 0.)
+    strength = score.max(0)
+    roots = []
+    for k in np.argsort(-strength):
+        if strength[k] < .024:
+            break
+        if any(abs(k-other) < 4 for other in roots):
+            continue
+        roots.append(k)
+    return [dict(at=float(.08+.90*(start+k)/119), angle=float(angles[score[:, k].argmax()]),
+                 confidence=float(min(.45, strength[k]*10))) for k in roots]
+
+
 def lash_segments(gray, ring, upper, *, reject=None, detected=None):
     """Sample a strip outside the lid from medial to lateral. Thin dark strokes crossing the lid only."""
     width = np.linalg.norm(ring[0]-ring[8])
@@ -46,6 +99,12 @@ def lash_segments(gray, ring, upper, *, reject=None, detected=None):
                            length=float(np.clip(.7+reach/40, .8, 1.15)),
                            angle=float(np.clip(np.degrees(np.arctan(lean)), -12, 12)),
                            width=float(np.clip(.75+np.median(signal[sl][mask])*4, .85, 1.15))))
+        aspect = (.90*arc[-1]/119)/(.148*width/19)
+        roots = lash_roots(signal[sl], mask, i, aspect)
+        if upper and not roots:
+            roots = upper_lash_guides(strip[sl], i, aspect)
+        if roots:
+            result[-1]['roots'] = roots
     return result
 
 

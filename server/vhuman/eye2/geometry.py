@@ -205,10 +205,10 @@ def iris(d: Dims, height: np.ndarray | None = None, amp: float = 0., rings: int 
     return Part('iris', pos, _grid(rings, cols, flip=True), uv)
 
 
-def pupil_cup(d: Dims, rings: int = 16, cols: int = 96) -> Part:
+def pupil_cup(d: Dims, rings: int = 16, cols: int = 96, *, recessed=False) -> Part:
     """Dark hemisphere behind the pupil, spanning to the lens equator, so the pupil reads as a hole."""
     rc = d.pupil * 1.6
-    z0 = d.iris_z
+    z0 = d.iris_z - (.06*d.depth if recessed else 0.)
     a = np.linspace(math.pi / 2, math.pi, rings)
     phi = _phis(cols)
     A, PH = np.meshgrid(a, phi, indexing='ij')
@@ -282,7 +282,7 @@ def shell(d: Dims, rings: int = 220, cols: int = 384) -> Part:
                 extra=dict(alpha=alpha.astype(np.float32), blend=blend.astype(np.float32)))
 
 
-def chamber(d: Dims, cols: int = 384) -> Part:
+def chamber(d: Dims, cols: int = 384, *, cup: Part | None = None) -> Part:
     """Posterior closure of the aqueous volume behind the clear cornea: cylinder r=L from the shell down to a disc
     behind the iris (normals out of the volume)."""
     th = math.asin(min(d.L / float(shell_radius(d.theta_limbus, d)), 1.))
@@ -290,6 +290,10 @@ def chamber(d: Dims, cols: int = 384) -> Part:
         th = math.asin(min(d.L / float(shell_radius(th, d)), 1.))
     z_top = float(shell_radius(th, d)) * math.cos(th)
     z_b = d.iris_z - .25 * d.depth
+    if cup is not None:
+        # A dielectric disc crossing the pupil reflects the environment
+        # through the aperture. Keep the entire absorber inside the chamber.
+        z_b = min(z_b, float(cup.positions[:, 2].min()) - .05*d.depth)
     phi = _phis(cols)
     zs = np.linspace(z_top, z_b, 12)
     Z, PH = np.meshgrid(zs, phi, indexing='ij')

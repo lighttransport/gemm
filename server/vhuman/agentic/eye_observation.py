@@ -20,21 +20,56 @@ def boundary(gray, mask, seed, *, pupil=False):
     # Require evidence on both sides of an edge. Reject bright specular peaks.
     d = values[8:]-values[:-8]
     valid = inside[8:] & inside[:-8] & (values[8:] < .93)
+    if pupil and inside.any():
+        # An unsaturated reflection can supply a stronger edge than the pupil.
+        # Discard entire rays through its core, including the soft halo.
+        limit = max(.45, np.median(values[inside])*1.9)
+        glare = np.any(inside & (values > limit), axis=0)
+        if glare.mean() > .25:  # broad pale iris, not a compact highlight
+            glare[:] = False
+        valid[:, glare] = False
+    elif pupil:
+        return None
     k = np.where(valid, d, -1).argmax(0)
     good = d[k, np.arange(len(k))] > (.055 if pupil else .035)
     good &= valid[k, np.arange(len(k))]
-    if good.sum() < 24:
-        return None
-    points = unit[good]*radii[k[good]+4, None]
-    residual = lambda v: np.linalg.norm(points-v[:2], axis=1)-v[2]
-    fit = least_squares(residual, [0, 0, .35 if pupil else 1.], loss='soft_l1', f_scale=.025)
-    a, b, radius = fit.x
-    support = points[np.abs(residual(fit.x)) < .055]-fit.x[:2]
-    if len(support) < 24 or np.hypot(a, b) > .19 or not radii[2] < radius < radii[-3]:
-        return None
-    if np.any(np.ptp(support, axis=0) < radius*np.array([1.65, .7])):
-        return None
-    return dict(circle=[x+a*r, y+b*r, radius*r], support=len(support)/len(theta))
+
+    def fit_arc(indices, good, minimum, samples=radii):
+        if good.sum() < minimum:
+            return None
+        points = unit[good]*samples[indices[good], None]
+        residual = lambda v: np.linalg.norm(points-v[:2], axis=1)-v[2]
+        fit = least_squares(residual, [0, 0, .35 if pupil else 1.], loss='soft_l1', f_scale=.025)
+        a, b, radius = fit.x
+        support = points[np.abs(residual(fit.x)) < .055]-fit.x[:2]
+        if len(support) < minimum or np.hypot(a, b) > .19 or not radii[2] < radius < radii[-3]:
+            return None
+        if np.any(np.ptp(support, axis=0) < radius*np.array([1.65, .7])):
+            return None
+        return dict(circle=[x+a*r, y+b*r, radius*r], support=len(support)/len(theta))
+
+    direct = fit_arc(k+4, good, 24)
+    if direct or not pupil or r < 12:
+        return direct
+    # Soft pupil transitions can span more than .05 iris radii. Require a
+    # sustained step across .10 radii, with flatter shoulders on both sides.
+    # Pool adjacent rays to suppress isolated fibres and glints.
+    extended = np.linspace(.05, .75, 113)
+    grid = np.float32([x-.5, y-.5] + r*extended[:, None, None]*unit)
+    values = cv2.remap(gray, grid, None, cv2.INTER_LINEAR)
+    inside = cv2.remap(np.uint8(mask), grid, None, cv2.INTER_NEAREST) > 0
+    smooth = np.median([np.roll(values, shift, axis=1) for shift in range(-2, 3)], axis=0)
+    step = smooth[24:-8]-smooth[8:-24]
+    shoulders = np.abs(smooth[8:-24]-smooth[:-32])+np.abs(smooth[32:]-smooth[24:-8])
+    clear = inside[:-32] & inside[8:-24] & inside[16:-16] & inside[24:-8] & inside[32:]
+    clear[:, glare] = False
+    score = np.where(clear & (smooth[24:-8] < .85) & (step > 1.25*shoulders), step-.5*shoulders, -1.)
+    peak = score.argmax(0)
+    accepted = (score.max(0) > .028) & (step[peak, np.arange(len(peak))] > .04)
+    result = fit_arc(peak+16, accepted, 48, extended)
+    if result:
+        result['soft_edge'] = True
+    return result
 
 
 def observe(image, mask, seed):
@@ -71,6 +106,8 @@ def observe(image, mask, seed):
     result = dict(limbus, pupil_ratio=pupil['circle'][2]/r if pupil else None, radial=radial,
                   limbal_contrast=radial[2]-radial[-1] if None not in radial else None,
                   texture_std=float(detail[annulus].std()) if annulus.sum() >= 16 else None, lamps=lamps)
+    if pupil and pupil.get('soft_edge'):
+        result['pupil_soft_edge'] = True
     if white.sum() >= max(12, .06*r*r):
         levels = gray[white]
         q90, q98 = np.quantile(levels, [.9, .98])

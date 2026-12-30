@@ -96,6 +96,8 @@ def main(argv=None):
     p.add_argument('--front', required=True, help='portrait photo; anything but a square image of at most 1152 px is '
                    'cropped around the face, and the texture is then sampled from the original pixels')
     p.add_argument('--view', action='append', default=[])
+    p.add_argument('--portrait-eye2', action='store_true', help='layered portrait eyeballs with displaced irises (includes appearance v2)')
+    p.add_argument('--eye-illumination', action='store_true', help='curved sclera light estimation and HDR reflections (includes appearance v2)')
     p.add_argument('--eye-appearance-v2', action='store_true', help='fit individual iris textures and pupil optics')
     p.add_argument('--periocular-detail', action='store_true', help='bake photographed lid and under-eye relief')
     p.add_argument('--eye-hair-v2', action='store_true', help='fit lash and brow strand distributions')
@@ -183,7 +185,7 @@ def main(argv=None):
                   **({'skin_prior': [str(Path(a.skin_prior).resolve()), observations.sha256(a.skin_prior)]} if a.skin_prior else {}),
                   **({'lid_fit': True} if os.environ.get('VHUMAN_LID_FIT', '0') == '1' else {}),
                   **({'fold_height': True} if os.environ.get('VHUMAN_FOLD_HEIGHT', '0') == '1' else {}),
-                  **{key: True for key in ('eye_appearance_v2', 'periocular_detail', 'eye_hair_v2') if getattr(a, key)},
+                  **{key: True for key in ('eye_appearance_v2', 'periocular_detail', 'eye_hair_v2', 'portrait_eye2', 'eye_illumination') if getattr(a, key)},
                   inputs=[(str(Path(f).resolve()), observations.sha256(f))
                           for f in [a.front, *a.view, *a.eye_closeup]], views=len(a.view),
                   weights=dict(gnm=[GNM_REVISION, GNM_SHA256, 'Apache-2.0'],
@@ -249,6 +251,7 @@ def execute(a, root, config):
             print(f"No light from the photo: {light['reason']}", flush=True)
         stage("assets", lambda out: assemble(candidate, root, out, photo=a.front,
               light=root/'light_v1/light.hdr' if light['light'] else None,
+              portrait_eye2=a.portrait_eye2, eye_illumination=a.eye_illumination,
               eye_appearance_v2=a.eye_appearance_v2, periocular_detail=a.periocular_detail, eye_hair_v2=a.eye_hair_v2))
         stage('scene', lambda out: scene_assets(root, out))
         from .portrait_detail import eye_depth

@@ -139,3 +139,36 @@ def test_chamber_meets_shell_and_encloses_iris(dims):
     ir = G.iris(dims).positions
     vis = np.hypot(ir[:, 0], ir[:, 1]) < dims.L
     assert (ir[vis, 2] > ch.extra['z_back']).all() and (ir[vis, 2] < ch.extra['z_top']).all()
+
+
+def test_segment_neighborhood_covers_endpoints_without_duplicates():
+    grid = T._Hash(.02)
+    a, b = np.array([-.021, .0, .0]), np.array([.021, .0, .0])
+    grid.add(a, b, 42)
+    for point in (a-[.019, 0., 0.], b+[.019, 0., 0.], (a+b)/2):
+        assert [tag for _, _, tag in grid.near(point)] == [42]
+
+
+def test_crossing_predicate_and_shared_branch():
+    def vessel(xy):
+        pts = np.column_stack((np.array(xy)*.01, np.ones(len(xy))))
+        pts /= np.linalg.norm(pts, axis=1, keepdims=True)
+        return T.Vessel(pts, np.ones(len(xy)), deep=False, tree=0)
+    diagonal = vessel([[-1, -1], [1, 1]])
+    other = vessel([[1, -1], [-1, 1]])
+    branch = vessel([[-1, -1], [-2, -1]])
+    assert T.crossings([diagonal, other, branch]) == 1
+    assert T.crossings([diagonal, branch]) == 0
+
+
+def test_round_growth_steps_keep_junctions():
+    pts = np.array([[0., 0., 1.], [.01, .01, 1.], [.02, 0., 1.], [.03, 0., 1.]])
+    pts /= np.linalg.norm(pts, axis=1, keepdims=True)
+    tip = np.array([.02, -.01, 1.])
+    trunk = T.Vessel(pts, np.ones(4), True, 0)
+    twig = T.Vessel(np.array([pts[2], tip/np.linalg.norm(tip)]), np.ones(2), False, 0)
+    smooth, branch = T.smooth_vessels([trunk, twig])
+    np.testing.assert_array_equal(smooth.pts[2], branch.pts[0])
+    np.testing.assert_array_equal(smooth.pts[[0, -1]], pts[[0, -1]])
+    assert smooth.pts[1, 1] < pts[1, 1]
+    np.testing.assert_allclose(np.linalg.norm(smooth.pts, axis=1), 1.)

@@ -113,9 +113,116 @@ def attachment_frames(points):
     return np.stack((x,np.cross(z,x),z),-1)
 
 
-def bound_tubes(paths,root_ids,root_weights,full,radius):
+def lid_spline(ids, weights, full):
+    """Interpolate the native triangle weights so the intermediate samples follow a blink."""
+    u = np.linspace(0., len(ids)-1, 4*(len(ids)-1)+1)
+    middle = np.rint(u).astype(int)
+    delta = u-middle
+    # Use linear end spans to reach both corners with continuous tangents.
+    basis = np.stack([.5*(.5-delta)**2, .75-delta**2, .5*(.5+delta)**2], axis=1)
+    start = middle == 0
+    end = middle == len(ids)-1
+    basis[start] = np.column_stack((np.zeros(start.sum()), 1-delta[start], delta[start]))
+    basis[end] = np.column_stack((-delta[end], 1+delta[end], np.zeros(end.sum())))
+    indices = np.clip(middle[:, None]+[-1, 0, 1], 0, len(ids)-1)
+    # The first triangle defines the attachment frame for the local offset.
+    indices = indices[:, [1, 0, 2]]
+    anchors = ids[indices].reshape(len(u), -1)
+    bary = (weights[indices]*basis[:, [1, 0, 2], None]).reshape(len(u), -1)
+    roots = (full[anchors]*bary[..., None]).sum(1)
+
+    return roots, anchors, bary
+
+
+def bound_meniscus(ids, weights, full, radius, *, upper=False):
+    """A tapered wet strip with a shallow front and a rounded return into the lid."""
+    # Keep eight vertices per ring for contact atlas and visibility calculations.
+    roots, anchors, bary = lid_spline(ids, weights, full)
+
+    def unit(v):
+        return v/np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-12)
+
+    tangent = unit(np.gradient(roots, axis=0))
+    across = unit(np.cross(tangent, [0., 0., 1.]))
+    front = np.cross(across, tangent)
+    # The lid-facing edge returns below the skin. The thinner edge extends
+    # towards the aperture, with a concave transition on the exposed face.
+    reverse = (across[:, 1].mean() < 0) != upper
+    inward = -across if reverse else across
+    profile = np.array([[-.72, .48], [-.36, .87], [.05, .71], [.56, .43],
+                        [1.18, .32], [.95, -.14], [.06, -.48], [-.59, -.32]])
+    if reverse:
+        profile = profile[::-1]
+    taper = .18+.82*np.sin(np.linspace(0., np.pi, len(roots)))
+    offset = (radius*taper[:, None, None])*(profile[:, 0, None]*inward[:, None]+profile[:, 1, None]*front[:, None])
+    positions = (roots[:, None]+offset).reshape(-1, 3)
+    frames = attachment_frames(full[anchors[:, :3]])
+    local = np.einsum('nji,nkj->nki', frames, offset).reshape(-1, 3)
+    binding = dict(ids=np.repeat(anchors, 8, axis=0), weights=np.repeat(bary, 8, axis=0), offsets=local)
+    a = np.arange(len(positions)-8)
+    b = a//8*8+(a+1)%8
+    cap = np.array([(0, j+1, j) for j in range(1, 7)])
+    triangles = np.vstack([np.column_stack((a, b, a+8)), np.column_stack((b, b+8, a+8)),
+                           cap, cap[:, ::-1]+len(positions)-8])
+    return positions, triangles, binding
+
+
+def punctum_margin(path, ids, weights, full, radii):
+    """Sculpt the visible lower punctum into the rim. No internal duct geometry."""
+    # The path runs from temple to nose. Refine only the medial end of the
+    # spline, where the opening is much smaller than one longitudinal span.
+    arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(path, axis=0), axis=1))]
+    centre = .87*arc[-1]
+    at = np.unique(np.r_[arc[np.abs(arc-centre) > .00051], centre+np.linspace(-.00048, .00048, 17)])
+    at = at[(at >= 0) & (at <= arc[-1])]
+    k = np.clip(np.searchsorted(arc, at, side='right')-1, 0, len(arc)-2)
+    f = ((at-arc[k])/np.maximum(arc[k+1]-arc[k], 1e-12))[:, None]
+    roots = (1-f)*path[k]+f*path[k+1]
+    anchors = np.column_stack((ids[k], ids[k+1]))
+    bary = np.column_stack(((1-f)*weights[k], f*weights[k+1]))
+    radius = np.interp(at, arc, radii)
+    v, t, binding = bound_tubes([roots], [anchors], [bary], full, radius, segments=24)
+    radial = v.reshape(len(at), 24, 3)-roots[:, None]
+    normal = radial/radius[:, None, None]
+    # A shallow papilla with a recessed centre on the upward-facing surface.
+    distance = np.sqrt((at[:, None]-centre)**2+np.sum((normal-[0., .6, .8])**2, axis=2)*radius[:, None]**2)
+    profile = .000055*np.exp(-((distance-.00014)/.000075)**2)-.000105*np.exp(-(distance/.000085)**2)
+    change = (normal*profile[..., None]).reshape(-1, 3)
+    frames = attachment_frames(full[binding['ids'][:, :3]])
+    binding['offsets'] += np.einsum('vji,vj->vi', frames, change)
+    return v+change, t, binding
+
+
+def corner_fold(unit, radii, centre, axes, ids, weights, full):
+    """Taper the nasal mound into a curved fold, carried by both lid edges."""
+    x, y, z = unit.T
+    fold = np.exp(-((x-.62+.24*y*y)/.15)**2)
+    groove = np.exp(-((x-.34+.2*y*y)/.13)**2)
+    relief = (.40*fold-.28*groove)*np.maximum(z, 0.)**2
+    # Spread the nasal base under the lids and recess the perimeter.
+    # Keep the lateral ridge distinct from the flatter transition to skin.
+    nasal = .5*(1-x)
+    edge = x*x+y*y
+    local = np.column_stack((x-.28*nasal**2, y*(1.18+.14*x)+.13*x,
+                             .82*z+relief-.48*edge-.18*nasal))
+    crest = np.clip((z-.2-.18*nasal)/.6, 0., 1.)
+    crest = crest**2*(3.-2.*crest)
+    vertices = centre+(local*radii)@axes
+    # Most motion comes from the shared corner. The broader lateral end
+    # follows the adjacent upper and lower anchors as the lids close.
+    share = .22*(x+1.)*.5
+    influence = np.column_stack((1-share, share*(1-y)*.5, share*(1+y)*.5))
+    anchors = np.broadcast_to(ids.ravel(), (len(unit), ids.size))
+    bary = (weights*influence[..., None]).reshape(len(unit), -1)
+    roots = (full[anchors]*bary[..., None]).sum(1)
+    frames = attachment_frames(full[anchors[:, :3]])
+    offsets = np.einsum('vji,vj->vi', frames, vertices-roots)
+    return vertices, dict(ids=anchors, weights=bary, offsets=offsets, crest=crest.astype(np.float32))
+
+
+def bound_tubes(paths,root_ids,root_weights,full,radius, *, segments=8):
     """Small surface-bound tubes for wet lines and eyelashes, in metric H."""
-    positions=[];triangles=[];ids=[];weights=[];segments=8
+    positions=[];triangles=[];ids=[];weights=[]
     angle=np.linspace(0,2*np.pi,segments,endpoint=False)
     for path,attachments,barycentric in zip(paths,root_ids,root_weights):
         start=len(positions);direction=np.gradient(path,axis=0)
@@ -533,31 +640,54 @@ def prepare(candidate, out, *, accessories='keep', detail_preset='mature',head_f
         if not appearance:
             return radius
         return radius*(.35+.65*np.sin(np.linspace(0,np.pi,len(path))))
+    layered = bool(appearance and appearance.get('layered') and eye_mo.get('eye_model_layered2', 1.) >= .5)
     for side,(lower,upper) in LID_MARGINS.items():
         meniscus=eye_mo.get('peri_meniscus',0.) >= .5 or eye_mo.get('peri_contact_atlas',0.) >= .5
-        tearpath=lid_points[lower]+[0,0,.00015]
-        v,t,binding=bound_tubes([tearpath],[skin_ids[lid_ids[lower]]],[lid_weights[lower]],full,wet_radius(lower,.00012))
-        part(side+'_tearline',v,t,np.zeros((len(t),3,2)),'tear',surface=binding)
-        if meniscus:
-            # periocular study: upper-lid tear meniscus too (UE shows a wet line on both margins)
-            v,t,binding=bound_tubes([lid_points[upper]+[0,0,.0001]],[skin_ids[lid_ids[upper]]],[lid_weights[upper]],full,wet_radius(upper,.0001))
-            part(side+'_tearline_upper',v,t,np.zeros((len(t),3,2)),'tear',surface=binding)
+        for path, suffix, radius, shift in ((lower, '_tearline', .00012, .00015),
+                                             (upper, '_tearline_upper', .0001, .0001)):
+            if path is upper and not meniscus:
+                continue
+            ids = skin_ids[lid_ids[path]]
+            weights = lid_weights[path]
+            if layered:
+                v,t,binding = bound_meniscus(ids, weights, full, radius, upper=path is upper)
+            else:
+                v,t,binding = bound_tubes([lid_points[path]+[0,0,shift]], [ids], [weights], full, wet_radius(path,radius))
+            part(side+suffix,v,t,np.zeros((len(t),3,2)),'tear',surface=binding)
         if eye_mo.get('peri_margin',0.) >= .5:
             # lower-lid margin rim: rounded wet pink mucosa strip just inside the lower margin (UE shows the waterline)
-            inner=lid_points[lower[1:-1]];inner=inner+np.array([0,-.0002,-.00015])   # on the lid edge, not over the eye
-            v,t,binding=bound_tubes([inner],[skin_ids[lid_ids[lower[1:-1]]]],[lid_weights[lower[1:-1]]],full,wet_radius(inner,.0003))
+            if layered:
+                # Follow the same arc as the tear film, omitting the terminal span at each canthus.
+                roots, anchors, bary = lid_spline(skin_ids[lid_ids[lower]], lid_weights[lower], full)
+                inner, ids, weights = roots[4:-4], anchors[4:-4], bary[4:-4]
+            else:
+                inner, ids, weights = lid_points[lower[1:-1]], skin_ids[lid_ids[lower[1:-1]]], lid_weights[lower[1:-1]]
+            inner = inner+[0, -.0002, -.00015]
+            if layered:
+                v,t,binding = punctum_margin(inner, ids, weights, full, wet_radius(inner,.0003))
+            else:
+                v,t,binding = bound_tubes([inner], [ids], [weights], full, wet_radius(inner,.0003))
             part(side+'_lid_margin',v,t,np.zeros((len(t),3,2)),'caruncle',surface=binding)
         if eye_mo.get('peri_caruncle',0.) >= .5:
             # caruncle: flattened wet pink mound recessed in the medial canthus (offline port of head/eyeedge.caruncle)
             corner=lid_points[upper[-1]];lateral=lid_points[upper[0]]-corner;lateral/=np.linalg.norm(lateral)
             up=np.array([0.,1.,0.]);up-=lateral*np.dot(up,lateral);up/=np.linalg.norm(up);fwd=np.cross(lateral,up)
             if fwd[2]<0:fwd=-fwd
-            rings,segs=10,24;a_=np.linspace(0,np.pi,rings+1)[1:-1];f_=np.arange(segs)*(2*np.pi/segs)
+            rings,segs=(32,64) if layered else (10,24)
+            a_=np.linspace(0,np.pi,rings+1)[1:-1];f_=np.arange(segs)*(2*np.pi/segs)
             aa,ff=np.meshgrid(a_,f_,indexing='ij')
             unit=np.concatenate([[[0,0,1]],np.stack([np.sin(aa)*np.cos(ff),np.sin(aa)*np.sin(ff),np.cos(aa)],-1).reshape(-1,3),[[0,0,-1]]])
             radii=np.array([.0011,.0006,.00045])*float(eye_mo.get('peri_caruncle_scale',1.55))
             centre=corner+lateral*(.0013+float(eye_mo.get('peri_caruncle_lateral',0.)))-up*.00015-fwd*(.0012-float(eye_mo.get('peri_caruncle_forward',0.)))   # recessed: only its crest shows in the corner
-            verts=centre+(unit*radii)@np.stack([lateral,up,fwd])
+            axes = np.stack([lateral, up, fwd])
+            corner_binding = None
+            if layered:
+                landmarks = [upper[-1], lower[-2], upper[-2]]
+                scale = np.clip(np.linalg.norm(lid_points[upper[0]]-corner)/.03, .85, 1.15)
+                verts, corner_binding = corner_fold(unit, radii*scale*[1.14, 1.14, 1.], centre+.00035*fwd,
+                                                    axes, skin_ids[lid_ids[landmarks]], lid_weights[landmarks], full)
+            else:
+                verts = centre+(unit*radii)@axes
             tri=[]
             for j in range(segs):
                 n_=(j+1)%segs;tri.append((0,1+n_,1+j))
@@ -565,7 +695,9 @@ def prepare(candidate, out, *, accessories='keep', detail_preset='mature',head_f
                     v0,w0=1+i*segs+j,1+i*segs+n_;tri.extend([(v0,w0,v0+segs),(w0,w0+segs,v0+segs)])
                 v0,w0=1+(rings-2)*segs+j,1+(rings-2)*segs+n_;tri.append((v0,w0,len(unit)-1))
             tri=np.asarray(tri)
-            part(side+'_caruncle',verts,tri,np.zeros((len(tri),3,2)),'caruncle')
+            if layered and np.linalg.det(axes) > 0:
+                tri = tri[:, ::-1]
+            part(side+'_caruncle',verts,tri,np.zeros((len(tri),3,2)),'caruncle',surface=corner_binding)
         p=lid_points[upper]
         for i in range(len(p)-1):
             for t in np.linspace(0,1,5,endpoint=False):
@@ -600,6 +732,10 @@ def prepare(candidate, out, *, accessories='keep', detail_preset='mature',head_f
         import shutil
         shutil.copyfile(candidate/'periocular_height.npy',out/'periocular_height.npy')
     (out/'eye_params.json').write_text(json.dumps(eye_params,indent=1))
+    if appearance and appearance.get('layered'):
+        from ..eye2.portrait import stage as stage_eye
+        for side in ('left', 'right'):
+            stage_eye(out, side, eye_personalization['white_colour']['linear'], eyes.parent.parent/'scene')
     scene=dict(schema='vhuman.offline_scene.v1',candidate=str(candidate.resolve()),parts=parts,runtime_parts=runtime_parts,
         camera=camera.as_dict(),source_size=[w,h],curves=list(curves),accessories=accessory_records,
         hair=dict(enabled=include_hair,strands=len(hair_paths),lashes=len(lash_paths),short_hair=short_hair,color_linear=hair_color.tolist(),source_color_linear=source_hair_color.tolist(),color_gain_prior=.25 if short_hair else 1.,

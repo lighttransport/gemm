@@ -193,7 +193,7 @@ def sides(candidate, detail, out):
 
 
 def assemble(candidate, root, out, *, photo=None, light=None, eye_appearance_v2=False,
-             periocular_detail=False, eye_hair_v2=False):
+             periocular_detail=False, eye_hair_v2=False, portrait_eye2=False, eye_illumination=False):
     """Build a separate, provenance-checked candidate and shared optical plate. photo: the front portrait, for the pupils and the colour of the iris; light: its HDR light map."""
     import shutil
     from ..reconstruction.observations import sha256
@@ -213,6 +213,7 @@ def assemble(candidate, root, out, *, photo=None, light=None, eye_appearance_v2=
     (dst/'generated_skin.json').write_text(json.dumps(completion, indent=2))
     (dst/'manifest.json').write_text(json.dumps(manifest, indent=2))
     validate_candidate(dst)
+    eye_appearance_v2 = eye_appearance_v2 or portrait_eye2 or eye_illumination
     eyes_dir = out/'optical'
     shutil.copytree(root/'eyes/personalize', eyes_dir)
     params = json.loads((eyes_dir/'eyes.json').read_text())
@@ -267,6 +268,7 @@ def assemble(candidate, root, out, *, photo=None, light=None, eye_appearance_v2=
             if eye_appearance_v2:
                 linear = lid_shade_fit.linear(picture)
                 observations = {}
+                illumination = {} if eye_illumination else None
                 for eye in head['eyes']:
                     side = eye['side']
                     mask = lid_shade_fit.ring_mask(rings[side], picture.shape[:2])
@@ -274,7 +276,13 @@ def assemble(candidate, root, out, *, photo=None, light=None, eye_appearance_v2=
                         observations[side] = dict(reason='glasses across eye opening')
                     else:
                         observations[side] = eye_observation.observe(linear, mask & ~reject, (*eye['center'], eye['radius']))
-                eye_appearance.apply(root, eyes_dir, head, observations)
+                        if illumination is not None:
+                            from .eye_illumination import sample
+                            optics = head['eye_params']['optics']
+                            illumination[side] = sample(linear, mask & ~reject, observations[side].get('circle'),
+                                                        seen_light, optics['limbus_radius']/optics['sclera_radius'])
+                eye_appearance.apply(root, eyes_dir, head, observations, illumination=illumination, layered=portrait_eye2,
+                                     light=light)
             if periocular_detail or eye_hair_v2:
                 eye_region.build(dst, picture, rings, relief=periocular_detail, hair=eye_hair_v2, reject=reject)
     return completion
@@ -357,7 +365,14 @@ def eye_depth(root, out):
         overrides = {f'eye_offset_{side}_m': next(iter(overrides.values())) for side in ep.SIDES}
     optical = root/'assets/optical/eyes.json'
     if optical.is_file():
-        shades = json.loads(optical.read_text()).get('lid_shade') or {}
+        doc = json.loads(optical.read_text())
+        appearance = doc.get('appearance_v2') or {}
+        if appearance.get('light_sha256'):
+            from .eye_illumination import fitted_directions
+            lamps = fitted_directions(root/'scene', scene['camera'], scene['optical_eyes']['fitting'], overrides)
+            if lamps:
+                overrides['eye_reflections'] = dict(sha256=appearance['light_sha256'], lamps=lamps)
+        shades = doc.get('lid_shade') or {}
         for side, strength in shades.items():
             overrides[f'eye_lid_shade_{side}'] = float(strength)
     return dict(eyes=results, material_overrides=overrides, metric='approximate aperture IoU')
