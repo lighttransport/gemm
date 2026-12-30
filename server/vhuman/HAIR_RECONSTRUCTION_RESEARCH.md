@@ -772,3 +772,22 @@ cleaner than a photo.
   and 5.0 / 1.7 cm (`varas`, by eye 3.5 / 1.2). By-eye values are not true lengths.
 
 Nothing was changed in `grow`; `--part`, `--length` and `--side-length` stay hand settings.
+
+### Parting and lengths from a small vision-language model: tried, failed (2026-12-30)
+
+Qwen3-VL-2B-Instruct (Apache-2.0, already on disk), run on the CPU, one wording per question. Same ten MetaHuman short
+styles as above, drawn by our preview renderer, each shown as is and mirrored. Seven of them have a clear sweep.
+
+| Question | Right | Guessing | Answer flips with the mirrored picture |
+|---|---|---|---|
+| Side the top hair is combed to | 6 of 14 | 7 of 14 | 1 of 7 styles |
+| Side of the parting | 8 of 14 | 7 of 14 | 3 of 7 styles |
+
+| Length | Typical factor off | Constant guess | Model's answers |
+|---|---|---|---|
+| Top | 2.57 | 1.22 | 10 to 15 cm (true 2.2 to 9.0 cm) |
+| Sides | 6.15 | 1.15 | 12 to 15 cm (true 1.8 to 6.5 cm) |
+
+It answered "left" to the sweep question almost every time, so the "left" it gave for both real photos means nothing.
+This says nothing about larger models (Qwen3-VL 4B or 8B are not downloaded), other wordings, or how it does on photos.
+`grow` is unchanged.
