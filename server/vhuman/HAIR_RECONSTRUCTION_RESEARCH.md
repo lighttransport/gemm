@@ -791,3 +791,19 @@ styles as above, drawn by our preview renderer, each shown as is and mirrored. S
 It answered "left" to the sweep question almost every time, so the "left" it gave for both real photos means nothing.
 This says nothing about larger models (Qwen3-VL 4B or 8B are not downloaded), other wordings, or how it does on photos.
 `grow` is unchanged.
+
+### Scalp colour gain from the photo (2026-12-30)
+
+The gain was picked by eye per person. `python -m server.vhuman.hair.gain` now renders once at 1.5, compares hair against
+forehead brightness with the photo and solves for the gain. It relies on brightness going as gain to the power 0.84, which
+came out the same on both heads (renders at 1.5 and 3).
+
+| Head | Picked by eye | Solved | Hair/forehead at 1.5 | At the solved gain | Photo |
+|---|---|---|---|---|---|
+| varas | 2.1 | 2.0 | .235 | .296 | .299 |
+| hadfield | 1.5 | 1.7 | .272 | .301 | .301 |
+
+CPU renders at 512 px and 48 samples, about 4 minutes each on a busy machine. It matches the photo's middle brightness
+because it is fitted to it, so this is not accuracy. It does not fix the spread: Hadfield's top highlights still look light
+by eye. It does not separate the photo's light from the hair's own colour, so another lighting setup is not covered.
+Only two heads, both short hair.
